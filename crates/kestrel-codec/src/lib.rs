@@ -47,7 +47,7 @@ mod properties;
 mod qos;
 mod reason;
 
-pub use decode::decode;
+pub use decode::{decode, packet_size};
 pub use encode::encode;
 pub use error::{DecodeError, EncodeError};
 pub use packet::{

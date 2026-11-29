@@ -1,7 +1,9 @@
 # Kestrel
 
 A small, secure MQTT 5 broker in Rust for embedded Linux gateways
-(256–512 MB RAM, armv7 / aarch64). Status: **Phase 1 complete, Phase 2 next** (pre-release).
+(256–512 MB RAM, armv7 / aarch64). Status: **Phase 2 in progress**: the broker
+runs and real MQTT 5 clients connect, ping and stay connected; routing
+messages between clients arrives in Phase 3 (pre-release).
 
 The full handbook lives in [docs/](docs/README.md); the plan is
 [docs/03-roadmap.md](docs/03-roadmap.md). New to Rust? Read
@@ -16,6 +18,11 @@ cargo test -p kestrel-codec   # one crate
 
 # Decode raw MQTT bytes (hex) and print the packet:
 cargo run -p kestrel-codec --example decode_hex -- e0 01 8e
+
+# Run the broker (default 127.0.0.1:1884) and talk to it with Mosquitto's clients:
+cargo run -p kestrel-broker                       # KESTREL_LOG=debug for more detail
+mosquitto_sub -V mqttv5 -p 1884 -t 'sensors/#' -d # connects, subscribes, pings
+scripts/interop.sh                                # automated check against mosquitto_pub/sub
 ```
 
 **Legend used in all diagrams:** 🟩 done · 🟨 in progress · ⬜ planned
@@ -104,9 +111,9 @@ the ones above them.
 ```mermaid
 flowchart TD
     CLI["kestrel-cli<br/>the kestrel binary"]:::todo
-    BROKER["kestrel-broker<br/>config, listeners, shutdown"]:::todo
-    CLIENT["kestrel-client<br/>async MQTT client"]:::todo
-    MQTT["kestrel-mqtt<br/>connection & session state"]:::todo
+    BROKER["kestrel-broker<br/>accept loop, limits, main()"]:::wip
+    CLIENT["kestrel-client<br/>no_std core + tokio adapter"]:::todo
+    MQTT["kestrel-mqtt<br/>MqttCodec, connection task"]:::wip
     AUTH["kestrel-auth<br/>passwords, ACLs"]:::todo
     TLS["kestrel-tls<br/>rustls config"]:::todo
     CORE["kestrel-core<br/>Message, Router, stores"]:::todo
@@ -119,7 +126,7 @@ flowchart TD
     BROKER --> TLS
     BROKER --> AUTH
     MQTT --> CODEC
-    MQTT --> CORE
+    MQTT -.->|"Phase 3"| CORE
     MQTT --> AUTH
     CLIENT --> CODEC
     CORE --> TOPIC
@@ -139,8 +146,10 @@ property test and fuzz, and can be reused by a future microcontroller client.
 | --- | --- | --- |
 | `kestrel-topic` | Phase 0 | 🟩 done |
 | `kestrel-codec` | Phase 1 | 🟩 all 15 packet types; golden-tested against Mosquitto clients **and** broker; fuzzed |
-| `kestrel-mqtt`, `kestrel-core` | Phases 2–4 | ⬜ |
-| `kestrel-client`, `kestrel-cli`, `kestrel-broker` | Phase 5 | ⬜ |
+| `kestrel-mqtt` | Phase 2 | 🟨 framing, CONNECT/CONNACK, keep-alive, protocol checks; routing stubs until Phase 3 |
+| `kestrel-broker` | Phase 2 | 🟨 accept loop, connection limit, runnable `kestrel-broker` binary |
+| `kestrel-core` | Phases 3–4 | ⬜ |
+| `kestrel-client`, `kestrel-cli` | Phase 5 | ⬜ |
 | `kestrel-tls`, `kestrel-auth` | Phase 6 | ⬜ |
 
 ---
@@ -367,6 +376,93 @@ sequenceDiagram
 
 ---
 
+### 5.3 `kestrel-mqtt` and `kestrel-broker` (Phase 2, 🟨 in progress)
+
+The first async code: a TCP listener, one tokio task per client, and the
+MQTT connection rules. No messages are routed between clients yet (Phase 3).
+
+```mermaid
+flowchart LR
+    subgraph broker["kestrel-broker"]
+        L["TcpListener::accept"] --> LIM{"under<br/>max_connections?"}
+        LIM -- no --> DROP["close socket"]
+        LIM -- yes --> SP["tokio::spawn"]
+    end
+    subgraph mqtt["kestrel-mqtt (one task per client)"]
+        HC["handle_connection"] --> FR["Framed + MqttCodec"]
+        HC --> SES["Session<br/>(sync rules, no I/O)"]
+    end
+    SP --> HC
+    FR --> CODEC["kestrel-codec<br/>decode / encode"]
+```
+
+**Lifecycle of one connection** (`crates/kestrel-mqtt/src/connection.rs`):
+
+```mermaid
+sequenceDiagram
+    participant C as MQTT client
+    participant T as connection task
+    C->>T: TCP connect
+    Note over T: CONNECT must arrive within connect_timeout (10 s)
+    C->>T: CONNECT (MQTT 5, keep alive K)
+    T->>C: CONNACK Success + server limits
+    loop while connected
+        C->>T: PINGREQ
+        T->>C: PINGRESP
+        Note over T: every packet resets the keep-alive timer
+    end
+    alt silent for 1.5 x K seconds
+        T->>C: DISCONNECT 0x8D Keep Alive timeout
+    else client sends a server-only packet or a second CONNECT
+        T->>C: DISCONNECT 0x82 Protocol Error
+    else client says goodbye
+        C->>T: DISCONNECT
+    end
+    Note over C,T: connection closed, task ends, slot freed
+```
+
+How each way in is answered:
+
+| Client does | Kestrel answers |
+| --- | --- |
+| Nothing for 10 s after TCP connect | closes (no bytes sent) |
+| Sends something other than CONNECT first | closes (no bytes sent) |
+| CONNECT with MQTT 3.1 / 3.1.1 | 3.1.1-format CONNACK "unacceptable protocol version", closes |
+| Malformed CONNECT | CONNACK with the reason code (e.g. `0x81`), closes |
+| CONNECT over 16 KiB (before login only small packets) | CONNACK `0x95` Packet too large |
+| CONNECT asking for extended auth | CONNACK `0x8C` Bad authentication method |
+| CONNECT with a retained Will | CONNACK `0x9A` Retain not supported |
+| Client id over 256 bytes | CONNACK `0x85` Client Identifier not valid |
+| Valid CONNECT | CONNACK Success: Receive Maximum, Maximum Packet Size, Retain / Shared / Subscription-Identifier *not* available, assigned client id if it sent none, Server Keep Alive 600 if it asked for more (or 0) |
+| Says it accepts only tiny packets (Maximum Packet Size) | nothing bigger is ever sent; if even CONNACK doesn't fit, closes |
+| PINGREQ | PINGRESP |
+| SUBSCRIBE / UNSUBSCRIBE | stub SUBACK (QoS 0 granted, `0x9E` for `$share/`) / UNSUBACK (Success, `0x11` for `$share/`) until Phase 3 |
+| PUBLISH QoS 0 / 1 / 2 | dropped / PUBACK `0x10` / PUBREC `0x10` → PUBCOMP, until Phase 3 |
+| Oversize or malformed packet | DISCONNECT `0x95` / `0x81`, closes |
+| Large packet while the shared 32 MiB buffer budget is full | DISCONNECT `0x97` Quota exceeded |
+| Large packet (> 16 KiB) not completed within 30 s | DISCONNECT `0x97` Quota exceeded |
+| More than 32 User Properties in a packet, or 32 filters in a SUBSCRIBE / UNSUBSCRIBE | CONNACK / DISCONNECT `0x95` Packet too large |
+| A reply that would exceed the client's Maximum Packet Size | DISCONNECT `0x95` (CONNACK: closes without sending) |
+| Never reads our replies | gives up after `write_timeout` (10 s) |
+
+After every final packet (DISCONNECT or a refusing CONNACK) the socket is
+closed gracefully, so the client can read it before the connection goes away.
+**Memory is bounded** (ADR-020). Measured with 1,000 clients (release build):
+10 MB idle, 11 MB after one 256 KiB message each, 34 MB with 1,000 half-sent
+256 KiB messages (the shared budget caps it), 38 MB with a 16 KB Will each, and
+47 MB with every attack combined. Packets built to blow up in memory (thousands
+of tiny User Properties, 87,000 topic filters) are refused with `0x95`. On paper
+the worst case with defaults is ~65 MB; the ADR has the full table and the
+knobs to lower it.
+
+The protocol decisions live in `Session` (synchronous, unit-tested without a
+network); `handle_connection` only does I/O and timers. Tests run on an
+in-memory pipe with a paused clock, so a 45-second keep-alive test takes
+microseconds. `scripts/interop.sh` checks all of this against real
+`mosquitto_sub` / `mosquitto_pub`.
+
+---
+
 ## 6. How the codec grows
 
 `Packet` is an `enum`. Every `match` on it must handle every variant, so each
@@ -434,8 +530,8 @@ classDiagram
 
 Field lists are a sketch; the real structs are designed in their slice.
 
-After the codec, Phase 2 wraps it for `tokio`, so a TCP stream becomes a
-stream of `Packet`s:
+Phase 2 wraps the codec for `tokio`, so a TCP stream becomes a stream of
+`Packet`s (details in section 5.3):
 
 ```mermaid
 flowchart LR
@@ -453,6 +549,7 @@ flowchart LR
 | No `unwrap()` / `expect()` outside tests | workspace clippy lints, `-D warnings` in CI |
 | No `buf[i]` or unchecked `a + b` in the codec | `clippy::indexing_slicing`, `arithmetic_side_effects` in `kestrel-codec` |
 | No `unsafe` | `unsafe_code = "forbid"` |
+| Every connection is bounded | connect timeout, keep-alive (capped at 600 s), write timeout, max packet size (16 KiB before CONNACK), shared large-packet budget, max connections (`ConnectionConfig`, `BrokerConfig`, ADR-019/020) |
 | Protocol crates run without an OS (`no_std + alloc`) | `make nostd` / CI build for `thumbv7em-none-eabihf`, a microcontroller target with no `std` (ADR-014) |
 | Untrusted input never panics | property tests + `cargo fuzz` (`make fuzz`; decoder fuzzed ≥ 1 h with a round-trip oracle) |
 | Interoperates with Mosquitto | golden tests replay bytes captured from `mosquitto_pub` / `mosquitto_sub` ([capture.py](crates/kestrel-codec/tests/golden/capture.py)) and from a real `mosquitto` broker ([capture_broker.py](crates/kestrel-codec/tests/golden/capture_broker.py)); the `.bin` fixtures are committed on purpose |

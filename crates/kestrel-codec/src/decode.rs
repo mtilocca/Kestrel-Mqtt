@@ -20,6 +20,57 @@ use crate::{
 /// checked as soon as the length is known, *before* waiting for the body, so
 /// a peer can't make us buffer 256 MB by announcing a huge packet.
 pub fn decode(buf: &mut BytesMut, max_packet_size: u32) -> Result<Option<Packet>, DecodeError> {
+    let Some(frame) = frame(buf)? else {
+        return Ok(None);
+    };
+    let FrameInfo {
+        header,
+        header_len,
+        total_len,
+    } = frame;
+
+    if usize::try_from(max_packet_size).is_ok_and(|max| total_len > max) {
+        return Err(DecodeError::PacketTooLarge {
+            size: total_len,
+            max: max_packet_size,
+        });
+    }
+
+    if buf.len() < total_len {
+        return Ok(None);
+    }
+
+    // Cut exactly one packet off the front. `split_to` + `freeze` doesn't copy:
+    // the new `Bytes` points into the same allocation as `buf`.
+    let mut body = buf.split_to(total_len).freeze();
+    body.advance(header_len);
+
+    decode_body(header, &mut body).map(Some)
+}
+
+/// Total size in bytes (fixed header included) of the packet at the front of
+/// `buf`, as soon as its fixed header is complete.
+///
+/// * `Ok(Some(size))`: the header is complete; the whole packet is `size` bytes.
+/// * `Ok(None)`: fewer than 2–5 header bytes have arrived yet.
+/// * `Err(_)`: the first byte or the length field is invalid.
+///
+/// Lets a caller plan memory *before* the body arrives: refuse, or reserve
+/// exactly `size` bytes of buffer instead of letting it grow by doubling.
+pub fn packet_size(buf: &[u8]) -> Result<Option<usize>, DecodeError> {
+    Ok(frame(buf)?.map(|f| f.total_len))
+}
+
+/// What the fixed header tells us before the body arrives.
+struct FrameInfo {
+    header: FixedHeader,
+    header_len: usize,
+    total_len: usize,
+}
+
+/// Parses the fixed header at the front of `buf` (shared by `decode` and
+/// `packet_size`). `Ok(None)` = header not complete yet.
+fn frame(buf: &[u8]) -> Result<Option<FrameInfo>, DecodeError> {
     // `let ... else` is "destructure or bail out". `split_first` returns
     // `None` on an empty slice instead of panicking like `buf[0]` would.
     let Some((&first_byte, rest)) = buf.split_first() else {
@@ -42,24 +93,11 @@ pub fn decode(buf: &mut BytesMut, max_packet_size: u32) -> Result<Option<Packet>
     let total_len = header_len
         .checked_add(body_len)
         .ok_or(DecodeError::MalformedVarInt)?;
-
-    if usize::try_from(max_packet_size).is_ok_and(|max| total_len > max) {
-        return Err(DecodeError::PacketTooLarge {
-            size: total_len,
-            max: max_packet_size,
-        });
-    }
-
-    if buf.len() < total_len {
-        return Ok(None);
-    }
-
-    // Cut exactly one packet off the front. `split_to` + `freeze` doesn't copy:
-    // the new `Bytes` points into the same allocation as `buf`.
-    let mut body = buf.split_to(total_len).freeze();
-    body.advance(header_len);
-
-    decode_body(header, &mut body).map(Some)
+    Ok(Some(FrameInfo {
+        header,
+        header_len,
+        total_len,
+    }))
 }
 
 fn decode_body(header: FixedHeader, body: &mut Bytes) -> Result<Packet, DecodeError> {
@@ -179,6 +217,24 @@ mod tests {
             let mut buf = BytesMut::from(input);
             assert_eq!(decode(&mut buf, MAX), Err(expected), "input {input:02X?}");
         }
+    }
+
+    #[test]
+    fn packet_size_from_header_alone() {
+        assert_eq!(packet_size(&[]), Ok(None));
+        assert_eq!(packet_size(&[0x30]), Ok(None));
+        assert_eq!(packet_size(&[0x30, 0x80]), Ok(None), "length not complete");
+        assert_eq!(packet_size(&[0xC0, 0x00]), Ok(Some(2)));
+        // PUBLISH announcing 200 bytes: 1 + 2 length bytes + 200 = 203.
+        assert_eq!(packet_size(&[0x30, 0xC8, 0x01]), Ok(Some(203)));
+        assert_eq!(
+            packet_size(&[0x00, 0x00]),
+            Err(DecodeError::InvalidPacketType(0))
+        );
+        assert_eq!(
+            packet_size(&[0x30, 0x80, 0x80, 0x80, 0x80]),
+            Err(DecodeError::MalformedVarInt)
+        );
     }
 
     #[test]

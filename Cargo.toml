@@ -21,6 +21,16 @@ bytes = { version = "1.12.2", default-features = false }
 thiserror = { version = "2.0.21", default-features = false }
 proptest = "1.11.0"
 
+# Async runtime and networking (std only: kestrel-mqtt, kestrel-broker).
+# Features kept minimal (docs/05-libraries.md): every feature is code in the binary.
+kestrel-codec = { path = "crates/kestrel-codec", version = "0.0.0" }
+kestrel-mqtt = { path = "crates/kestrel-mqtt", version = "0.0.0" }
+tokio = { version = "1.54.1", default-features = false }
+tokio-util = { version = "0.7.20", default-features = false }
+futures-util = { version = "0.3.34", default-features = false }
+tracing = { version = "0.1.44", default-features = false }
+tracing-subscriber = { version = "0.3.23", default-features = false }
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_debug_implementations = "warn"

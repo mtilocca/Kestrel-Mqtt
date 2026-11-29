@@ -130,7 +130,16 @@ you natural practice with traits, generics and `dyn Trait`.
 |----------|---------------|--------------|
 | Max connections | 1,000 | yes |
 | Max packet size (inbound) | 256 KiB | yes (MQTT 5 *Maximum Packet Size*) |
-| Read buffer per connection | 4 KiB growing to max packet size | yes |
+| Max packet size before CONNACK | 16 KiB (`small_packet_limit`) | yes |
+| Buffer for partially received packets > 16 KiB, all clients together | 32 MiB (`large_packet_budget`) | yes |
+| Read buffer per connection | 4 KiB, grows to exactly one packet, shrinks back after a large one | yes |
+| Max keep-alive (Server Keep Alive) | 600 s | yes |
+| Client Identifier length | 256 bytes | yes |
+| Write timeout (client not reading) | 10 s | yes |
+| Write buffer per connection | 1 KiB, grows for a big reply, shrinks back | no |
+| Large packet (> 16 KiB) completion time | 30 s (`large_packet_timeout`) | yes |
+| User Properties per packet | 32 | yes |
+| Topic filters per SUBSCRIBE / UNSUBSCRIBE | 32 | yes |
 | Outbound queue per client | 1,000 messages | yes |
 | Receive Maximum (in-flight QoS 1/2) | 32 | yes |
 | Topic length | 1 KiB | yes |

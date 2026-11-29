@@ -474,6 +474,8 @@ apart from functions.
 | `T: A + B` | generic `T` that implements A and B | `non_zero<T: PartialEq + Default>` |
 | `as` | numeric cast | `self.reason_code as u8` |
 | no `;` at the end | that expression is the return value | `Ok(packet)` |
+| `async fn` / `.await` | a function returning a future / wait for one | `handle_connection(...).await` |
+| `async move { .. }` | a future that owns what it uses | the task in `kestrel-broker` `serve` |
 
 ---
 
@@ -495,3 +497,45 @@ apart from functions.
   `DisconnectProperties::decode` and run the tests. Which tests fail and why?
 * In `name.rs`, try to return `&str` from a function that builds a local
   `String`. Read the lifetime error, then fix it by returning `String`.
+
+---
+
+## 15. Async Rust (Phase 2: `kestrel-mqtt`, `kestrel-broker`)
+
+The broker handles thousands of connections with a few threads. Rust does
+this with `async`/`await` on the **tokio** runtime.
+
+| Concept | In Kestrel | Go / Python analogy |
+| --- | --- | --- |
+| `async fn f()` returns a **future**: work not started yet | `handle_connection(stream, cfg)` | Python: calling a coroutine function |
+| `.await` runs it, pausing this task while it waits | `framed.next().await` | `await` in Python |
+| `tokio::spawn(fut)` runs a future as an independent **task** | one per client in `serve` | `go f()` |
+| `tokio::select! { a => .., b => .. }` takes whichever finishes first | packet vs keep-alive timer | Go `select` |
+| **Dropping** a future cancels it | `timeout(d, fut)` drops `fut` after `d` | `context.WithTimeout` |
+| `Arc<T>`: shared ownership across tasks | `Arc<ConnectionConfig>` | a pointer the GC keeps alive |
+| `Send + 'static` on spawned futures | why the task gets `async move` + `Arc` | (Go doesn't check this) |
+
+Four things that surprise newcomers:
+
+1. **Futures are lazy.** `let f = handle_connection(s, cfg);` does nothing.
+   Only `.await` or `tokio::spawn(f)` makes it run.
+2. **`'static` for spawned tasks.** The task may outlive the function that
+   spawned it, so it can't borrow local variables; it must *own* its data.
+   That's why `serve` clones an `Arc` and moves it in with `async move`.
+3. **Cancellation is just `drop`.** In `select!`, the branch that loses is
+   dropped. That is only safe for "cancel-safe" futures: `framed.next()` is,
+   because partially read bytes stay in `Framed`'s buffer.
+4. **`Drop` releases resources, always.** A connection's slot
+   (`OwnedSemaphorePermit` in `kestrel-broker`) and its share of the
+   large-packet budget (`kestrel-mqtt/src/budget.rs`) are values whose `Drop`
+   gives them back, whether the task ends normally, errors, panics or is
+   cancelled. No `defer`, no `finally`: the compiler inserts the drop.
+
+Read in this order: `kestrel-broker/src/main.rs` (runtime setup, no
+`#[tokio::main]` magic) → `kestrel-broker/src/lib.rs` (`serve`, the accept
+loop) → `kestrel-mqtt/src/connection.rs` (`handle_connection`, `select!`) →
+`kestrel-mqtt/src/session.rs` (the rules, plain sync code).
+
+Tests use `#[tokio::test(start_paused = true)]`: tokio's clock stands still and
+jumps to the next timer whenever all tasks are waiting, so timeout tests are
+instant and deterministic (`kestrel-mqtt/tests/connection.rs`).

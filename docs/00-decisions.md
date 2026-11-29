@@ -130,6 +130,158 @@ mark as *Superseded* instead.
   implementation. The core gets the same treatment as the codec: no `std`,
   property tests, fuzzing, `thumbv7em` build in CI.
 
+### ADR-016 — Phase 2 crate layout, binary and development port
+- **Context:** Phase 2 brings the first async code and the first `main()`.
+- **Decision:** `kestrel-mqtt` holds the tokio side of the protocol
+  (`MqttCodec`, `handle_connection`, `Session`); `kestrel-broker` holds the
+  accept loop, broker-wide limits and a thin `kestrel-broker` binary. The
+  connection code is generic over `AsyncRead + AsyncWrite`, so TLS (Phase 6)
+  and in-memory test pipes reuse it unchanged. Default bind is
+  `127.0.0.1:1884`: localhost only (secure by default), and not 1883 so it
+  doesn't clash with a Mosquitto already running during development.
+- **Consequences:** `kestrel-cli` (Phase 5) replaces the temporary binary and
+  brings a config file; the standard port 1883 becomes the configured default
+  there. The runtime flavour is chosen with `KESTREL_WORKER_THREADS`
+  (`1` = current-thread, ADR-009).
+
+### ADR-017 — Connection = async I/O shell around a synchronous `Session`
+- **Context:** Protocol rules (what to answer, when to disconnect) are easy
+  to get wrong and hard to test through sockets and timers.
+- **Decision:** `Session::handle(packet) -> Action` is plain synchronous code
+  with no I/O (same sans-I/O idea as the codec). `handle_connection` only reads,
+  writes and runs timers. Async behaviour (timeouts, keep-alive) is tested over
+  `tokio::io::duplex` with a paused clock (`start_paused = true`), real TCP
+  only for the accept loop.
+- **Consequences:** fast deterministic tests (a 45 s keep-alive test runs in
+  microseconds). Phase 3 grows `Session` (subscriptions, routing commands);
+  the I/O shell gains a second `select!` branch for outbound messages.
+
+### ADR-018 — CONNACK advertises only what the broker really does
+- **Context:** Until Phase 3 there is no routing, no retained store, no shared
+  subscriptions, no subscription identifiers, no topic aliases.
+- **Decision:** CONNACK sends Retain Available = 0, Shared Subscription
+  Available = 0, Subscription Identifiers Available = 0, no Topic Alias Maximum
+  (= 0). Clients that use them anyway are disconnected with the matching reason
+  code (`0x9A`, `0xA1`, `0x94`). A CONNECT whose **Will has Retain = 1** is refused
+  with CONNACK `0x9A` [MQTT-3.2.2-13]. SUBSCRIBE / PUBLISH get honest stub acks
+  (QoS 0 granted; `0x10 No matching subscribers`); UNSUBSCRIBE gets `0x00 Success`
+  to mirror the granted SUBACK (there is no subscription table to consult yet),
+  except `0x11 No subscription existed` for `$share/` filters, which SUBACK refused.
+- **Shared subscription filters:** the spec allows either DISCONNECT `0x9E` or a
+  per-filter `0x9E` in SUBACK. We chose the lenient per-filter reading: the other
+  filters of the same SUBSCRIBE still succeed and the client stays connected.
+- **Wills** (without Retain) are accepted but **not published yet**: there is
+  no router before Phase 3. A client relying on its Will today gets nothing.
+- **Consequences:** real clients work and adapt (mosquitto_pub clears RETAIN
+  itself when Retain Available = 0). Each flag flips as its phase lands.
+
+### ADR-019 — Every connection is bounded
+- **Context:** Security baseline (docs/04): limits from the first line of
+  network code.
+- **Decision:** connect timeout (10 s), keep-alive enforcement (1.5 × K),
+  **keep-alive capped at 600 s by default** (a client asking for more, or for 0,
+  is told 600 via Server Keep Alive), write timeout (10 s: a client that never
+  reads can't pin a task), max connections via a semaphore, memory bounds of
+  ADR-020. Over the connection limit, sockets are closed right after accept (no
+  CONNACK: that would require reading CONNECT first). MQTT 3.x clients get a
+  3.1.1-format CONNACK "unacceptable protocol version" they can parse. After
+  any final packet (DISCONNECT, refusing CONNACK) the socket is closed
+  **gracefully**: write half shut down (FIN), then input drained for at most
+  1 s / 64 KiB, so a TCP reset can't destroy the final packet before the client
+  reads it.
+- **Keep-alive trade-off:** without a cap, `keep_alive = 0` lets a vanished
+  client (power cut, half-open TCP) hold a connection slot forever. With 600 s
+  it's freed within 15 minutes; battery devices that wanted to ping less often
+  must ping every 10 minutes. Configurable (`max_keep_alive`, `None` = no cap).
+- **Consequences:** per-IP limits, rate limiting and a polite `0x97`/`0x89`
+  refusal for overload are Phase 6 refinements. Accept errors (e.g. EMFILE) back
+  off from 10 ms to 1 s and are logged at most every 10 s.
+
+### ADR-020 — Memory per connection is bounded, not just limited
+- **Context:** Review findings F1 and N1–N3: 1,000 clients each sending one
+  256 KiB packet left the broker at 277 MB, because the read buffer kept that
+  packet's allocation; half-sent packets or CONNECTs held 260 MB; a legal 16 KiB
+  CONNECT of tiny User Properties, kept for the whole connection, decoded to
+  ~190 KB (209 MB for 1,000); a 256 KiB UNSUBSCRIBE left an 87 KB reply buffer
+  behind (114 MB). docs/01 §6 targets < 64 MB with 1,000 clients.
+- **Decision:**
+  1. **Before CONNACK only small packets** (`small_packet_limit`, 16 KiB): an
+     unauthenticated socket can't make us buffer more. 16 KiB fits any realistic
+     CONNECT (client id, credentials, a will message up to ~15 KiB).
+  2. **Large packets reserve from a broker-wide budget** (`large_packet_budget`,
+     32 MiB) while they arrive, sized from the fixed header before the body is
+     buffered (`kestrel_codec::packet_size`). If the budget is used up: DISCONNECT
+     `0x97 Quota exceeded`. Reservations are semaphore permits, returned by
+     `Drop` when the packet completes or the connection ends, so they can't leak.
+  3. **Exact buffer growth:** the read buffer grows to the announced packet size,
+     not by doubling.
+  4. **Shrink after use:** after a large packet the read buffer is replaced by a
+     fresh 4 KiB one. Checking `capacity()` is not enough: after `split_to` the
+     emptied buffer still shares the packet's allocation and reclaims it on the
+     next read, so the codec flags large packets explicitly.
+  5. **Client ids** over `max_client_id_len` (256 bytes) are refused with CONNACK
+     `0x85`; client-chosen strings are truncated to 64 characters in logs.
+  6. **The client's Maximum Packet Size** is honoured on everything we send
+     [MQTT-3.1.2-24]. We send no optional properties (Reason String, User
+     Property) that could be dropped to make a packet fit; the remaining
+     CONNACK properties can't be left out (Assigned Client Identifier is
+     mandatory for an empty client id, and absent capability properties mean
+     "supported"). A CONNACK that doesn't fit isn't sent and the connection is
+     closed; any later reply that doesn't fit is replaced by a 3-byte
+     DISCONNECT `0x95` (plain close if even that doesn't fit).
+  7. **The CONNECT is not kept** (N1): after CONNACK only the keep-alive and the
+     Will survive, the Will with its `Bytes` fields copied out of the receive
+     buffer (`Bytes::copy_from_slice`) so they don't pin it.
+  8. **Per-packet limits** (N1, N2): at most `max_user_properties` = 32 User
+     Properties per packet (CONNECT: its own plus the Will's) and
+     `max_topic_filters` = 32 filters per SUBSCRIBE / UNSUBSCRIBE. Over the limit:
+     CONNACK `0x95` before connect, DISCONNECT `0x95` after. `0x95 Packet too
+     large` was chosen over `0x99 Payload format invalid` (which is about the
+     application payload): the packet is legal MQTT but bigger, in structure,
+     than this server accepts. The limits are checked after decoding, so one
+     oversized packet still costs a transient allocation (up to a few MB for
+     256 KiB of tiny items) while it's decoded and refused; that's bounded by
+     the number of worker threads, and freed at once.
+  9. **The write buffer** starts at 1 KiB (not `Framed`'s 8 KiB) and, like the
+     read buffer, is swapped for a fresh one after a reply over 16 KiB. It has
+     the same shared-allocation trap (after a write, `advance` moves its start
+     inside the same allocation), so the codec flags large encodes too.
+  10. **Large packets must complete within `large_packet_timeout`** (30 s,
+      ≥ ~9 KB/s for 256 KiB) or get DISCONNECT `0x97` (N3). Trade-off: without
+      it, 128 clients sending 256 KiB minus 10 bytes could hold the whole budget
+      for 1.5 × keep-alive (up to 900 s) and lock every other client out of
+      large messages; with it, the lock-out lasts at most ~60 s (the check
+      runs at least once per period, so a stall is noticed within 2 × 30 s), and
+      clients on links slower than ~9 KB/s can't send 256 KiB messages.
+- **Measured** (macOS `phys_footprint`, 1,000 clients, release build, reviewer
+  scripts; before → after):
+
+  | Attack | Before | After |
+  | --- | --- | --- |
+  | idle clients (reference) | 12 MB | 10 MB |
+  | one 256 KiB PUBLISH each, then idle (`big`) | 277 MB | 11 MB |
+  | 256 KiB PUBLISH minus 10 bytes each (`partial`) | 260 MB | 34 MB (budget-capped) |
+  | 256 KiB CONNECT header (`preconnect`) | 260 MB | 1.5 MB (refused from the header) |
+  | 16383 of 16384 CONNECT bytes (`pre16k`) | 24 MB | 22 MB |
+  | 16383 of 16384 PUBLISH bytes (`under16k`) | 30 MB | 27 MB |
+  | 16 KiB CONNECT of tiny User Properties (`props`) | 209 MB | 2 MB (refused, `0x95`) |
+  | 16 KiB CONNECT with ~16 KB Will (`willpin`) | 29 MB | 38 MB (Will copied and kept) |
+  | 256 KiB UNSUBSCRIBE, read the UNSUBACK (`unsub_read`) | 114 MB | 8 MB (refused, `0x95`) |
+  | 256 KiB SUBSCRIBE, read the SUBACK (`sub_read`) | 94 MB | 7 MB (refused, `0x95`) |
+  | `unsub_read` then `under16k` (`combo`) | 123 MB | 10 MB |
+  | all at once: 128 budget holders + 872 × (16 KB Will + 16383-byte PUBLISH) | (n/a) | 47 MB |
+
+- **Worst case on paper** (defaults): 1,000 × (≤ 16 KiB pending read + ≤ 16 KiB
+  copied Will + 1 KiB write + task) + 32 MiB budget ≈ 65 MB; the combined attack
+  above measured 47 MB. Not counted: the transient decode cost of a refused
+  oversized packet (point 8). Lowering `large_packet_budget` or
+  `small_packet_limit` lowers the bound proportionally.
+- **Consequences:** a client sending large messages while the budget is full is
+  disconnected rather than slowed down (simpler; backpressure can be revisited
+  with Phase 7 benchmarks). Phase 3 must keep in mind that a queued message's
+  payload `Bytes` keeps its whole receive allocation alive, and must count
+  retained Wills and queued messages against a memory budget of their own.
+
 ---
 
 ## Open questions (to answer when we reach the phase)

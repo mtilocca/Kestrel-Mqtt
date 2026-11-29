@@ -1,0 +1,28 @@
+[package]
+name = "kestrel-broker"
+description = "The Kestrel MQTT 5 broker: configuration, listener and accept loop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+kestrel-mqtt.workspace = true
+tokio = { workspace = true, features = ["net", "rt", "rt-multi-thread", "time", "macros", "sync"] }
+tracing = { workspace = true, features = ["std", "attributes"] }
+# Only the binary (src/main.rs) prints logs; the library just emits events.
+tracing-subscriber = { workspace = true, features = ["fmt", "ansi", "std"] }
+
+[dev-dependencies]
+# `test-util`: pausable clock for the backoff test.
+tokio = { workspace = true, features = ["test-util"] }
+kestrel-codec.workspace = true
+kestrel-topic.workspace = true
+tokio-util = { workspace = true, features = ["codec"] }
+futures-util = { workspace = true, features = ["sink", "std"] }
+bytes = { workspace = true, features = ["std"] }
