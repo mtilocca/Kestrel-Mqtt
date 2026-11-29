@@ -1,19 +1,24 @@
 #!/usr/bin/env bash
 # Runs the Kestrel broker and checks it against real Eclipse Mosquitto clients.
 #
-#   scripts/interop.sh            # needs mosquitto_pub / mosquitto_sub on PATH
-#   PORT=19999 scripts/interop.sh # pick another port
+#   scripts/interop.sh             # needs mosquitto_pub / mosquitto_sub on PATH
+#   PORT=19999 scripts/interop.sh  # pick another port
+#   ROUTING=0 scripts/interop.sh   # skip the message-delivery checks
 #
-# Phase 2 scope: connect, ping, keep-alive, stubbed SUBACK/PUBACK/PUBREC/PUBCOMP,
-# and clean refusals. Message delivery between clients arrives in Phase 3.
+# Phase 3 scope: connect, ping, keep-alive, the QoS 0/1/2 handshakes, clean
+# refusals, and message delivery between clients (delivered at QoS 0):
+# live messages, retained messages for late subscribers, and Wills.
+# ROUTING=0 runs only the checks that work without a real router (useful
+# while the router is being built).
 #
 # Manual check with a GUI client: MQTTX (https://mqttx.app), new connection to
-# 127.0.0.1:<port>, MQTT version 5.0. Connect, subscribe and ping should work;
-# "Retain" / shared subscriptions are reported as unsupported.
+# 127.0.0.1:<port>, MQTT version 5.0. Connect, subscribe, publish and see the
+# message arrive; shared subscriptions are reported as unsupported.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
 PORT="${PORT:-18830}"
+ROUTING="${ROUTING:-1}"
 HOST=127.0.0.1
 # Template with a path: portable between macOS and Linux `mktemp`.
 LOG="$(mktemp "${TMPDIR:-/tmp}/kestrel-interop.XXXXXX")"
@@ -24,39 +29,108 @@ KESTREL_LOG=debug target/debug/kestrel-broker "$HOST:$PORT" >"$LOG" 2>&1 &
 BROKER=$!
 trap 'kill $BROKER 2>/dev/null; wait $BROKER 2>/dev/null' EXIT
 
-# Wait until the port accepts connections (`nc -z` connects without sending data).
-for _ in $(seq 50); do nc -z $HOST $PORT 2>/dev/null && break; sleep 0.1; done
+# Wait for the "listening" log line (a `nc -z` probe would show up in the
+# broker log as an empty connection).
+for _ in $(seq 50); do grep -q listening "$LOG" && break; sleep 0.1; done
 
 check() { # check NAME EXPECTED_REGEX OUTPUT
   if grep -Eq "$2" <<<"$3"; then echo "PASS  $1"; else echo "FAIL  $1"; echo "$3" | sed 's/^/      /'; FAILED=1; fi
 }
+check_absent() { # check_absent NAME UNEXPECTED_REGEX OUTPUT
+  if grep -Eq "$2" <<<"$3"; then echo "FAIL  $1"; echo "$3" | sed 's/^/      /'; FAILED=1; else echo "PASS  $1"; fi
+}
+sub() { mosquitto_sub -V mqttv5 -h $HOST -p $PORT "$@"; }
+pub() { mosquitto_pub -V mqttv5 -h $HOST -p $PORT "$@"; }
+
+# --- Connection basics -------------------------------------------------------
 
 # -k 5: ping every 5 s (mosquitto's minimum); -W 12: stop after 12 s.
-out=$(mosquitto_sub -V mqttv5 -h $HOST -p $PORT -t sensors/# -k 5 -W 12 -d 2>&1)
-check "mosquitto_sub: CONNACK"                     "received CONNACK"   "$out"
-check "mosquitto_sub: SUBACK"                      "received SUBACK"    "$out"
-check "mosquitto_sub: keep-alive pings answered"   "received PINGRESP"  "$out"
+out=$(sub -t sensors/# -q 1 -k 5 -W 12 -d 2>&1)
+check "mosquitto_sub: CONNACK"                     "received CONNACK"        "$out"
+check "mosquitto_sub: SUBACK"                      "received SUBACK"         "$out"
+check "mosquitto_sub: QoS 1 asked, QoS 0 granted"  "Subscribed \(mid: 1\): 0" "$out"
+check "mosquitto_sub: keep-alive pings answered"   "received PINGRESP"       "$out"
 
 for q in 0 1 2; do
-  out=$(mosquitto_pub -V mqttv5 -h $HOST -p $PORT -t sensors/a -m "qos $q" -q $q -d 2>&1)
+  out=$(pub -t sensors/a -m "qos $q" -q $q -d 2>&1)
   rc=$?
   check "mosquitto_pub QoS $q: exit 0" "^0$" "$rc"
   case $q in
-    1) check "mosquitto_pub QoS 1: PUBACK"           "received PUBACK"  "$out" ;;
-    2) check "mosquitto_pub QoS 2: PUBREC + PUBCOMP" "received PUBCOMP" "$out" ;;
+    1) check "mosquitto_pub QoS 1: PUBACK Success"   "received PUBACK \(Mid: [0-9]+, RC:0\)"  "$out" ;;
+    2) check "mosquitto_pub QoS 2: PUBREC + PUBCOMP" "received PUBCOMP"                       "$out" ;;
   esac
 done
 
 out=$(mosquitto_pub -V mqttv311 -h $HOST -p $PORT -t t -m x 2>&1)
 check "MQTT 3.1.1 client refused cleanly" "unacceptable protocol version|Unsupported protocol version" "$out"
 
-# CONNACK says Retain Available = 0, so a well-behaved client clears RETAIN
-# itself (sends r0). The broker-side 0x9A refusal is covered by unit tests.
-out=$(mosquitto_pub -V mqttv5 -h $HOST -p $PORT -t t -m x -r -d 2>&1)
-check "client honours Retain Available = 0 (sends r0)" "sending PUBLISH \\(d0, q0, r0" "$out"
+# Retain Available is no longer 0, so the client keeps RETAIN (sends r1).
+out=$(pub -t interop/retain-flag -m x -r -d 2>&1)
+check "retained PUBLISH accepted (client sends r1)" "sending PUBLISH \(d0, q0, r1" "$out"
+pub -t interop/retain-flag -r -n >/dev/null 2>&1 # delete it again (empty retained message)
 
-out=$(mosquitto_sub -V mqttv5 -h $HOST -p $PORT -t '$share/g/t' -W 3 2>&1)
+out=$(sub -t '$share/g/t' -W 3 2>&1)
 check "shared subscription refused in SUBACK" "denied" "$out"
+
+# --- Message delivery (needs the router) -------------------------------------
+
+if [ "$ROUTING" = "1" ]; then
+  TMP_OUT="$(mktemp "${TMPDIR:-/tmp}/kestrel-interop-sub.XXXXXX")"
+
+  # Live delivery: one subscriber, three publishes at QoS 0/1/2 (all
+  # delivered at QoS 0 in Phase 3). -C 3: exit after 3 messages.
+  sub -t interop/live/# -C 3 -W 8 -v >"$TMP_OUT" 2>&1 &
+  SUB=$!
+  sleep 0.5
+  for q in 0 1 2; do pub -t interop/live/a -m "hello qos $q" -q $q >/dev/null 2>&1; done
+  wait $SUB
+  out=$(cat "$TMP_OUT")
+  check "delivery: QoS 0 publish reaches the subscriber" "interop/live/a hello qos 0" "$out"
+  check "delivery: QoS 1 publish reaches the subscriber" "interop/live/a hello qos 1" "$out"
+  check "delivery: QoS 2 publish reaches the subscriber" "interop/live/a hello qos 2" "$out"
+
+  # Retained message for a subscriber that arrives later.
+  pub -t interop/retained -m kept -r >/dev/null 2>&1
+  out=$(sub -t interop/retained -C 1 -W 3 -v 2>&1)
+  check "retained message delivered to a late subscriber" "interop/retained kept" "$out"
+  pub -t interop/retained -r -n >/dev/null 2>&1 # clean up
+
+  # Will published when the client is killed without a DISCONNECT.
+  sub -t interop/will/# -C 1 -W 6 -v >"$TMP_OUT" 2>&1 &
+  WATCH=$!
+  sleep 0.5
+  sub -t interop/x --will-topic interop/will/killed --will-payload bye -W 30 >/dev/null 2>&1 &
+  VICTIM=$!
+  sleep 0.5
+  kill -9 $VICTIM 2>/dev/null
+  wait $WATCH
+  check "Will published when a client is killed (SIGKILL)" "interop/will/killed bye" "$(cat "$TMP_OUT")"
+
+  # mosquitto_sub on Ctrl-C (SIGINT) sends DISCONNECT 0x04 "with Will
+  # Message": the Will must be published.
+  sub -t interop/will/# -C 1 -W 6 -v >"$TMP_OUT" 2>&1 &
+  WATCH=$!
+  sleep 0.5
+  sub -t interop/x --will-topic interop/will/ctrl-c --will-payload bye -W 30 >/dev/null 2>&1 &
+  VICTIM=$!
+  sleep 0.5
+  kill -INT $VICTIM 2>/dev/null
+  wait $WATCH
+  check "Will published on DISCONNECT 0x04 (mosquitto_sub Ctrl-C)" "interop/will/ctrl-c bye" "$(cat "$TMP_OUT")"
+
+  # A normal DISCONNECT (0x00, what mosquitto_pub sends at QoS 0) deletes
+  # the Will: nothing may arrive within 3 s.
+  sub -t interop/will/# -C 1 -W 3 -v >"$TMP_OUT" 2>&1 &
+  WATCH=$!
+  sleep 0.5
+  pub -t interop/x -m x --will-topic interop/will/normal --will-payload bye >/dev/null 2>&1
+  wait $WATCH
+  check_absent "Will NOT published after a normal DISCONNECT" "interop/will/normal" "$(cat "$TMP_OUT")"
+
+  rm -f "$TMP_OUT"
+else
+  echo "SKIP  message delivery checks (ROUTING=0)"
+fi
 
 echo
 if [ "$FAILED" -eq 0 ]; then

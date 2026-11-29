@@ -282,6 +282,68 @@ mark as *Superseded* instead.
   payload `Bytes` keeps its whole receive allocation alive, and must count
   retained Wills and queued messages against a memory budget of their own.
 
+### ADR-024 — The connection asks the router; the session stays synchronous
+- **Context:** Phase 3 routes SUBSCRIBE / UNSUBSCRIBE / PUBLISH through the
+  async `RouterHandle`, but `Session` is deliberately sync and I/O-free
+  (ADR-017), and the connection loop must also deliver what the router sends.
+- **Decision:** `Session::handle` returns *requests* (`Action::Subscribe`,
+  `Action::Unsubscribe`, `Action::Publish { message, ack }`); the connection
+  makes the router call and builds SUBACK / UNSUBACK from the answer with pure
+  functions (`suback`, `unsuback`). The loop's `select!` has three branches:
+  socket (`framed.next()`), outbox (`outbox.recv()`), timers. Branches only
+  report an `Event`; every send happens after `select!`, never inside it (a
+  cancelled half-write would corrupt the stream). PUBLISH payloads and
+  Correlation Data are copied once into their own `Bytes`
+  (`message_from_publish`) so queued or retained messages don't pin the
+  publisher's read buffer (ADR-020). PUBACK / PUBREC now answer Success; a QoS 2
+  retransmission (same id before PUBREL) is acknowledged again but not
+  forwarded twice. A client PUBLISH carrying Subscription Identifiers is a
+  protocol error ([MQTT-3.3.4-6]).
+- **Consequences:** the protocol rules stay unit-testable without sockets.
+  The connection waits on the router for SUBSCRIBE / UNSUBSCRIBE replies and
+  when the router's command channel is full (back-pressure on publishers); the
+  router never waits on a connection. If the router stops, clients get
+  DISCONNECT `0x8B` Server shutting down.
+
+### ADR-025 — Wills: published unless DISCONNECT 0x00; no sessions, so no delay
+- **Context:** spec 3.1.2.5 / 3.14.4: the Will is published when the
+  connection closes, except after the client's DISCONNECT with reason `0x00`.
+  Spec 3.1.3.2.2: it is published when the Will Delay Interval ends *or* the
+  session ends, whichever comes first.
+- **Decision:** on every exit path the connection calls
+  `router.disconnect(connection, will)` with the Will for any close except
+  `Closed::ClientDisconnect(Success)`: lost connection, keep-alive timeout,
+  protocol errors, write failures, DISCONNECT `0x04` (what `mosquitto_sub`
+  sends on Ctrl-C) or any other client reason. On a takeover the Will is
+  passed too; the router discards it (ADR-022), so that rule lives in one
+  place. Phase 3 keeps no sessions: CONNACK answers a client asking for a
+  non-zero Session Expiry with Session Expiry Interval 0 (the value the server
+  uses, spec 3.2.2.3.2), Session Present is always 0, and so the Will's
+  effective delay is min(Will Delay, 0) = 0: `Will::delay_secs` is always 0
+  for now.
+- **Consequences:** Wills go out immediately in Phase 3; the router's delay
+  machinery (router ADRs 021–023) is exercised by its unit tests until Phase 4
+  sessions grant a real Session Expiry, at which point `delay_secs` becomes
+  `min(Will Delay Interval, granted Session Expiry)`.
+
+### ADR-026 — CONNACK in Phase 3, and what deliveries look like
+- **Context:** CONNACK must only advertise what the broker does (ADR-018).
+- **Decision:** Retain Available, Wildcard Subscription Available and
+  Subscription Identifiers Available are left **absent**, which means
+  "supported" (spec defaults); Shared Subscription Available stays 0
+  (Phase 4); Topic Alias Maximum stays absent (= 0, no aliases). The Phase 2
+  refusals of retained PUBLISH (`0x9A`), retained Wills (`0x9A`) and
+  Subscription Identifiers (`0xA1`) are removed. Deliveries are always sent at
+  **QoS 0** without a packet id (QoS 1/2 delivery needs per-subscriber retry
+  state, Phase 4), with the RETAIN flag and Subscription Identifiers the
+  router put in the `Delivery`. A delivery bigger than the client's Maximum
+  Packet Size is discarded silently ([MQTT-3.1.2-25]; the connection
+  continues), whereas a too-big *reply* still ends the connection with
+  DISCONNECT `0x95`.
+- **Consequences:** `mosquitto_pub -r` keeps RETAIN set and late subscribers
+  get retained messages. SUBACK grants QoS 0 whatever was asked (the router
+  decides), so a client asking for QoS 1 sees "Granted QoS 0".
+
 ---
 
 ## Open questions (to answer when we reach the phase)
