@@ -24,6 +24,7 @@ proptest = "1.11.0"
 # Async runtime and networking (std only: kestrel-mqtt, kestrel-broker).
 # Features kept minimal (docs/05-libraries.md): every feature is code in the binary.
 kestrel-codec = { path = "crates/kestrel-codec", version = "0.0.0" }
+kestrel-core = { path = "crates/kestrel-core", version = "0.0.0" }
 kestrel-mqtt = { path = "crates/kestrel-mqtt", version = "0.0.0" }
 tokio = { version = "1.54.1", default-features = false }
 tokio-util = { version = "0.7.20", default-features = false }

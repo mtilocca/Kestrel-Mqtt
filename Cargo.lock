@@ -143,6 +143,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kestrel-core"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "kestrel-codec",
+ "kestrel-topic",
+ "tokio",
+]
+
+[[package]]
 name = "kestrel-mqtt"
 version = "0.0.0"
 dependencies = [
