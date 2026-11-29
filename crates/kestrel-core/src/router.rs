@@ -4,23 +4,33 @@
 //! (its methods and their signatures), `RouterClosed` and `spawn_router` are
 //! shared by both writers. `RouterCmd` and the task body are internal.
 //!
-//! SKELETON: the task below is a "null router": it registers connections and
-//! hands out outboxes, grants every subscription QoS 0 (refusing `$share/`),
-//! and drops every published message and will. Writer A replaces the body
-//! with the real router; the handle's behaviour stays as documented.
+//! # The actor pattern
+//!
+//! The router task owns a `RouterState` and nobody else can reach it.
+//! Connections hold a [`RouterHandle`] (the sending half of a channel) and
+//! ask for things by sending a `RouterCmd`; when they need an answer they
+//! include a `oneshot` channel for the reply. It's Go's "share memory by
+//! communicating": no `Mutex`, because there is exactly one owner.
+//!
+//! The task waits on two things with `select!`: the next command, and the
+//! deadline of the next delayed Will. The timer lives *inside* the actor, so
+//! firing a Will is just another event the single owner handles in order.
+//!
+//! The router itself never `.await`s a connection: deliveries use
+//! `try_send` into outboxes (ADR-021). If it awaited a slow subscriber, every
+//! publisher in the broker would wait with it.
 
-use std::collections::HashMap;
+use std::sync::Arc;
 
-use kestrel_codec::QoS;
 use kestrel_topic::TopicFilter;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio::time::{Instant, sleep_until};
 
-use crate::outbox::{Outbox, OutboxLimits, OutboxReceiver, outbox};
-use crate::types::{
-    ClientId, ConnectionId, DisconnectReason, Message, Outbound, SubscribeOutcome,
-    SubscriptionRequest, Will,
-};
+use crate::outbox::{OutboxLimits, OutboxReceiver};
+use crate::state::RouterState;
+use crate::stats::RouterStats;
+use crate::types::{ClientId, ConnectionId, Message, SubscribeOutcome, SubscriptionRequest, Will};
 
 /// Router limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +46,15 @@ pub struct RouterConfig {
     pub max_retained_messages: usize,
     /// Total bytes of retained messages (docs/01 §6: 32 MiB).
     pub max_retained_bytes: usize,
+    /// Bytes of queued deliveries across *all* outboxes (ADR-021). Each
+    /// message counts once however many outboxes hold it.
+    pub outbox_budget_bytes: usize,
+    /// Wills waiting for their delay, at most. Beyond it, a will is
+    /// published immediately instead of being lost (ADR-022).
+    pub max_pending_wills: usize,
+    /// Upper bound for Will Delay Interval, in seconds (docs/01 §6:
+    /// session expiry max 1 day).
+    pub max_will_delay_secs: u32,
 }
 
 impl Default for RouterConfig {
@@ -46,6 +65,9 @@ impl Default for RouterConfig {
             max_subscriptions_per_client: 100,
             max_retained_messages: 10_000,
             max_retained_bytes: 32 * 1024 * 1024,
+            outbox_budget_bytes: 32 * 1024 * 1024,
+            max_pending_wills: 1000,
+            max_will_delay_secs: 86_400,
         }
     }
 }
@@ -57,10 +79,6 @@ pub struct RouterClosed;
 /// Commands from connections to the router. Internal: connections use
 /// [`RouterHandle`].
 #[derive(Debug)]
-#[expect(
-    dead_code,
-    reason = "the skeleton's null router ignores some fields; the real router (Writer A) uses them, and then the compiler asks to remove this line"
-)]
 pub(crate) enum RouterCmd {
     Connect {
         client_id: ClientId,
@@ -88,6 +106,7 @@ pub(crate) enum RouterCmd {
 #[derive(Debug, Clone)]
 pub struct RouterHandle {
     tx: mpsc::Sender<RouterCmd>,
+    stats: Arc<RouterStats>,
 }
 
 impl RouterHandle {
@@ -164,6 +183,12 @@ impl RouterHandle {
         self.send(RouterCmd::Disconnect { connection, will }).await
     }
 
+    /// The router's counters (deliveries, drops, wills, queued bytes).
+    #[must_use]
+    pub fn stats(&self) -> &RouterStats {
+        &self.stats
+    }
+
     async fn send(&self, cmd: RouterCmd) -> Result<(), RouterClosed> {
         self.tx.send(cmd).await.map_err(|_| RouterClosed)
     }
@@ -175,50 +200,69 @@ impl RouterHandle {
 #[must_use]
 pub fn spawn_router(config: RouterConfig) -> (RouterHandle, JoinHandle<()>) {
     let (tx, rx) = mpsc::channel(config.command_capacity.max(1));
-    let task = tokio::spawn(null_router(config, rx));
-    (RouterHandle { tx }, task)
+    let counters = Arc::new(RouterStats::new(config.outbox_budget_bytes));
+    let router_state = RouterState::new(config, Arc::clone(&counters));
+    let task = tokio::spawn(run(router_state, rx));
+    (
+        RouterHandle {
+            tx,
+            stats: counters,
+        },
+        task,
+    )
 }
 
-/// SKELETON body. Writer A replaces it.
-async fn null_router(config: RouterConfig, mut rx: mpsc::Receiver<RouterCmd>) {
-    // client id → (connection, outbox)
-    let mut clients: HashMap<ClientId, (ConnectionId, Outbox)> = HashMap::new();
+/// The router task: a loop around [`RouterState`].
+async fn run(mut state: RouterState, mut rx: mpsc::Receiver<RouterCmd>) {
+    loop {
+        let deadline = state.next_will_deadline();
+        // A future that completes at the next Will deadline, or never.
+        let next_will = async {
+            match deadline {
+                Some(at) => sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            // Both branches are cancel-safe: `recv` loses nothing, and the
+            // timer is simply recreated (from the state) on the next loop.
+            cmd = rx.recv() => match cmd {
+                Some(cmd) => handle(&mut state, cmd),
+                None => break, // every RouterHandle dropped: shut down
+            },
+            () = next_will => state.publish_due_wills(Instant::now()),
+        }
+    }
+}
 
-    while let Some(cmd) = rx.recv().await {
-        match cmd {
-            RouterCmd::Connect {
-                client_id,
-                connection,
-                reply,
-            } => {
-                let (tx, rx_box) = outbox(config.outbox);
-                if let Some((_, old)) = clients.insert(client_id, (connection, tx)) {
-                    let _ = old.try_send(Outbound::Disconnect(DisconnectReason::SessionTakenOver));
-                }
-                let _ = reply.send(rx_box);
-            }
-            RouterCmd::Subscribe {
-                requests, reply, ..
-            } => {
-                let outcomes = requests
-                    .iter()
-                    .map(|r| {
-                        if r.filter.is_shared() {
-                            SubscribeOutcome::SharedNotSupported
-                        } else {
-                            SubscribeOutcome::Granted(QoS::AtMostOnce)
-                        }
-                    })
-                    .collect();
-                let _ = reply.send(outcomes);
-            }
-            RouterCmd::Unsubscribe { filters, reply, .. } => {
-                let _ = reply.send(vec![false; filters.len()]);
-            }
-            RouterCmd::Publish(_) => {}
-            RouterCmd::Disconnect { connection, .. } => {
-                clients.retain(|_, (c, _)| *c != connection);
-            }
+/// Applies one command. Replies use `oneshot::Sender::send`, which never
+/// waits; if the connection already gave up, the reply is just dropped.
+fn handle(state: &mut RouterState, cmd: RouterCmd) {
+    match cmd {
+        RouterCmd::Connect {
+            client_id,
+            connection,
+            reply,
+        } => {
+            let _ = reply.send(state.connect(client_id, connection));
+        }
+        RouterCmd::Subscribe {
+            connection,
+            requests,
+            reply,
+        } => {
+            let _ = reply.send(state.subscribe(connection, requests));
+        }
+        RouterCmd::Unsubscribe {
+            connection,
+            filters,
+            reply,
+        } => {
+            let _ = reply.send(state.unsubscribe(connection, filters));
+        }
+        RouterCmd::Publish(message) => state.publish(message),
+        RouterCmd::Disconnect { connection, will } => {
+            state.disconnect(connection, will, Instant::now());
         }
     }
 }
@@ -226,7 +270,12 @@ async fn null_router(config: RouterConfig, mut rx: mpsc::Receiver<RouterCmd>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kestrel_codec::SubscriptionOptions;
+    use crate::types::{DisconnectReason, MessageProperties, Outbound};
+    use bytes::Bytes;
+    use kestrel_codec::{QoS, SubscriptionOptions};
+    use kestrel_topic::TopicName;
+    use std::time::Duration;
+    use tokio::time::timeout;
 
     fn request(filter: &str) -> SubscriptionRequest {
         SubscriptionRequest {
@@ -236,8 +285,26 @@ mod tests {
         }
     }
 
+    fn message(topic: &str, payload: &str, retain: bool) -> Message {
+        Message {
+            topic: TopicName::parse(topic).unwrap(),
+            payload: Bytes::copy_from_slice(payload.as_bytes()),
+            qos: QoS::AtMostOnce,
+            retain,
+            properties: MessageProperties::default(),
+            origin: None,
+        }
+    }
+
+    fn payload(outbound: Option<Outbound>) -> String {
+        match outbound {
+            Some(Outbound::Deliver(d)) => String::from_utf8(d.message.payload.to_vec()).unwrap(),
+            other => panic!("expected a delivery, got {other:?}"),
+        }
+    }
+
     #[tokio::test]
-    async fn null_router_contract() {
+    async fn handle_contract() {
         let (router, task) = spawn_router(RouterConfig::default());
         let id: ClientId = "c".into();
         let first = ConnectionId::new();
@@ -254,12 +321,9 @@ mod tests {
                 SubscribeOutcome::SharedNotSupported
             ]
         );
-        assert_eq!(
-            router
-                .unsubscribe(first, vec![TopicFilter::parse("a/#").unwrap()])
-                .await,
-            Ok(vec![false])
-        );
+        let a = || TopicFilter::parse("a/#").unwrap();
+        assert_eq!(router.unsubscribe(first, vec![a()]).await, Ok(vec![true]));
+        assert_eq!(router.unsubscribe(first, vec![a()]).await, Ok(vec![false]));
 
         // Takeover: the old connection is told to close.
         let second = ConnectionId::new();
@@ -271,6 +335,107 @@ mod tests {
 
         router.disconnect(second, None).await.unwrap();
         drop(router);
-        task.await.unwrap();
+        task.await.unwrap(); // the task ends once every handle is gone
+    }
+
+    #[tokio::test]
+    async fn retained_messages_are_queued_before_the_subscribe_reply() {
+        let (router, _task) = spawn_router(RouterConfig::default());
+        router.publish(message("t", "kept", true)).await.unwrap();
+        let conn = ConnectionId::new();
+        let mut rx = router.connect("s".into(), conn).await.unwrap();
+        router.subscribe(conn, vec![request("t")]).await.unwrap();
+        // Already queued when `subscribe` returned: no waiting needed.
+        let first = rx.try_recv();
+        assert_eq!(payload(first), "kept");
+    }
+
+    /// A subscriber that never reads doesn't slow the router down: every
+    /// message still reaches a fast subscriber promptly, and the slow one's
+    /// extra messages are dropped and counted.
+    #[tokio::test]
+    async fn slow_subscriber_does_not_block_others() {
+        let config = RouterConfig {
+            outbox: OutboxLimits {
+                max_messages: 10,
+                max_bytes: usize::MAX,
+            },
+            ..RouterConfig::default()
+        };
+        let (router, _task) = spawn_router(config);
+        let slow = ConnectionId::new();
+        let _slow_rx = router.connect("slow".into(), slow).await.unwrap(); // never read
+        let fast = ConnectionId::new();
+        let mut fast_rx = router.connect("fast".into(), fast).await.unwrap();
+        router.subscribe(slow, vec![request("t")]).await.unwrap();
+        router.subscribe(fast, vec![request("t")]).await.unwrap();
+
+        for i in 0..50 {
+            router
+                .publish(message("t", &i.to_string(), false))
+                .await
+                .unwrap();
+            let got = timeout(Duration::from_secs(1), fast_rx.recv())
+                .await
+                .unwrap();
+            assert_eq!(payload(got), i.to_string());
+        }
+        assert_eq!(
+            router.stats().dropped_deliveries(),
+            40,
+            "slow kept 10 of 50"
+        );
+        assert_eq!(router.stats().delivered(), 60);
+    }
+
+    /// The Will timer runs inside the router task. With tokio's clock paused,
+    /// time only moves when we say so, so the test is exact and instant.
+    #[tokio::test(start_paused = true)]
+    async fn delayed_will_through_the_task() {
+        let (router, _task) = spawn_router(RouterConfig::default());
+        let watcher = ConnectionId::new();
+        let mut w_rx = router.connect("watcher".into(), watcher).await.unwrap();
+        router
+            .subscribe(watcher, vec![request("status/#")])
+            .await
+            .unwrap();
+
+        let dev = ConnectionId::new();
+        let _dev_rx = router.connect("dev".into(), dev).await.unwrap();
+        let will = Will {
+            message: message("status/dev", "offline", false),
+            delay_secs: 30,
+        };
+        router.disconnect(dev, Some(will)).await.unwrap();
+
+        // 29 s: nothing yet.
+        assert!(timeout(Duration::from_secs(29), w_rx.recv()).await.is_err());
+        // Around 30 s: the will arrives.
+        let got = timeout(Duration::from_secs(2), w_rx.recv()).await.unwrap();
+        assert_eq!(payload(got), "offline");
+        assert_eq!(router.stats().wills_published(), 1);
+    }
+
+    #[tokio::test]
+    async fn queued_bytes_are_released_when_deliveries_are_taken() {
+        let (router, _task) = spawn_router(RouterConfig::default());
+        let conn = ConnectionId::new();
+        let mut rx = router.connect("s".into(), conn).await.unwrap();
+        router.subscribe(conn, vec![request("#")]).await.unwrap();
+        router
+            .publish(message("t", &"x".repeat(1000), false))
+            .await
+            .unwrap();
+        let _ = rx.recv().await;
+        assert_eq!(router.stats().queued_bytes(), 0);
+        router
+            .publish(message("t", &"x".repeat(1000), false))
+            .await
+            .unwrap();
+        // Wait until the router has processed it, then drop the receiver.
+        router.unsubscribe(conn, vec![]).await.unwrap();
+        assert!(router.stats().queued_bytes() > 1000);
+        drop(rx);
+        assert_eq!(router.stats().queued_bytes(), 0);
     }
 }
