@@ -14,6 +14,7 @@
 //! | 1                | Reason Code only, no properties           |
 //! | 2 or more        | Reason Code, then a property block        |
 
+use alloc::{string::String, vec::Vec};
 use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::encode::write_header;

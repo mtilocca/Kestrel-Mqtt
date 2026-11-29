@@ -19,6 +19,16 @@
 //! # Ok::<(), kestrel_topic::TopicError>(())
 //! ```
 
+// `no_std`: this crate only uses `core` + `alloc`, never the OS-dependent
+// parts of `std`, so it also builds for microcontrollers (ADR-014). Unit tests
+// (`cfg(test)`) still get `std`. CI proves it with a `thumbv7em-none-eabihf`
+// build, a target that has no `std` at all.
+#![cfg_attr(not(test), no_std)]
+
+// `String`, `Vec`, `Box`... live in `alloc`. In a `no_std` crate they must be
+// imported explicitly (see the `use alloc::...` lines in each module).
+extern crate alloc;
+
 mod error;
 mod filter;
 mod matching;

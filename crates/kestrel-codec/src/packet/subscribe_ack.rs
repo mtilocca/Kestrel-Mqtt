@@ -10,6 +10,7 @@
 //! Like the PUBLISH acks, both packets share one struct ([`SubscribeAck`]);
 //! only the allowed reason codes differ.
 
+use alloc::vec::Vec;
 use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::encode::write_header;

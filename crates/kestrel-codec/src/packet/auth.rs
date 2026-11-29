@@ -18,6 +18,7 @@
 //! (docs/04-security.md), but the codec supports the packet so a peer that
 //! sends one gets a proper answer instead of a decode error.
 
+use alloc::{string::String, vec::Vec};
 use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::encode::write_header;

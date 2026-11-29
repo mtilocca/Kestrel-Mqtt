@@ -29,7 +29,7 @@ kestrel/
 │   ├── kestrel-mqtt/         # MQTT front-end: connection task, session state machine, keepalive
 │   ├── kestrel-tls/          # rustls config loading, cert reload, client-identity extraction
 │   ├── kestrel-broker/       # Wires it all: config, listeners, shutdown, metrics, $SYS
-│   ├── kestrel-client/       # Minimal async MQTT 5 client (used by CLI + tests)
+│   ├── kestrel-client/       # MQTT 5 client: no_std sans-I/O core + tokio adapter (ADR-015)
 │   └── kestrel-cli/          # The `kestrel` binary: broker | pub | sub | admin | bench
 ├── tests/                    # Workspace-level integration & interop tests
 ├── fuzz/                     # cargo-fuzz targets (codec, topic parser, config)

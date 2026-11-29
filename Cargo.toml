@@ -14,8 +14,11 @@ authors = ["Kestrel contributors"]
 [workspace.dependencies]
 # Our own crates, so siblings can depend on them by name.
 kestrel-topic = { path = "crates/kestrel-topic", version = "0.0.0" }
-bytes = "1.12.2"
-thiserror = "2.0.21"
+# `default-features = false` drops their `std` feature: the codec and topic
+# crates are `no_std + alloc` (ADR-014). Crates that need std (the broker,
+# tests) turn it back on simply by depending on them with defaults.
+bytes = { version = "1.12.2", default-features = false }
+thiserror = { version = "2.0.21", default-features = false }
 proptest = "1.11.0"
 
 [workspace.lints.rust]

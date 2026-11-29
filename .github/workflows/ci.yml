@@ -30,6 +30,18 @@ jobs:
       - run: cargo nextest run --workspace
       - run: cargo test --workspace --doc
 
+  # kestrel-codec and kestrel-topic must stay `no_std + alloc` (ADR-014):
+  # build them for a microcontroller target that has no `std` at all.
+  no_std:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: thumbv7em-none-eabihf
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p kestrel-codec -p kestrel-topic --target thumbv7em-none-eabihf
+
   deny:
     runs-on: ubuntu-latest
     steps:

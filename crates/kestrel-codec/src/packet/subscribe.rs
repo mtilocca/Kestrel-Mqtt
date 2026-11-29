@@ -27,6 +27,7 @@
 //! whole packet (`DecodeError::InvalidTopicFilter`, reason code 0x8F): simpler
 //! and safer than half-accepting a SUBSCRIBE.
 
+use alloc::{string::String, vec::Vec};
 use bytes::{BufMut, Bytes, BytesMut};
 use kestrel_topic::TopicFilter;
 

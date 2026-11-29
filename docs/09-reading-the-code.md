@@ -76,6 +76,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+### Aside: `#![cfg_attr(not(test), no_std)]` at the top of our libraries
+
+Rust's standard library is three layers: `core` (needs nothing), `alloc`
+(needs a heap: `String`, `Vec`, `Box`) and `std` (needs an OS: files, sockets,
+threads, clocks). `kestrel-codec` and `kestrel-topic` only use the first two,
+so they declare `no_std` and also build for microcontrollers (ADR-014). That's
+why their modules start with lines like:
+
+```rust
+use alloc::{string::String, vec::Vec};  // not automatic without `std`
+```
+
+If you add `std::time::Instant` or a `HashMap` there, `make check` fails on the
+`thumbv7em-none-eabihf` build. That's the guard working, not a bug.
+
 ---
 
 ## 2. How files become a crate: modules

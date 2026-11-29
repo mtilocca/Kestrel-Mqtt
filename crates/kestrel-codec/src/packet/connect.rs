@@ -22,6 +22,7 @@
 //!   username   password  will retain  will QoS   will flag  clean start  reserved (0)
 //! ```
 
+use alloc::{borrow::ToOwned, string::String, vec::Vec};
 use core::fmt;
 
 use bytes::{BufMut, Bytes, BytesMut};

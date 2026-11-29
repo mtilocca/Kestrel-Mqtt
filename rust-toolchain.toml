@@ -1,3 +1,6 @@
 [toolchain]
 channel = "stable"
 components = ["rustfmt", "clippy", "rust-src", "rust-analyzer"]
+# Installed automatically by rustup. thumbv7em (ARM Cortex-M, no OS) proves the
+# protocol crates stay `no_std` (ADR-014, `make nostd`).
+targets = ["thumbv7em-none-eabihf"]

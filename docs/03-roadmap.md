@@ -217,8 +217,11 @@ QoS 2 exactly-once proven by a test that kills and reconnects the client mid-flo
 `CancellationToken`, feature flags in `Cargo.toml`.
 
 ### Steps
-1. `kestrel-client`: a minimal async client built on your codec (connect,
+1. `kestrel-client`: a minimal client built on your codec (connect,
    publish QoS 0/1/2, subscribe, auto ping). It's also your test client.
+   Per ADR-015, build it as a **sans-I/O, `no_std` core** (state machine:
+   bytes + time in, bytes + events out) plus a thin tokio adapter, so the
+   same core can later run in ESP32 / STM32 firmware.
 2. `kestrel pub` and `kestrel sub` per [06-cli.md](06-cli.md).
 3. `kestrel broker --config /etc/kestrel/kestrel.toml`: typed config, validation
    errors with line numbers (`toml` gives spans).

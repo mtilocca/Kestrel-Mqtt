@@ -1,4 +1,5 @@
 use crate::DecodeError;
+use alloc::boxed::Box;
 
 // One file per packet type lives in `src/packet/`. `packet.rs` + a `packet/`
 // folder is how Rust spells "module with submodules" (like a Go package

@@ -21,6 +21,7 @@
 //!    turn a list of `Property` into named fields and enforce the per-packet
 //!    rules: "is this property allowed here?" and "at most once".
 
+use alloc::string::String;
 use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::macros::byte_enum;

@@ -453,6 +453,7 @@ flowchart LR
 | No `unwrap()` / `expect()` outside tests | workspace clippy lints, `-D warnings` in CI |
 | No `buf[i]` or unchecked `a + b` in the codec | `clippy::indexing_slicing`, `arithmetic_side_effects` in `kestrel-codec` |
 | No `unsafe` | `unsafe_code = "forbid"` |
+| Protocol crates run without an OS (`no_std + alloc`) | `make nostd` / CI build for `thumbv7em-none-eabihf`, a microcontroller target with no `std` (ADR-014) |
 | Untrusted input never panics | property tests + `cargo fuzz` (`make fuzz`; decoder fuzzed ≥ 1 h with a round-trip oracle) |
 | Interoperates with Mosquitto | golden tests replay bytes captured from `mosquitto_pub` / `mosquitto_sub` ([capture.py](crates/kestrel-codec/tests/golden/capture.py)) and from a real `mosquitto` broker ([capture_broker.py](crates/kestrel-codec/tests/golden/capture_broker.py)); the `.bin` fixtures are committed on purpose |
 | Size limits checked before allocating | `decode()` rejects oversize packets from the header alone |

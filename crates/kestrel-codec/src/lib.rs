@@ -22,10 +22,19 @@
 //! with unit tests, property tests, golden bytes captured from Mosquitto's
 //! clients, and fuzzing (`make fuzz`).
 
+// `no_std`: this crate only uses `core` + `alloc`, never the OS-dependent
+// parts of `std`, so it also builds for microcontrollers (ADR-014). Unit tests
+// (`cfg(test)`) still get `std`. CI proves it with a `thumbv7em-none-eabihf`
+// build, a target that has no `std` at all.
+#![cfg_attr(not(test), no_std)]
 // This crate parses untrusted bytes from the network. These two lints make
 // every `buf[i]` (can panic) and every `a + b` (can overflow) a warning, which
 // CI turns into an error. Use `.get(i)` and `checked_add` instead.
 #![warn(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
+
+// `String`, `Vec`, `Box`... live in `alloc`. In a `no_std` crate they must be
+// imported explicitly (see the `use alloc::...` lines in each module).
+extern crate alloc;
 
 mod decode;
 mod encode;

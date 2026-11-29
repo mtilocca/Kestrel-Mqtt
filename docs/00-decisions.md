@@ -103,6 +103,33 @@ mark as *Superseded* instead.
   `0x90 Topic Name invalid`. The invariant holds again and is tested by a
   property test with targeted prefixes plus a fuzz target.
 
+### ADR-014 — `kestrel-codec` and `kestrel-topic` are `no_std + alloc`
+- **Context:** ADR-001 asked for a codec an MCU client could reuse. Neither
+  crate used anything from `std` beyond what `core` and `alloc` provide.
+- **Decision:** both crates are `#![cfg_attr(not(test), no_std)]` with
+  `extern crate alloc`; `bytes` and `thiserror` are used without their `std`
+  feature. Unit tests still get `std`.
+- **Consequences:** the same parser, tests and fuzzing serve the broker and a
+  future firmware client. Enforced by building for `thumbv7em-none-eabihf`
+  (a target with no `std`) in `make check` and CI. New code in these crates
+  imports `String`/`Vec`/`Box` from `alloc::` explicitly. An allocator is
+  still required on the device (e.g. `embedded-alloc`).
+
+### ADR-015 — Clients on microcontrollers, broker on Linux only
+- **Context:** Devices like ESP32 / STM32 should talk MQTT to the Kestrel
+  gateway using our own code. The broker itself stays on embedded Linux
+  (ADR-001, ADR-003); running it on an MCU is explicitly out of scope.
+- **Decision:** `kestrel-client` (Phase 5) is split in two:
+  1. a **sans-I/O client core** (`no_std + alloc`, like the codec): the
+     connect / keep-alive / QoS 1-2 / subscribe state machine. It takes
+     bytes and time in, gives bytes and events out, and owns no socket or clock;
+  2. a thin **tokio adapter** for Linux (used by `kestrel pub/sub` and tests).
+  An MCU adapter (`embassy-net`, or ESP-IDF sockets) can be added later on
+  top of the same core.
+- **Consequences:** The firmware and the CLI share one tested client
+  implementation. The core gets the same treatment as the codec: no `std`,
+  property tests, fuzzing, `thumbv7em` build in CI.
+
 ---
 
 ## Open questions (to answer when we reach the phase)

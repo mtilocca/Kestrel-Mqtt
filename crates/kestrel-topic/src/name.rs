@@ -1,3 +1,4 @@
+use alloc::{borrow::ToOwned, string::String};
 use core::{fmt, str::FromStr};
 
 use crate::{SEPARATOR, SHARE_PREFIX, TopicError, validate_common};

@@ -1,4 +1,4 @@
-.PHONY: fmt lint test doc deny check fuzz
+.PHONY: fmt lint test doc deny check fuzz nostd
 
 fmt:
 	cargo fmt --all
@@ -14,7 +14,14 @@ test:
 deny:
 	cargo deny check
 
-check: lint test
+# The protocol crates must build without `std` (ADR-014). thumbv7em is an
+# ARM Cortex-M4/M7 microcontroller target: it has no `std` at all.
+NOSTD_TARGET := thumbv7em-none-eabihf
+nostd:
+	rustup target add $(NOSTD_TARGET)
+	cargo build -p kestrel-codec -p kestrel-topic --target $(NOSTD_TARGET)
+
+check: lint test nostd
 
 # Fuzz each target (needs nightly + cargo-fuzz). FUZZ_SECS per target.
 FUZZ_SECS ?= 300

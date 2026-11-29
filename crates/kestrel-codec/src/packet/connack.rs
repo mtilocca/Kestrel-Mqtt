@@ -11,6 +11,7 @@
 //! Maximum, Maximum QoS, Maximum Packet Size, Topic Alias Maximum, and which
 //! optional features (retain, wildcards, shared subscriptions...) it supports.
 
+use alloc::{string::String, vec::Vec};
 use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::encode::write_header;

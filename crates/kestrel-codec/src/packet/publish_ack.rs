@@ -19,6 +19,7 @@
 //! (`Packet::PubAck(PublishAck)`, `Packet::PubRec(PublishAck)`, ...) is the
 //! usual way to say "same data, different meaning".
 
+use alloc::{string::String, vec::Vec};
 use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::encode::write_header;

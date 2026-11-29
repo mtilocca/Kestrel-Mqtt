@@ -1,3 +1,4 @@
+use alloc::boxed::Box;
 use bytes::{Buf, Bytes, BytesMut};
 
 use crate::header::FixedHeader;

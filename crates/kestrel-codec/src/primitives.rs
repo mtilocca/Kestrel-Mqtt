@@ -6,6 +6,7 @@
 //!
 //! Writers append to a `BytesMut`.
 
+use alloc::{borrow::ToOwned, string::String};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 use crate::{DecodeError, EncodeError, PacketId};

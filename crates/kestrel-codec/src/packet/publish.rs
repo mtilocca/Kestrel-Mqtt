@@ -12,6 +12,7 @@
 //! PUBLISH is the hot path of the broker, so the payload is never copied:
 //! it is a `Bytes` slice of the buffer the packet arrived in.
 
+use alloc::{borrow::ToOwned, string::String, vec::Vec};
 use bytes::{BufMut, Bytes, BytesMut};
 use kestrel_topic::TopicName;
 

@@ -1,3 +1,4 @@
+use alloc::string::String;
 use kestrel_topic::TopicError;
 
 use crate::{PacketType, PropertyId, ReasonCode};
