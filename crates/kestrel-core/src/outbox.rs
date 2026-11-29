@@ -7,19 +7,25 @@
 //! Three limits keep memory bounded (ADR-021):
 //!
 //! 1. **messages per outbox** (`max_messages`),
-//! 2. **bytes per outbox** (`max_bytes`, sum of `Message::size()`): a count
-//!    alone isn't enough, 1,000 queued 256 KB payloads would be 256 MB;
+//! 2. **bytes per outbox** (`max_bytes`): each queued delivery counts its
+//!    message's `Message::size()` plus its own overhead ([`delivery_overhead`]);
+//!    a count alone isn't enough, 1,000 queued 256 KB payloads would be 256 MB;
 //! 3. **one byte budget for the whole broker** ([`Budget`]). A message fanned
-//!    out to 1,000 subscribers exists once in memory (`Arc`), so it is charged
-//!    to the budget **once** ([`Charge`]) and released when the last queued
-//!    copy is taken.
+//!    out to 1,000 subscribers exists once in memory (`Arc`), so its payload is
+//!    charged to the budget **once** ([`Charge`]) and released when the last
+//!    queued copy is taken. But every queued *delivery* also costs memory of
+//!    its own (its queue slot and its list of subscription identifiers, up to
+//!    100 × 4 bytes): that overhead is charged per delivery (ADR-029). Without
+//!    it, 1,000 outboxes × 1,000 deliveries of one tiny message measured
+//!    572 MB while the budget reported 320 KB.
 //!
 //! When a limit is hit the delivery is not queued: the router drops it and
 //! counts it. QoS 0 allows that; a slow subscriber only loses its own messages.
 //!
-//! Disconnect orders travel on a separate **control lane** that is never
-//! full, so a takeover (`0x8E`) reaches a connection even when its delivery
-//! queue is full.
+//! Disconnect orders travel on a separate **control lane** (capacity 1), so
+//! a takeover (`0x8E`) reaches a connection even when its delivery queue is
+//! full. The lane itself can be full, but only with an earlier disconnect
+//! order, and one is enough.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -84,8 +90,14 @@ pub(crate) struct Charge {
 }
 
 impl Charge {
-    /// Takes `size` bytes from the budget, or `None` if they don't fit.
+    /// Takes `size` bytes from the budget, shared (`Arc`) by every delivery
+    /// of one message. `None` if they don't fit.
     pub(crate) fn try_new(budget: &Arc<Budget>, size: usize) -> Option<Arc<Self>> {
+        Self::try_take(budget, size).map(Arc::new)
+    }
+
+    /// Takes `size` bytes from the budget for one owner (no `Arc`).
+    pub(crate) fn try_take(budget: &Arc<Budget>, size: usize) -> Option<Self> {
         // Add first, check after, undo if over. Only the router task charges,
         // so two charges never race each other; receivers only subtract.
         let before = budget.used.fetch_add(size, Ordering::AcqRel);
@@ -93,10 +105,10 @@ impl Charge {
             budget.used.fetch_sub(size, Ordering::AcqRel);
             return None;
         }
-        Some(Arc::new(Self {
+        Some(Self {
             budget: Arc::clone(budget),
             size,
-        }))
+        })
     }
 }
 
@@ -112,9 +124,34 @@ struct Queued {
     delivery: Delivery,
     /// Bytes counted against this outbox's `max_bytes`.
     size: usize,
-    /// Keeps the broker-wide charge alive while queued. Never read: dropping
-    /// it is what matters.
+    /// Keeps the broker-wide charge for the *message* alive while queued
+    /// (shared with its other deliveries). Never read: dropping it is what
+    /// matters.
     _charge: Arc<Charge>,
+    /// The broker-wide charge for this delivery's own overhead.
+    _overhead: Charge,
+}
+
+/// Overhead of a delivery without subscription identifiers (for tests).
+#[cfg(test)]
+pub(crate) fn base_overhead() -> usize {
+    size_of::<Queued>()
+}
+
+/// Memory one queued delivery costs on top of its (shared) message: its
+/// slot in the queue and its subscription-identifier list. An estimate
+/// on the generous side: the `Vec`'s allocation is counted with some slack
+/// for the allocator's own bookkeeping.
+pub(crate) fn delivery_overhead(delivery: &Delivery) -> usize {
+    let ids = &delivery.subscription_identifiers;
+    let ids_heap = if ids.capacity() == 0 {
+        0
+    } else {
+        ids.capacity()
+            .saturating_mul(size_of::<u32>())
+            .saturating_add(16)
+    };
+    size_of::<Queued>().saturating_add(ids_heap)
 }
 
 /// Bytes queued in one outbox, shared by its two ends.
@@ -134,22 +171,31 @@ pub(crate) struct Outbox {
 
 impl Outbox {
     /// Queues a delivery without waiting. `Err(Full)` if a limit is reached
-    /// or the connection is gone.
+    /// or the connection is gone. `size` is the message's `Message::size()`;
+    /// the delivery's own overhead is added here.
     pub(crate) fn try_deliver(
         &self,
         delivery: Delivery,
         size: usize,
         charge: &Arc<Charge>,
     ) -> Result<(), Full> {
+        let overhead = delivery_overhead(&delivery);
+        let size = size.saturating_add(overhead);
         let before = self.shared.bytes.fetch_add(size, Ordering::AcqRel);
         if before > 0 && before.saturating_add(size) > self.max_bytes {
             self.shared.bytes.fetch_sub(size, Ordering::AcqRel);
             return Err(Full);
         }
+        let Some(own) = Charge::try_take(&charge.budget, overhead) else {
+            // Broker-wide budget can't cover even the overhead: drop.
+            self.shared.bytes.fetch_sub(size, Ordering::AcqRel);
+            return Err(Full);
+        };
         let queued = Queued {
             delivery,
             size,
             _charge: Arc::clone(charge),
+            _overhead: own,
         };
         // `try_send` fails when the channel is full (max_messages) or the
         // receiver is gone. Either way: undo the byte count.
@@ -337,10 +383,15 @@ mod tests {
         a_tx.try_deliver(d.clone(), size, &charge).unwrap();
         b_tx.try_deliver(d, size, &charge).unwrap();
         drop(charge);
-        assert_eq!(budget.used(), size, "two queued copies, charged once");
+        let overhead = base_overhead();
+        assert_eq!(
+            budget.used(),
+            size + 2 * overhead,
+            "two queued copies: the message charged once, plus each delivery's overhead"
+        );
 
         assert!(a_rx.try_recv().is_some());
-        assert_eq!(budget.used(), size, "b still holds a copy");
+        assert_eq!(budget.used(), size + overhead, "b still holds a copy");
         drop(b_rx); // connection gone: its queue is freed
         assert_eq!(budget.used(), 0);
         assert_eq!(b_tx.queued_bytes(), 0);

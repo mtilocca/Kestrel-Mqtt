@@ -51,6 +51,23 @@ struct Client {
     filters: HashSet<TopicFilter>,
 }
 
+/// Estimated bytes one stored subscription costs (ADR-028): the filter's
+/// bytes twice (in `Client::filters` and, split into levels, as tree keys),
+/// one tree node per level, and the `Entry` + set slot. On the generous side,
+/// so the broker-wide limit is a real bound. Prefixes shared between filters
+/// cost less in reality; the estimate doesn't try to know that.
+pub(crate) fn subscription_cost(filter: &TopicFilter) -> usize {
+    /// One tree node (sorted-`Vec` slot: `Box<str>` + node) plus slack.
+    const LEVEL_COST: usize = 128;
+    /// `Entry` in the tree, `TopicFilter` in the set, hash-set slot.
+    const FIXED_COST: usize = 128;
+    let len = filter.as_str().len();
+    let levels = filter.levels().count();
+    len.saturating_mul(2)
+        .saturating_add(levels.saturating_mul(LEVEL_COST))
+        .saturating_add(FIXED_COST)
+}
+
 /// Wills waiting for their Will Delay Interval.
 ///
 /// Two indexes over the same data: by deadline (to find what's due, in
@@ -123,8 +140,16 @@ pub(crate) struct RouterState {
     /// that was taken over is no longer in here.
     connections: HashMap<ConnectionId, ClientId>,
     tree: SubscriptionTree<Entry>,
+    /// Sum of `subscription_cost` over every stored subscription, capped by
+    /// `RouterConfig::max_subscription_bytes`.
+    subscription_bytes: usize,
     retained: Box<dyn RetainedStore>,
     wills: PendingWills,
+    /// Connections that were taken over but haven't reported their
+    /// disconnect yet, and whose client they were. Their Will is still
+    /// published (spec 3.1.4, ADR-022). An entry lives from the takeover
+    /// until that connection's `disconnect`, which every connection sends.
+    taken_over: HashMap<ConnectionId, ClientId>,
 }
 
 // Hand-written: `Box<dyn RetainedStore>` has no `Debug`.
@@ -149,11 +174,13 @@ impl RouterState {
             clients: HashMap::new(),
             connections: HashMap::new(),
             tree: SubscriptionTree::new(),
+            subscription_bytes: 0,
             retained: Box::new(MemoryRetainedStore::new(
                 config.max_retained_messages,
                 config.max_retained_bytes,
             )),
             wills: PendingWills::default(),
+            taken_over: HashMap::new(),
         }
     }
 
@@ -169,10 +196,16 @@ impl RouterState {
         if let Some(old) = self.clients.remove(&client_id) {
             // Takeover (spec 3.1.4): close the old connection. No sessions
             // until Phase 4, so its subscriptions go away with it. Its Will is
-            // discarded: see `disconnect` and ADR-022.
+            // published when it reports its disconnect (ADR-022).
             old.outbox.disconnect(DisconnectReason::SessionTakenOver);
             self.connections.remove(&old.connection);
-            remove_filters(&mut self.tree, &client_id, old.filters);
+            self.taken_over
+                .insert(old.connection, Arc::clone(&client_id));
+            self.subscription_bytes = self.subscription_bytes.saturating_sub(remove_filters(
+                &mut self.tree,
+                &client_id,
+                old.filters,
+            ));
         }
         let (tx, rx) = outbox(self.config.outbox);
         self.connections.insert(connection, Arc::clone(&client_id));
@@ -209,7 +242,15 @@ impl RouterState {
                 continue;
             }
             let existed = client.filters.contains(&request.filter);
-            if !existed && client.filters.len() >= self.config.max_subscriptions_per_client {
+            let cost = subscription_cost(&request.filter);
+            // Two caps: per client (docs/01 §6: 100), and broker-wide bytes
+            // (ADR-028), so 1,000 clients × 100 deep filters can't exhaust
+            // memory either.
+            if !existed
+                && (client.filters.len() >= self.config.max_subscriptions_per_client
+                    || self.subscription_bytes.saturating_add(cost)
+                        > self.config.max_subscription_bytes)
+            {
                 outcomes.push(SubscribeOutcome::QuotaExceeded);
                 continue;
             }
@@ -219,6 +260,7 @@ impl RouterState {
                     .remove_where(&request.filter, |e| e.client == client_id);
             } else {
                 client.filters.insert(request.filter.clone());
+                self.subscription_bytes = self.subscription_bytes.saturating_add(cost);
             }
             self.tree.insert(
                 &request.filter,
@@ -242,6 +284,7 @@ impl RouterState {
                     &client.outbox,
                     &self.budget,
                     &self.stats,
+                    self.config.max_retained_scan,
                 );
             }
         }
@@ -267,6 +310,9 @@ impl RouterState {
                 let existed = client.filters.remove(&filter);
                 if existed {
                     self.tree.remove_where(&filter, |e| e.client == client_id);
+                    self.subscription_bytes = self
+                        .subscription_bytes
+                        .saturating_sub(subscription_cost(&filter));
                 }
                 existed
             })
@@ -333,15 +379,29 @@ impl RouterState {
         will: Option<Will>,
         now: Instant,
     ) {
-        // A connection we don't know was taken over: the new connection owns
-        // the client id now and must not be touched. The old connection's
-        // Will is discarded: the client clearly isn't gone, it just
-        // reconnected (ADR-022).
         let Some(client_id) = self.connections.remove(&connection) else {
+            // Not a current connection. If it was taken over, the new
+            // connection owns the client id now and must not be touched, but
+            // the old connection's Will is still published (spec 3.1.4 refers
+            // to 3.1.2.5; ADR-022). Its session ended with it (Session Expiry
+            // is granted as 0), so only a Will Delay could hold it back, and
+            // the client is back already, which cancels a delayed Will
+            // (spec 3.1.3.2.2): publish delay-0 Wills only.
+            if self.taken_over.remove(&connection).is_some()
+                && let Some(will) = will
+                && will.delay_secs == 0
+            {
+                self.stats.count_will_published();
+                self.publish(will.message);
+            }
             return;
         };
         if let Some(client) = self.clients.remove(&client_id) {
-            remove_filters(&mut self.tree, &client_id, client.filters);
+            self.subscription_bytes = self.subscription_bytes.saturating_sub(remove_filters(
+                &mut self.tree,
+                &client_id,
+                client.filters,
+            ));
         }
         let Some(will) = will else { return };
 
@@ -387,33 +447,43 @@ struct Target {
     identifiers: Vec<u32>,
 }
 
-/// Removes all of `client`'s subscriptions from the tree.
+/// Removes all of `client`'s subscriptions from the tree. Returns the
+/// bytes they were charged (`subscription_cost`).
 fn remove_filters(
     tree: &mut SubscriptionTree<Entry>,
     client: &ClientId,
     filters: HashSet<TopicFilter>,
-) {
+) -> usize {
+    let mut freed = 0usize;
     for filter in filters {
         tree.remove_where(&filter, |e| &e.client == client);
+        freed = freed.saturating_add(subscription_cost(&filter));
     }
+    freed
 }
 
 /// Queues the retained messages matching a new subscription, with RETAIN set
 /// (spec 3.3.1.3: retained messages sent because of a subscription keep it).
 /// No Local doesn't apply here: these are the broker's stored state, not
 /// messages being forwarded from a publisher.
+///
+/// The walk stops at the first message that doesn't fit (outbox or budget
+/// full): there's no point looking for more, and that bounds the work a
+/// SUBSCRIBE can cause in the router (ADR-030). `max_visits` caps it for
+/// filters that match nothing but still walk a lot of the tree.
 fn send_retained_messages(
     retained: &dyn RetainedStore,
     request: &SubscriptionRequest,
     outbox: &Outbox,
     budget: &Arc<Budget>,
     stats: &RouterStats,
+    max_visits: usize,
 ) {
-    retained.for_each_matching(&request.filter, &mut |message| {
+    retained.for_each_matching(&request.filter, max_visits, &mut |message| {
         let size = message.size();
         let Some(charge) = Charge::try_new(budget, size) else {
             stats.count_dropped(1);
-            return;
+            return false;
         };
         let delivery = Delivery {
             message: Arc::clone(message),
@@ -421,9 +491,12 @@ fn send_retained_messages(
             retain: true,
             subscription_identifiers: request.identifier.into_iter().collect(),
         };
-        match outbox.try_deliver(delivery, size, &charge) {
-            Ok(()) => stats.count_delivered(),
-            Err(_) => stats.count_dropped(1),
+        if outbox.try_deliver(delivery, size, &charge).is_ok() {
+            stats.count_delivered();
+            true
+        } else {
+            stats.count_dropped(1);
+            false
         }
     });
 }
@@ -644,17 +717,30 @@ mod tests {
         );
         assert_eq!(s.subscription_count(), 0, "no sessions in Phase 3");
 
-        // The old connection's late disconnect must not affect the new one.
+        // The old connection's late disconnect must not affect the new one,
+        // but its delay-0 Will is published (spec 3.1.4 / 3.1.2.5, ADR-022).
+        s.subscribe(new, vec![sub("same/status"), sub("t")]);
         s.disconnect(old, Some(will("same/status", 0)), Instant::now());
-        s.subscribe(new, vec![sub("t")]);
         s.publish(msg("t", "x", None));
-        assert_eq!(payloads(&drain(&mut new_rx)), ["x"]);
-        assert_eq!(s.stats.wills_published(), 0, "old Will discarded (ADR-022)");
+        assert_eq!(payloads(&drain(&mut new_rx)), ["offline", "x"]);
+        assert_eq!(s.stats.wills_published(), 1, "old Will published (ADR-022)");
         // A subscribe from the old connection is refused.
         assert_eq!(
             s.subscribe(old, vec![sub("u")]),
             [SubscribeOutcome::QuotaExceeded]
         );
+    }
+
+    #[test]
+    fn takeover_discards_a_delayed_will_but_forgets_the_connection() {
+        let mut s = state();
+        let (old, _old_rx) = join(&mut s, "same");
+        let (_new, _new_rx) = join(&mut s, "same");
+        // The client is back: a delayed Will is cancelled (spec 3.1.3.2.2).
+        s.disconnect(old, Some(will("same/status", 30)), Instant::now());
+        assert_eq!(s.stats.wills_published(), 0);
+        assert_eq!(s.next_will_deadline(), None);
+        assert!(s.taken_over.is_empty(), "entry removed on disconnect");
     }
 
     #[test]
@@ -680,8 +766,10 @@ mod tests {
     #[test]
     fn broker_budget_exhausted_drops_for_everyone() {
         let size = msg("t", "x", None).size();
+        let overhead = crate::outbox::base_overhead();
         let mut s = state_with(RouterConfig {
-            outbox_budget_bytes: size, // room for exactly one queued message
+            // Room for exactly one message delivered to two subscribers.
+            outbox_budget_bytes: size + 2 * overhead,
             ..RouterConfig::default()
         });
         let (a, mut a_rx) = join(&mut s, "a");
@@ -694,7 +782,7 @@ mod tests {
         drain(&mut a_rx);
         assert_eq!(
             s.stats.queued_bytes(),
-            size,
+            size + overhead,
             "b still holds the first message"
         );
     }

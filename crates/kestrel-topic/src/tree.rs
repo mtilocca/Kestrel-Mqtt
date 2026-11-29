@@ -23,14 +23,16 @@
 //! frame per level and could overflow the stack, which aborts the whole
 //! broker. Every walk here uses an explicit `Vec` as its stack instead.
 //!
-//! **`BTreeMap`, not `HashMap`.** This crate is `no_std` (ADR-014).
-//! `HashMap` lives in `std` because it needs an OS source of randomness for
-//! its DoS-resistant hashing; `BTreeMap` only needs `alloc`. It also can't be
-//! slowed down by keys chosen to collide.
+//! **A sorted `Vec` per node, not a map.** This crate is `no_std` (ADR-014),
+//! so `HashMap` (which lives in `std`: it needs OS randomness for its
+//! DoS-resistant hashing) is out. A `BTreeMap` would work, but each map
+//! allocates a whole B-tree node (~1.2 KB here) as soon as it holds one key,
+//! and most nodes of a topic tree have exactly one child. A `Vec` sorted by
+//! level, searched with `binary_search`, costs one element per child
+//! (ADR-028). Lookups stay O(log n) and can't be slowed down by keys chosen
+//! to collide.
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
-use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::{TopicFilter, TopicName};
@@ -45,8 +47,10 @@ enum Step<'a> {
 /// One node: the filters that pass through this level.
 #[derive(Debug)]
 struct Node<V> {
-    /// Literal next levels, e.g. `"tennis"`.
-    children: BTreeMap<String, Node<V>>,
+    /// Literal next levels, e.g. `"tennis"`, sorted by level so lookups can
+    /// binary-search. `Box<str>`: the level's bytes, without the spare
+    /// capacity a `String` may carry.
+    children: Vec<(Box<str>, Node<V>)>,
     /// The `+` next level. `Box`: a node can't contain itself directly (its
     /// size would be infinite), so the child lives on the heap.
     plus: Option<Box<Node<V>>>,
@@ -61,7 +65,7 @@ struct Node<V> {
 impl<V> Default for Node<V> {
     fn default() -> Self {
         Self {
-            children: BTreeMap::new(),
+            children: Vec::new(),
             plus: None,
             hash: Vec::new(),
             values: Vec::new(),
@@ -88,31 +92,72 @@ impl<V> Drop for Node<V> {
 /// Moves `node`'s children onto `stack`, leaving `node` childless.
 fn take_children<V>(node: &mut Node<V>, stack: &mut Vec<Node<V>>) {
     // `mem::take` swaps in an empty map and hands us the old one.
-    stack.extend(core::mem::take(&mut node.children).into_values());
+    stack.extend(
+        core::mem::take(&mut node.children)
+            .into_iter()
+            .map(|(_, child)| child),
+    );
     if let Some(plus) = node.plus.take() {
         stack.push(*plus); // `*` moves the node out of its Box
     }
 }
 
 impl<V> Node<V> {
+    /// Where `level` is (`Ok(index)`) or would go (`Err(index)`) in the
+    /// sorted `children`.
+    fn find(&self, level: &str) -> Result<usize, usize> {
+        self.children
+            .binary_search_by(|(key, _)| key.as_ref().cmp(level))
+    }
+
+    fn literal(&self, level: &str) -> Option<&Node<V>> {
+        let index = self.find(level).ok()?;
+        self.children.get(index).map(|(_, node)| node)
+    }
+
     fn child(&self, step: Step<'_>) -> Option<&Node<V>> {
         match step {
-            Step::Literal(level) => self.children.get(level),
+            Step::Literal(level) => self.literal(level),
             Step::Plus => self.plus.as_deref(),
         }
     }
 
     fn child_mut(&mut self, step: Step<'_>) -> Option<&mut Node<V>> {
         match step {
-            Step::Literal(level) => self.children.get_mut(level),
+            Step::Literal(level) => {
+                let index = self.find(level).ok()?;
+                self.children.get_mut(index).map(|(_, node)| node)
+            }
             Step::Plus => self.plus.as_deref_mut(),
         }
+    }
+
+    /// The literal child `level`, created (empty) if missing.
+    fn literal_or_insert(&mut self, level: &str) -> &mut Node<V> {
+        let index = match self.find(level) {
+            Ok(index) => index,
+            Err(index) => {
+                // `reserve_exact(1)`: grow by exactly one slot. Plain `insert`
+                // would round the first allocation up to 4 slots, and most
+                // nodes only ever get one child.
+                self.children.reserve_exact(1);
+                self.children.insert(index, (level.into(), Node::default()));
+                index
+            }
+        };
+        // `index` is in bounds: found, or just inserted there.
+        &mut self.children[index].1
     }
 
     fn remove_child(&mut self, step: Step<'_>) {
         match step {
             Step::Literal(level) => {
-                self.children.remove(level);
+                if let Ok(index) = self.find(level) {
+                    self.children.remove(index);
+                    // Give back spare slots: a node that lost children
+                    // shouldn't keep their memory.
+                    self.children.shrink_to_fit();
+                }
             }
             Step::Plus => self.plus = None,
         }
@@ -216,9 +261,7 @@ impl<V> SubscriptionTree<V> {
         let mut node = &mut self.root;
         for step in steps {
             node = match step {
-                // `entry(..).or_default()`: get the child, or insert an empty
-                // one first. One lookup instead of "contains, then insert".
-                Step::Literal(level) => node.children.entry(level.to_string()).or_default(),
+                Step::Literal(level) => node.literal_or_insert(level),
                 Step::Plus => node.plus.get_or_insert_with(Box::default),
             };
         }
@@ -331,7 +374,7 @@ impl<V> SubscriptionTree<V> {
                 continue;
             };
             let next = depth.saturating_add(1);
-            if let Some(child) = node.children.get(*level) {
+            if let Some(child) = node.literal(level) {
                 stack.push((child, next));
             }
             if wildcards_allowed && let Some(plus) = node.plus.as_deref() {
@@ -416,14 +459,7 @@ mod tests {
         tree.insert(&f("a/b"), 2);
         tree.remove_where(&f("a/b/c/d"), |_| true);
         // `a/b` holds a value, so only `c/d` below it was removed.
-        let b = tree
-            .root
-            .children
-            .get("a")
-            .unwrap()
-            .children
-            .get("b")
-            .unwrap();
+        let b = tree.root.literal("a").unwrap().literal("b").unwrap();
         assert!(b.children.is_empty());
         assert_eq!(b.values, [2]);
     }
