@@ -96,10 +96,13 @@ if [ "$ROUTING" = "1" ]; then
   pub -t interop/retained -r -n >/dev/null 2>&1 # clean up
 
   # Will published when the client is killed without a DISCONNECT.
+  # The victim runs mosquitto_sub directly, not through the `sub` function:
+  # `sub ... &` forks a subshell, so `$!` would be the subshell's PID and the
+  # kill would miss the real client (which then never triggers its Will).
   sub -t interop/will/# -C 1 -W 6 -v >"$TMP_OUT" 2>&1 &
   WATCH=$!
   sleep 0.5
-  sub -t interop/x --will-topic interop/will/killed --will-payload bye -W 30 >/dev/null 2>&1 &
+  mosquitto_sub -V mqttv5 -h $HOST -p $PORT -t interop/x --will-topic interop/will/killed --will-payload bye -W 30 >/dev/null 2>&1 &
   VICTIM=$!
   sleep 0.5
   kill -9 $VICTIM 2>/dev/null
@@ -111,7 +114,7 @@ if [ "$ROUTING" = "1" ]; then
   sub -t interop/will/# -C 1 -W 6 -v >"$TMP_OUT" 2>&1 &
   WATCH=$!
   sleep 0.5
-  sub -t interop/x --will-topic interop/will/ctrl-c --will-payload bye -W 30 >/dev/null 2>&1 &
+  mosquitto_sub -V mqttv5 -h $HOST -p $PORT -t interop/x --will-topic interop/will/ctrl-c --will-payload bye -W 30 >/dev/null 2>&1 &
   VICTIM=$!
   sleep 0.5
   kill -INT $VICTIM 2>/dev/null

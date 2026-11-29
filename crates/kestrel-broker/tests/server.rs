@@ -141,10 +141,9 @@ async fn connection_limit_is_enforced() {
 
 // --- Phase 3: routing between clients over real TCP -------------------------
 //
-// Tests marked `#[ignore = "needs the real router ..."]` need message
-// delivery, which the kestrel-core skeleton's null router doesn't do. They
-// are written now and enabled (by deleting the attribute) when Writer A's
-// router is merged; `cargo test -- --ignored` runs them before that.
+// End-to-end through the real router (kestrel-core): delivery, wildcards,
+// No Local, retained messages, Wills. Written by the connection-side writer
+// against the skeleton, enabled after merging the router (Phase 3 plan §4).
 
 /// SUBSCRIBE to `filter` (options as given) and return the SUBACK codes.
 async fn subscribe_with(
@@ -231,7 +230,6 @@ async fn takeover_over_tcp() {
 /// message. Every client must receive exactly the 100 messages (its own
 /// included: No Local is off), i.e. 10,000 deliveries.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs the real router (merge with Writer A)"]
 async fn e1_hundred_clients_pub_sub() {
     const N: usize = 100;
     let addr = start(BrokerConfig::default()).await;
@@ -262,7 +260,6 @@ async fn e1_hundred_clients_pub_sub() {
 }
 
 #[tokio::test]
-#[ignore = "needs the real router (merge with Writer A)"]
 async fn wildcards_and_subscription_identifiers() {
     let addr = start(BrokerConfig::default()).await;
     let mut sub = connect(addr, "sub").await;
@@ -287,7 +284,6 @@ async fn wildcards_and_subscription_identifiers() {
 }
 
 #[tokio::test]
-#[ignore = "needs the real router (merge with Writer A)"]
 async fn no_local_skips_own_messages() {
     let addr = start(BrokerConfig::default()).await;
     let mut client = connect(addr, "self").await;
@@ -303,7 +299,6 @@ async fn no_local_skips_own_messages() {
 /// E2: a retained message reaches a subscriber that arrives later, with the
 /// RETAIN flag set; an empty retained payload deletes it.
 #[tokio::test]
-#[ignore = "needs the real router (merge with Writer A)"]
 async fn e2_retained_message_for_late_subscriber() {
     let addr = start(BrokerConfig::default()).await;
     let mut publisher = connect(addr, "pub").await;
@@ -354,7 +349,6 @@ async fn connect_with(addr: SocketAddr, connect: Connect) -> Client {
 /// E3: the Will is published when a client vanishes (TCP closed without
 /// DISCONNECT) and after DISCONNECT 0x04, but not after DISCONNECT 0x00.
 #[tokio::test]
-#[ignore = "needs the real router (merge with Writer A)"]
 async fn e3_will_rules() {
     let addr = start(BrokerConfig::default()).await;
     let mut watcher = connect(addr, "watcher").await;
@@ -390,7 +384,6 @@ async fn e3_will_rules() {
 /// Phase 3 delivery is QoS 0, whatever the publisher used: a QoS 2 publish
 /// still completes its handshake with the publisher and reaches subscribers.
 #[tokio::test]
-#[ignore = "needs the real router (merge with Writer A)"]
 async fn qos2_publish_is_delivered_at_qos0() {
     let addr = start(BrokerConfig::default()).await;
     let mut sub = connect(addr, "sub").await;
