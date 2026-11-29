@@ -1,0 +1,10 @@
+/target/
+**/*.rs.bk
+*.profraw
+*.profdata
+/fuzz/target/
+/fuzz/artifacts/
+.env
+.DS_Store
+.idea/
+.vscode/

@@ -1,0 +1,3 @@
+# Allow unwrap/expect in tests only (they are warned about elsewhere).
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true

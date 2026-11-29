@@ -1,0 +1,17 @@
+[package]
+name = "kestrel-topic"
+description = "MQTT 5 topic name and topic filter validation and matching"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+proptest = "1.11.0"

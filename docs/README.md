@@ -1,0 +1,55 @@
+# Project Kestrel — Lightweight MQTT 5 Broker in Rust (for Embedded Linux)
+
+> **Kestrel** is a placeholder codename (small, fast, efficient bird). Rename freely.
+
+This folder is the planning and learning handbook for building a small, secure
+MQTT 5 broker plus CLI tooling in Rust. The project has two goals of equal
+weight:
+
+1. **Ship a real, secure, embedded-grade broker** for embedded Linux gateways
+   (256–512 MB RAM, armv7 / aarch64).
+2. **Learn Rust properly** — coming from Go, C++ and Python — by building
+   something non-trivial, one concept at a time.
+
+Later it expands to lightweight **DDS** and **AMQP** support (see
+[08-future-protocols.md](08-future-protocols.md)). It is *not* meant to compete
+with RabbitMQ, EMQX or HiveMQ. Think "Mosquitto-sized, written in safe Rust,
+secure by default".
+
+## Documents
+
+| # | Document | What it covers |
+|---|----------|----------------|
+| 00 | [Decisions log](00-decisions.md) | Every decision made so far, why, and the **open questions** still to answer |
+| 01 | [Architecture](01-architecture.md) | Workspace layout, crates, data flow, concurrency model, resource budgets |
+| 02 | [Rust for Go / C++ / Python devs](02-rust-for-go-cpp-python.md) | Concept map from what you know to Rust, and the traps |
+| 03 | [Roadmap: phases & steps](03-roadmap.md) | **The main plan**: 10 phases, each with Rust learning goals, deliverables and exit criteria |
+| 04 | [Security](04-security.md) | Threat model, TLS/mTLS, auth, ACLs, DoS limits, supply chain, CRA & IEC 62443 mapping |
+| 05 | [Libraries](05-libraries.md) | Crate choices with rationale and alternatives |
+| 06 | [CLI design](06-cli.md) | `kestrel` command tree: broker, pub, sub, admin, bench |
+| 07 | [Testing, quality & CI](07-testing-and-quality.md) | Unit/property/fuzz/interop tests, cross-compilation, release pipeline |
+| 08 | [Future protocols](08-future-protocols.md) | DDS and AMQP: what "lightweight" means and how the core must prepare |
+
+## How to use this handbook
+
+- Work through [03-roadmap.md](03-roadmap.md) **in order**. Each step names the
+  Rust concept it teaches, so the code drives the learning.
+- Keep [02-rust-for-go-cpp-python.md](02-rust-for-go-cpp-python.md) open while
+  coding; when the borrow checker argues with you, the answer is usually there.
+- When you make a design choice, add it to [00-decisions.md](00-decisions.md)
+  as a short ADR. Future-you (and contributors) will thank you.
+
+## Project at a glance
+
+| Item | Value |
+|------|-------|
+| Language | Rust, edition 2024, stable toolchain |
+| Runtime | `tokio` (std, embedded Linux) |
+| Protocol | MQTT 5.0 only (OASIS standard) |
+| Targets | `aarch64-unknown-linux-gnu/musl`, `armv7-unknown-linux-gnueabihf/musleabihf`, `x86_64` for dev |
+| Memory goal | < 10 MB RSS idle, < 64 MB with 1,000 connected clients |
+| Binary goal | < 6 MB stripped, single binary |
+| Security | TLS 1.2/1.3, mTLS, user/password (Argon2id), per-topic ACLs, secure defaults |
+| Persistence | In-memory first; disk persistence in Phase 9 |
+| License | Apache-2.0 OR MIT (dual, the Rust ecosystem norm) |
+| Effort | ~10 h/week, code-first; v1.0 in roughly 6–8 months |

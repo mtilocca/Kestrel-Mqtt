@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+rust-version = "1.85"
+repository = "https://github.com/OWNER/kestrel" # TODO: set real URL
+authors = ["Kestrel contributors"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# Security hygiene: no panics in non-test code (DoD: no unwrap/expect outside tests).
+unwrap_used = "warn"
+expect_used = "warn"
+# Pedantic lints that are mostly noise at this stage.
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+
+# Release profile: docs/07-testing-and-quality.md section 4
+[profile.release]
+opt-level = "s" # try "z" and compare size vs throughput
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false
+
+[profile.release-debug] # for profiling on device
+inherits = "release"
+debug = true
+strip = false
