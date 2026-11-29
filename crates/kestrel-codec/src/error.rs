@@ -125,10 +125,6 @@ pub enum DecodeError {
     /// (e.g. Authentication Data without Authentication Method).
     #[error("protocol violation: {0}")]
     ProtocolViolation(&'static str),
-
-    /// Temporary: this packet type is valid MQTT but not decoded yet.
-    #[error("decoding {0:?} is not implemented yet")]
-    NotImplemented(PacketType),
 }
 
 impl DecodeError {
@@ -141,7 +137,6 @@ impl DecodeError {
             Self::UnsupportedProtocol { .. } => ReasonCode::UnsupportedProtocolVersion,
             Self::InvalidTopicName(_) => ReasonCode::TopicNameInvalid,
             Self::InvalidTopicFilter(_) => ReasonCode::TopicFilterInvalid,
-            Self::NotImplemented(_) => ReasonCode::ImplementationSpecificError,
             // The packet could be parsed, but breaks a rule of the protocol.
             Self::ReasonCodeNotAllowed { .. }
             | Self::PropertyNotAllowed { .. }

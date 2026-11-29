@@ -57,10 +57,18 @@ proptest! {
     }
 
     /// Every valid topic name is also a valid topic filter.
+    ///
+    /// Plain `".*"` almost never produces the interesting cases, so we glue a
+    /// tricky prefix onto a random tail. (The original `".*"`-only version
+    /// missed the `$share/` bug that `cargo fuzz` found in seconds.)
     #[test]
-    fn valid_name_is_valid_filter(s in ".*") {
+    fn valid_name_is_valid_filter(
+        prefix in prop::sample::select(vec!["", "$", "$share", "$share/", "$share/g/", "$SYS/", "+", "#", "/"]),
+        tail in ".{0,12}",
+    ) {
+        let s = format!("{prefix}{tail}");
         if TopicName::parse(&s).is_ok() {
-            prop_assert!(TopicFilter::parse(&s).is_ok());
+            prop_assert!(TopicFilter::parse(&s).is_ok(), "{s:?} is a valid name but not a valid filter");
         }
     }
 }

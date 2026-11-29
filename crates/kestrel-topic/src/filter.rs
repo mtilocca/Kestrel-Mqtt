@@ -1,8 +1,6 @@
 use core::{fmt, str::FromStr};
 
-use crate::{SEPARATOR, TopicError, validate_common};
-
-const SHARE_PREFIX: &str = "$share/";
+use crate::{SEPARATOR, SHARE_PREFIX, TopicError, validate_common};
 
 /// A validated MQTT topic filter (as used in SUBSCRIBE): may contain `+` and `#`.
 ///
@@ -227,6 +225,15 @@ mod tests {
             TopicFilter::parse("$share/g/a/#/b"),
             Err(TopicError::InvalidMultiLevelWildcard)
         );
+    }
+
+    #[test]
+    fn conversions_and_accessors() {
+        let f: TopicFilter = "a/+".parse().unwrap();
+        assert_eq!(f.to_string(), "a/+");
+        assert_eq!(f.as_ref(), "a/+");
+        assert_eq!(f.share_group(), None);
+        assert_eq!("".parse::<TopicFilter>(), Err(TopicError::Empty));
     }
 
     #[test]

@@ -103,7 +103,7 @@ mod tests {
             // shared subscriptions match on the inner filter
             ("$share/g/sport/#", "sport/tennis", true),
             ("$share/g/+", "a", true),
-            ("$share/g/a", "$share/g/a", false),
+            // (A topic *named* "$share/..." can no longer exist: ADR-013.)
         ];
         for (filter, topic, expected) in cases {
             assert_eq!(

@@ -240,3 +240,85 @@ fn mosquitto_sub_shared_and_unsubscribe() {
     // CONNECT has Session Expiry before Receive Maximum here, like ours.
     check_reencode(bytes, true);
 }
+
+// --- Server → client: bytes sent by a real Mosquitto 2.x broker -------------
+// Recorded by tests/golden/capture_broker.py through a TCP proxy.
+
+#[test]
+fn mosquitto_broker_to_subscriber() {
+    let bytes = include_bytes!("golden/broker_to_subscriber.bin");
+    let packets = decode_all(bytes);
+    assert_eq!(
+        types(&packets),
+        [
+            PacketType::ConnAck,
+            PacketType::SubAck,
+            PacketType::Publish, // the retained message
+            PacketType::Publish, // QoS 2
+            PacketType::PubRel,  // broker releasing that QoS 2 message
+            PacketType::Publish, // QoS 0
+        ]
+    );
+
+    // The broker announces its limits in CONNACK and assigns a client id,
+    // because mosquitto_sub connected with an empty one.
+    let Packet::ConnAck(connack) = &packets[0] else {
+        panic!("not CONNACK")
+    };
+    let props = &connack.properties;
+    assert!(
+        props
+            .assigned_client_identifier
+            .as_deref()
+            .is_some_and(|id| id.starts_with("auto-"))
+    );
+    assert_eq!(props.topic_alias_maximum, Some(10));
+    assert_eq!(props.receive_maximum, Some(20));
+    assert!(props.maximum_packet_size.is_some());
+
+    let Packet::SubAck(suback) = &packets[1] else {
+        panic!("not SUBACK")
+    };
+    assert_eq!(
+        suback.reason_codes,
+        [kestrel_codec::ReasonCode::GrantedQos2]
+    );
+
+    // Every delivered PUBLISH carries the Subscription Identifier we asked for.
+    let publishes: Vec<_> = packets
+        .iter()
+        .filter_map(|p| match p {
+            Packet::Publish(publish) => Some(publish),
+            _ => None,
+        })
+        .collect();
+    for publish in &publishes {
+        assert_eq!(publish.properties.subscription_identifiers, [7]);
+    }
+    let retained = publishes[0];
+    assert!(
+        retained.retain,
+        "retained message keeps RETAIN on subscribe"
+    );
+    assert_eq!(retained.payload, Bytes::from_static(b"retained"));
+    assert_eq!(publishes[1].qos, QoS::ExactlyOnce);
+    assert_eq!(
+        publishes[1].properties.user_properties,
+        [("origin".to_owned(), "golden".to_owned())]
+    );
+    assert_eq!(publishes[2].qos, QoS::AtMostOnce);
+
+    // CONNACK property order differs from ours, so not byte-exact.
+    check_reencode(bytes, false);
+}
+
+#[test]
+fn mosquitto_broker_to_qos2_publisher() {
+    let bytes = include_bytes!("golden/broker_to_qos2_publisher.bin");
+    let packets = decode_all(bytes);
+    assert_eq!(
+        types(&packets),
+        [PacketType::ConnAck, PacketType::PubRec, PacketType::PubComp]
+    );
+    check_reencode(bytes, false);
+}

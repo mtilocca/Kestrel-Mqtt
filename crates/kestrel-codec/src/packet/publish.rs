@@ -397,6 +397,19 @@ mod tests {
         }
     }
 
+    /// Regression for the `cargo fuzz` finding (ADR-013): publishing to a
+    /// `$share/...` topic is rejected with reason code 0x90.
+    #[test]
+    fn publish_to_share_prefix_is_rejected() {
+        let bytes = b"\x30\x0b\x00\x08$share/x\x00";
+        let err = decode_one(bytes).unwrap_err();
+        assert_eq!(
+            err,
+            DecodeError::InvalidTopicName(kestrel_topic::TopicError::SharePrefixInName)
+        );
+        assert_eq!(err.reason_code(), crate::ReasonCode::TopicNameInvalid);
+    }
+
     #[test]
     fn encode_checks_qos_and_packet_id_agree() {
         let mut buf = BytesMut::new();

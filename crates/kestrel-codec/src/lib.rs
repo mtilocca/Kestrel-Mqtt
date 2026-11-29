@@ -18,9 +18,9 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! Status (Phase 1, in progress): primitives, fixed header, reason codes,
-//! properties, and every MQTT 5 packet except AUTH. Other packet
-//! types return [`DecodeError::NotImplemented`].
+//! Status: all 15 MQTT 5 packet types decode and encode. They are tested
+//! with unit tests, property tests, golden bytes captured from Mosquitto's
+//! clients, and fuzzing (`make fuzz`).
 
 // This crate parses untrusted bytes from the network. These two lints make
 // every `buf[i]` (can panic) and every `a + b` (can overflow) a warning, which
@@ -42,8 +42,8 @@ pub use decode::decode;
 pub use encode::encode;
 pub use error::{DecodeError, EncodeError};
 pub use packet::{
-    AckProperties, ConnAck, ConnAckProperties, Connect, ConnectProperties, Disconnect,
-    DisconnectProperties, Packet, PacketId, PacketType, Password, Publish, PublishAck,
+    AckProperties, Auth, AuthProperties, ConnAck, ConnAckProperties, Connect, ConnectProperties,
+    Disconnect, DisconnectProperties, Packet, PacketId, PacketType, Password, Publish, PublishAck,
     PublishProperties, RetainHandling, Subscribe, SubscribeAck, SubscribeProperties, Subscription,
     SubscriptionOptions, Unsubscribe, Will, WillProperties,
 };

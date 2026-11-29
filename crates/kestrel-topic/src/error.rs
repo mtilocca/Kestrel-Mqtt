@@ -17,6 +17,9 @@ pub enum TopicError {
     NullCharacter,
     /// A topic name contains `+` or `#`. Wildcards are only allowed in filters.
     WildcardInName,
+    /// A topic name starts with `$share/`, which is reserved for shared
+    /// subscription filters. No subscription could ever receive it.
+    SharePrefixInName,
     /// `+` is not alone in its level (e.g. `a/b+/c`).
     InvalidSingleLevelWildcard,
     /// `#` is not alone in its level, or not the last level (e.g. `a/#/b`).
@@ -35,6 +38,9 @@ impl fmt::Display for TopicError {
             }
             Self::NullCharacter => f.write_str("topic must not contain U+0000"),
             Self::WildcardInName => f.write_str("topic name must not contain '+' or '#'"),
+            Self::SharePrefixInName => f.write_str(
+                "topic name must not start with '$share/' (reserved for shared subscriptions)",
+            ),
             Self::InvalidSingleLevelWildcard => {
                 f.write_str("'+' must occupy an entire topic level")
             }
@@ -50,3 +56,28 @@ impl fmt::Display for TopicError {
 }
 
 impl core::error::Error for TopicError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_error_has_a_distinct_message() {
+        let errors = [
+            TopicError::Empty,
+            TopicError::TooLong { len: 70_000 },
+            TopicError::NullCharacter,
+            TopicError::WildcardInName,
+            TopicError::SharePrefixInName,
+            TopicError::InvalidSingleLevelWildcard,
+            TopicError::InvalidMultiLevelWildcard,
+            TopicError::InvalidSharedSubscription,
+        ];
+        let messages: Vec<String> = errors.iter().map(ToString::to_string).collect();
+        for (i, m) in messages.iter().enumerate() {
+            assert_ne!(m, "");
+            assert!(!messages[i + 1..].contains(m), "duplicate message {m:?}");
+        }
+        assert!(messages[1].contains("70000"), "TooLong shows the length");
+    }
+}

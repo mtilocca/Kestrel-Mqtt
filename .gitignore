@@ -4,6 +4,8 @@
 *.profdata
 /fuzz/target/
 /fuzz/artifacts/
+/fuzz/corpus/
+/fuzz/coverage/
 .env
 .DS_Store
 .idea/

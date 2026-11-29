@@ -3,8 +3,8 @@ use bytes::{Buf, Bytes, BytesMut};
 use crate::header::FixedHeader;
 use crate::primitives::parse_var_int;
 use crate::{
-    ConnAck, Connect, DecodeError, Disconnect, Packet, PacketType, Publish, PublishAck, Subscribe,
-    SubscribeAck, Unsubscribe,
+    Auth, ConnAck, Connect, DecodeError, Disconnect, Packet, PacketType, Publish, PublishAck,
+    Subscribe, SubscribeAck, Unsubscribe,
 };
 
 /// Tries to decode one packet from the front of `buf`.
@@ -86,7 +86,9 @@ fn decode_body(header: FixedHeader, body: &mut Bytes) -> Result<Packet, DecodeEr
         PacketType::PingReq => Packet::PingReq,
         PacketType::PingResp => Packet::PingResp,
         PacketType::Disconnect => Packet::Disconnect(Disconnect::decode(body)?),
-        other => return Err(DecodeError::NotImplemented(other)),
+        PacketType::Auth => Packet::Auth(Auth::decode(body)?),
+        // No `_ =>` arm: every PacketType is handled, and the compiler
+        // checks it. Add a variant to PacketType and this stops compiling.
     };
     // Every packet decoder reads exactly its own fields. Anything left over
     // means the Remaining Length and the content disagree: malformed.
@@ -157,7 +159,7 @@ mod tests {
 
     #[test]
     fn invalid_streams() {
-        let cases: [(&[u8], DecodeError); 5] = [
+        let cases: [(&[u8], DecodeError); 4] = [
             (&[0x00, 0x00], DecodeError::InvalidPacketType(0)),
             (
                 &[0xC1, 0x00],
@@ -171,7 +173,6 @@ mod tests {
                 &[0xC0, 0x80, 0x80, 0x80, 0x80],
                 DecodeError::MalformedVarInt,
             ),
-            (&[0xF0, 0x00], DecodeError::NotImplemented(PacketType::Auth)),
         ];
         for (input, expected) in cases {
             let mut buf = BytesMut::from(input);

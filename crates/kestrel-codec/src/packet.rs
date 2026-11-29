@@ -3,6 +3,7 @@ use crate::DecodeError;
 // One file per packet type lives in `src/packet/`. `packet.rs` + a `packet/`
 // folder is how Rust spells "module with submodules" (like a Go package
 // directory). `pub use` re-exports so users write `kestrel_codec::Disconnect`.
+mod auth;
 mod connack;
 mod connect;
 mod disconnect;
@@ -11,6 +12,7 @@ mod publish_ack;
 mod subscribe;
 mod subscribe_ack;
 
+pub use auth::{Auth, AuthProperties};
 pub use connack::{ConnAck, ConnAckProperties};
 pub use connect::{Connect, ConnectProperties, Password, Will, WillProperties};
 pub use disconnect::{Disconnect, DisconnectProperties};
@@ -130,6 +132,8 @@ pub enum Packet {
     PingResp,
     /// DISCONNECT: either side closes the connection, with a reason (spec 3.14).
     Disconnect(Disconnect),
+    /// AUTH: extended authentication exchange (spec 3.15).
+    Auth(Auth),
 }
 
 impl Packet {
@@ -152,6 +156,7 @@ impl Packet {
             Self::PingResp => PacketType::PingResp,
             // `_` ignores the data inside the variant; we only need which one it is.
             Self::Disconnect(_) => PacketType::Disconnect,
+            Self::Auth(_) => PacketType::Auth,
         }
     }
 }

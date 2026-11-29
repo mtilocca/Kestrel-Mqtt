@@ -37,6 +37,9 @@ pub const MAX_TOPIC_LEN: usize = 65_535;
 /// Level separator.
 pub(crate) const SEPARATOR: char = '/';
 
+/// Prefix that marks a shared subscription filter (MQTT 5 section 4.8.2).
+pub(crate) const SHARE_PREFIX: &str = "$share/";
+
 /// Checks shared by topic names and topic filters.
 pub(crate) fn validate_common(s: &str) -> Result<(), TopicError> {
     // Note: `&str` is guaranteed valid UTF-8 by Rust itself, so the

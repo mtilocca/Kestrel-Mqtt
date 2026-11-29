@@ -1,7 +1,7 @@
 # Kestrel
 
 A small, secure MQTT 5 broker in Rust for embedded Linux gateways
-(256–512 MB RAM, armv7 / aarch64). Status: **Phase 1 in progress** (pre-release).
+(256–512 MB RAM, armv7 / aarch64). Status: **Phase 1 complete, Phase 2 next** (pre-release).
 
 The full handbook lives in [docs/](docs/README.md); the plan is
 [docs/03-roadmap.md](docs/03-roadmap.md). New to Rust? Read
@@ -10,6 +10,7 @@ what exists today, how data moves through it, and where it is going.
 
 ```sh
 make check   # fmt + clippy + tests (what CI runs)
+make fuzz    # fuzz the decoder and topic parser (nightly + cargo-fuzz; FUZZ_SECS=300)
 make test    # tests only
 cargo test -p kestrel-codec   # one crate
 
@@ -26,8 +27,8 @@ cargo run -p kestrel-codec --example decode_hex -- e0 01 8e
 ```mermaid
 flowchart LR
     P0["Phase 0<br/>Topic names & filters"]:::done
-    P1["Phase 1<br/>MQTT 5 codec"]:::wip
-    P2["Phase 2<br/>First async server"]:::todo
+    P1["Phase 1<br/>MQTT 5 codec"]:::done
+    P2["Phase 2<br/>First async server"]:::wip
     P3["Phase 3<br/>Router, QoS 0"]:::todo
     P4["Phase 4<br/>Sessions, QoS 1/2"]:::todo
     P5["Phase 5<br/>CLI, config, logs"]:::todo
@@ -109,7 +110,7 @@ flowchart TD
     AUTH["kestrel-auth<br/>passwords, ACLs"]:::todo
     TLS["kestrel-tls<br/>rustls config"]:::todo
     CORE["kestrel-core<br/>Message, Router, stores"]:::todo
-    CODEC["kestrel-codec<br/>bytes ⇄ packets"]:::wip
+    CODEC["kestrel-codec<br/>bytes ⇄ packets"]:::done
     TOPIC["kestrel-topic<br/>topic validation & matching"]:::done
 
     CLI --> BROKER
@@ -137,7 +138,7 @@ property test and fuzz, and can be reused by a future microcontroller client.
 | Crate | Introduced in | Status |
 | --- | --- | --- |
 | `kestrel-topic` | Phase 0 | 🟩 done |
-| `kestrel-codec` | Phase 1 | 🟨 14 of 15 packet types (all except AUTH); golden-tested against `mosquitto_pub` and `mosquitto_sub` |
+| `kestrel-codec` | Phase 1 | 🟩 all 15 packet types; golden-tested against Mosquitto clients **and** broker; fuzzed |
 | `kestrel-mqtt`, `kestrel-core` | Phases 2–4 | ⬜ |
 | `kestrel-client`, `kestrel-cli`, `kestrel-broker` | Phase 5 | ⬜ |
 | `kestrel-tls`, `kestrel-auth` | Phase 6 | ⬜ |
@@ -233,7 +234,7 @@ flowchart TD
 | `#` | `$SYS/uptime` | ❌ | wildcards never match a leading `$` |
 | `$share/g/jobs/#` | `jobs/1` | ✅ | only the part after `$share/g/` is matched |
 
-### 5.2 `kestrel-codec` (Phase 1, 🟨 in progress)
+### 5.2 `kestrel-codec` (Phase 1, 🟩 done)
 
 Turns bytes into `Packet` values and back. Never does I/O.
 
@@ -378,8 +379,8 @@ flowchart LR
     S3["Slice 3<br/>CONNECT / CONNACK"]:::done
     S4["Slice 4<br/>PUBLISH + PUBACK,<br/>PUBREC, PUBREL, PUBCOMP"]:::done
     S5["Slice 5<br/>SUBSCRIBE / SUBACK,<br/>UNSUBSCRIBE / UNSUBACK"]:::done
-    S6["Slice 6<br/>AUTH"]:::todo
-    S7["Slice 7<br/>more golden captures,<br/>cargo fuzz ≥ 1 h"]:::wip
+    S6["Slice 6<br/>AUTH"]:::done
+    S7["Slice 7<br/>broker golden captures,<br/>cargo fuzz ≥ 1 h"]:::done
 
     S1 --> S2 --> S3 --> S4 --> S5 --> S6 --> S7
 
@@ -407,7 +408,7 @@ classDiagram
         Unsubscribe(Unsubscribe) ✅
         UnsubAck(SubscribeAck) ✅
         Disconnect(Disconnect) ✅
-        Auth(Auth)
+        Auth(Auth) ✅
     }
     class Publish {
         topic: Option~TopicName~
@@ -452,8 +453,8 @@ flowchart LR
 | No `unwrap()` / `expect()` outside tests | workspace clippy lints, `-D warnings` in CI |
 | No `buf[i]` or unchecked `a + b` in the codec | `clippy::indexing_slicing`, `arithmetic_side_effects` in `kestrel-codec` |
 | No `unsafe` | `unsafe_code = "forbid"` |
-| Untrusted input never panics | property tests now, `cargo fuzz` in slice 7 |
-| Interoperates with real clients | golden tests replay bytes captured from `mosquitto_pub` / `mosquitto_sub` ([capture.py](crates/kestrel-codec/tests/golden/capture.py)); the `.bin` fixtures are committed on purpose |
+| Untrusted input never panics | property tests + `cargo fuzz` (`make fuzz`; decoder fuzzed ≥ 1 h with a round-trip oracle) |
+| Interoperates with Mosquitto | golden tests replay bytes captured from `mosquitto_pub` / `mosquitto_sub` ([capture.py](crates/kestrel-codec/tests/golden/capture.py)) and from a real `mosquitto` broker ([capture_broker.py](crates/kestrel-codec/tests/golden/capture_broker.py)); the `.bin` fixtures are committed on purpose |
 | Size limits checked before allocating | `decode()` rejects oversize packets from the header alone |
 | Licenses and advisories checked | `cargo deny check` |
 

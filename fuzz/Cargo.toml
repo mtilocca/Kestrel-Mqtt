@@ -1,0 +1,34 @@
+# Fuzz targets (cargo-fuzz / libFuzzer). Needs the nightly toolchain:
+#   cargo +nightly fuzz run decode
+# Kept as its own workspace so the main project stays on stable Rust.
+[package]
+name = "kestrel-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+bytes = "1.12.2"
+kestrel-codec = { path = "../crates/kestrel-codec" }
+kestrel-topic = { path = "../crates/kestrel-topic" }
+libfuzzer-sys = "0.4.13"
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "decode"
+path = "fuzz_targets/decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "topic"
+path = "fuzz_targets/topic.rs"
+test = false
+doc = false
+bench = false

@@ -92,6 +92,17 @@ mark as *Superseded* instead.
 - **Consequences:** Leaks need deliberate code. Phase 6 adds `zeroize` (wipe on
   drop) and constant-time comparison to the same type.
 
+### ADR-013 — Topic names may not start with `$share/`
+- **Context:** `cargo fuzz` found that `$share/` was a valid topic *name* but an
+  invalid topic *filter*, breaking the invariant "every valid name is a valid
+  filter" (used by retained-message lookup and ACL checks).
+- **Decision:** `TopicName::parse` rejects names starting with `$share/`
+  (`TopicError::SharePrefixInName`). A message published there could never be
+  delivered: the prefix is reserved for shared subscription filters.
+- **Consequences:** A PUBLISH to `$share/...` fails decoding with reason code
+  `0x90 Topic Name invalid`. The invariant holds again and is tested by a
+  property test with targeted prefixes plus a fuzz target.
+
 ---
 
 ## Open questions (to answer when we reach the phase)

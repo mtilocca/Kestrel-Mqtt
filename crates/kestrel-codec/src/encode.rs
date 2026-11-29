@@ -2,7 +2,7 @@ use bytes::{BufMut, BytesMut};
 
 use crate::header::FixedHeader;
 use crate::primitives::{var_int_len, write_var_int};
-use crate::{EncodeError, Packet, PacketType};
+use crate::{EncodeError, MAX_VAR_INT, Packet, PacketType};
 
 /// Appends the wire encoding of `packet` to `buf`.
 ///
@@ -23,6 +23,7 @@ pub fn encode(packet: &Packet, buf: &mut BytesMut) -> Result<(), EncodeError> {
         Packet::SubAck(ack) => ack.encode(PacketType::SubAck, buf),
         Packet::Unsubscribe(unsubscribe) => unsubscribe.encode(buf),
         Packet::UnsubAck(ack) => ack.encode(PacketType::UnsubAck, buf),
+        Packet::Auth(auth) => auth.encode(buf),
         Packet::PingReq => write_header(PacketType::PingReq, 0, 0, buf),
         Packet::PingResp => write_header(PacketType::PingResp, 0, 0, buf),
         // Packets with a body know how to encode themselves.
@@ -38,10 +39,16 @@ pub(crate) fn write_header(
     remaining_len: usize,
     buf: &mut BytesMut,
 ) -> Result<(), EncodeError> {
-    // Reserve the whole packet up front: one allocation instead of several.
-    // 1 byte type/flags + up to 4 bytes length + body; saturating so a huge
-    // `remaining_len` can't overflow (write_var_int rejects it right after).
-    let len_bytes = u32::try_from(remaining_len).map_or(4, var_int_len);
+    // Check the size BEFORE reserving memory: reserving first would let an
+    // oversized packet (e.g. a 300 MB payload) allocate that much memory
+    // only to be rejected afterwards. On a 256 MB device that's an outage.
+    let len_bytes = u32::try_from(remaining_len)
+        .ok()
+        .filter(|len| *len <= MAX_VAR_INT)
+        .map(var_int_len)
+        .ok_or(EncodeError::VarIntTooLarge(remaining_len))?;
+    // Now reserve the whole packet in one allocation:
+    // 1 byte type/flags + 1-4 bytes length + body.
     buf.reserve(remaining_len.saturating_add(len_bytes).saturating_add(1));
 
     buf.put_u8(FixedHeader { packet_type, flags }.to_byte());
@@ -64,6 +71,18 @@ mod tests {
             encode(&packet, &mut buf).unwrap();
             assert_eq!(&buf[..], bytes, "{packet:?}");
         }
+    }
+
+    #[test]
+    fn oversized_packet_is_rejected_before_allocating() {
+        let mut buf = BytesMut::new();
+        let too_big = MAX_VAR_INT as usize + 1;
+        assert_eq!(
+            write_header(PacketType::Publish, 0, too_big, &mut buf),
+            Err(EncodeError::VarIntTooLarge(too_big))
+        );
+        assert!(buf.is_empty());
+        assert!(buf.capacity() < 1024, "no 256 MB reservation happened");
     }
 
     #[test]

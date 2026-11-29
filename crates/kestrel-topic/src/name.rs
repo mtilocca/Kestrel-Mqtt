@@ -1,6 +1,6 @@
 use core::{fmt, str::FromStr};
 
-use crate::{SEPARATOR, TopicError, validate_common};
+use crate::{SEPARATOR, SHARE_PREFIX, TopicError, validate_common};
 
 /// A validated MQTT topic name (as used in PUBLISH): no wildcards.
 ///
@@ -19,11 +19,18 @@ impl TopicName {
     /// Validates `s` as a topic name (MQTT 5 section 4.7.3).
     ///
     /// Rules: non-empty, at most [`crate::MAX_TOPIC_LEN`] bytes, no U+0000,
-    /// no `+` or `#` anywhere. Empty levels (`a//b`, `/a`) are allowed.
+    /// no `+` or `#` anywhere, and not starting with `$share/` (that prefix
+    /// belongs to shared subscription filters; see ADR-013). Empty levels
+    /// (`a//b`, `/a`) are allowed.
+    ///
+    /// Guarantee: every valid topic name is also a valid [`crate::TopicFilter`].
     pub fn parse(s: &str) -> Result<Self, TopicError> {
         validate_common(s)?;
         if s.contains(['+', '#']) {
             return Err(TopicError::WildcardInName);
+        }
+        if s.starts_with(SHARE_PREFIX) {
+            return Err(TopicError::SharePrefixInName);
         }
         Ok(Self(s.to_owned()))
     }
@@ -92,6 +99,8 @@ mod tests {
             "$SYS/broker/uptime",
             "with space/ok",
             "ünïcødé/✓",
+            "$share",    // no slash: not the reserved prefix
+            "$shared/x", // different word
         ];
         for input in cases {
             let topic = TopicName::parse(input);
@@ -108,6 +117,10 @@ mod tests {
             ("#", TopicError::WildcardInName),
             ("a+b", TopicError::WildcardInName),
             ("a\0b", TopicError::NullCharacter),
+            // Regression: found by `cargo fuzz` (topic target). A name like
+            // this used to parse, but isn't a valid filter.
+            ("$share/", TopicError::SharePrefixInName),
+            ("$share/g/t", TopicError::SharePrefixInName),
         ];
         for (input, expected) in cases {
             assert_eq!(TopicName::parse(input), Err(expected), "input {input:?}");
@@ -146,5 +159,6 @@ mod tests {
     fn from_str_and_display() {
         let topic: TopicName = "a/b".parse().unwrap();
         assert_eq!(topic.to_string(), "a/b");
+        assert_eq!(topic.as_ref(), "a/b");
     }
 }

@@ -8,8 +8,8 @@ use kestrel_codec::{
     ReasonCode, Will, WillProperties, decode, encode,
 };
 use kestrel_codec::{
-    RetainHandling, Subscribe, SubscribeAck, SubscribeProperties, Subscription,
-    SubscriptionOptions, Unsubscribe,
+    Auth, AuthProperties, RetainHandling, Subscribe, SubscribeAck, SubscribeProperties,
+    Subscription, SubscriptionOptions, Unsubscribe,
 };
 use kestrel_topic::{TopicFilter, TopicName};
 use proptest::prelude::*;
@@ -424,6 +424,49 @@ fn subscribe_ack() -> impl Strategy<Value = Packet> {
         })
 }
 
+fn auth() -> impl Strategy<Value = Auth> {
+    (
+        prop::sample::select(vec![
+            ReasonCode::Success,
+            ReasonCode::ContinueAuthentication,
+            ReasonCode::ReAuthenticate,
+        ]),
+        text(),
+        prop::option::of(bytes()),
+        prop::option::of(text()),
+        user_props(),
+    )
+        .prop_map(|(reason_code, method, data, reason, user)| Auth {
+            reason_code,
+            properties: AuthProperties {
+                // A method is always present here; AUTH without one is
+                // tested as a rejection in the unit tests.
+                authentication_method: Some(method),
+                authentication_data: data,
+                reason_string: reason,
+                user_properties: user,
+            },
+        })
+}
+
+/// Any of the 15 packet types. `prop_oneof!` picks one strategy at random
+/// for each test case.
+fn any_packet() -> impl Strategy<Value = Packet> {
+    prop_oneof![
+        connect().prop_map(|c| Packet::Connect(Box::new(c))),
+        connack().prop_map(|c| Packet::ConnAck(Box::new(c))),
+        publish().prop_map(Packet::Publish),
+        publish_ack(),
+        subscribe().prop_map(Packet::Subscribe),
+        unsubscribe().prop_map(Packet::Unsubscribe),
+        subscribe_ack(),
+        Just(Packet::PingReq),
+        Just(Packet::PingResp),
+        disconnect().prop_map(Packet::Disconnect),
+        auth().prop_map(Packet::Auth),
+    ]
+}
+
 /// encode → decode must give back the same packet, consuming every byte.
 fn assert_round_trip(packet: Packet) -> Result<(), TestCaseError> {
     let mut buf = BytesMut::new();
@@ -468,6 +511,38 @@ proptest! {
     #[test]
     fn subscribe_ack_round_trip(p in subscribe_ack()) {
         assert_round_trip(p)?;
+    }
+
+    #[test]
+    fn auth_round_trip(a in auth()) {
+        assert_round_trip(Packet::Auth(a))?;
+    }
+
+    /// A random *stream* of packets of every type, written back to back and
+    /// fed to the decoder in random-sized chunks (like TCP would), must come
+    /// out as exactly the same packets in the same order.
+    #[test]
+    fn mixed_stream_in_random_chunks(
+        packets in prop::collection::vec(any_packet(), 1..12),
+        chunk in 1usize..64,
+    ) {
+        let mut wire = BytesMut::new();
+        for packet in &packets {
+            encode(packet, &mut wire).map_err(|e| TestCaseError::fail(e.to_string()))?;
+        }
+
+        let mut buf = BytesMut::new();
+        let mut decoded = Vec::new();
+        for piece in wire.chunks(chunk) {
+            buf.extend_from_slice(piece);
+            while let Some(packet) = decode(&mut buf, u32::MAX)
+                .map_err(|e| TestCaseError::fail(e.to_string()))?
+            {
+                decoded.push(packet);
+            }
+        }
+        prop_assert_eq!(decoded, packets);
+        prop_assert!(buf.is_empty());
     }
 
     /// decode(encode(p)) == p, for many random packets (roadmap step 8).
