@@ -83,9 +83,8 @@ Selection rules:
 |-------|---------|-------|
 | `tokio-tungstenite` | MQTT over WebSockets (if Q5 = yes) | 7+ |
 | `redb` / `fjall` | Embedded KV store for persistence (Q6) | 9 |
-| `fe2o3-amqp` (+ `serde_amqp`) | AMQP 1.0 reference / possible building block | 10 |
-| `rustdds` or `dust_dds` | DDS/RTPS (pure Rust) for a DDS bridge | 10 |
-| `zenoh` | Alternative to DDS for edge pub/sub; worth evaluating | 10 |
+| `hdds` | DDS/RTPS (pure Rust) for the MQTT ↔ DDS bridge: **candidate**, to be confirmed by the 10.1 spike (ADR-027) | 10 |
+| `rustdds`, `dust_dds` | Pure-Rust DDS alternatives, evaluated in the same spike | 10 |
 
 ## Deliberately avoided
 

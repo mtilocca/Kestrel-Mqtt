@@ -11,7 +11,7 @@ weight:
 2. **Learn Rust properly** — coming from Go, C++ and Python — by building
    something non-trivial, one concept at a time.
 
-Later it expands to lightweight **DDS** and **AMQP** support (see
+Later it adds an **MQTT ↔ DDS bridge**, since DDS is the other common protocol on embedded systems (robots, ROS 2); AMQP is out of scope (see
 [08-future-protocols.md](08-future-protocols.md)). It is *not* meant to compete
 with RabbitMQ, EMQX or HiveMQ. Think "Mosquitto-sized, written in safe Rust,
 secure by default".
@@ -28,7 +28,7 @@ secure by default".
 | 05 | [Libraries](05-libraries.md) | Crate choices with rationale and alternatives |
 | 06 | [CLI design](06-cli.md) | `kestrel` command tree: broker, pub, sub, admin, bench |
 | 07 | [Testing, quality & CI](07-testing-and-quality.md) | Unit/property/fuzz/interop tests, cross-compilation, release pipeline |
-| 08 | [Future protocols](08-future-protocols.md) | DDS and AMQP: what "lightweight" means and how the core must prepare |
+| 08 | [DDS support plan](08-future-protocols.md) | MQTT 5 + DDS only: the MQTT ↔ DDS bridge, the `hdds` library spike, Phase 10 plan |
 | 09 | [Reading the code](09-reading-the-code.md) | How a Rust project is laid out (no `main.rs` yet!) and the syntax you meet in this repo, explained on our own code |
 | 10 | [Phase 3 plan](10-phase-3-plan.md) | Router and QoS 0 pub/sub: design, interface contract, how two writer agents split the work, memory budget |
 
