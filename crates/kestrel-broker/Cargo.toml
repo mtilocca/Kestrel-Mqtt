@@ -12,6 +12,7 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
+kestrel-core.workspace = true
 kestrel-mqtt.workspace = true
 tokio = { workspace = true, features = ["net", "rt", "rt-multi-thread", "time", "macros", "sync"] }
 tracing = { workspace = true, features = ["std", "attributes"] }
