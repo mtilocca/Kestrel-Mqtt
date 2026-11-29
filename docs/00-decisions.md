@@ -429,6 +429,26 @@ mark as *Superseded* instead.
 
 ---
 
+### ADR-027 — Protocols: MQTT 5 and DDS only (AMQP dropped)
+- **Context:** Phase 10 planned "DDS and AMQP lite". The product targets
+  embedded systems: MQTT for devices, gateways and the cloud; DDS for robots,
+  vehicles and ROS 2. AMQP is a data-centre / enterprise protocol with little
+  use on embedded devices.
+- **Decision:** Kestrel supports **MQTT 5 and DDS only**. DDS support is an
+  **MQTT ↔ DDS bridge** (Kestrel joins a DDS domain as one participant), not
+  an own RTPS implementation. Candidate library: `hdds` (pure Rust,
+  Apache-2.0 OR MIT), to be confirmed by the Phase 10.1 spike against
+  `rustdds` and `dust_dds` (open question Q7).
+- **Consequences:** about 10 weeks of AMQP work removed from Phase 10. The
+  bridge is a router client behind a `dds` Cargo feature, so MQTT-only
+  builds don't grow. The library sits behind a `DdsBackend` trait, so it can
+  be replaced. `kestrel-core` needs only small changes for the bridge
+  (content type, bridge identity, loop prevention). The full
+  "protocol-neutral core" refactor planned for AMQP is no longer needed.
+  Plan: [docs/08](08-future-protocols.md).
+
+---
+
 ## Open questions (to answer when we reach the phase)
 
 These are **deliberately not assumed**. I'll ask you about each when we get there.
@@ -441,8 +461,8 @@ These are **deliberately not assumed**. I'll ask you about each when we get ther
 | Q4 | **Certificate revocation**: CRL files, OCSP, or short-lived certs only? | Phase 6 | Embedded fleets often have no OCSP reachability; CRL file reload is the pragmatic default. |
 | Q5 | Do you need **MQTT over WebSockets** (browser dashboards)? | Phase 7+ | Adds `tokio-tungstenite`. |
 | Q6 | **Persistence backend**: `redb`, `fjall`, or a custom append-only log? Flash type (eMMC, SD, raw NAND/UBIFS)? | Phase 9 | Drives write-amplification strategy. |
-| Q7 | **DDS scope**: MQTT↔DDS bridge, or a native minimal DDS participant? Interop with ROS 2 needed? | Phase 10 | DDS is brokerless — see [08](08-future-protocols.md). |
-| Q8 | **AMQP version**: 1.0 (ISO standard, peer-to-peer capable) or 0-9-1 (RabbitMQ classic)? | Phase 10 | Recommendation: 1.0. |
+| Q7 | **DDS library**: `hdds`, `rustdds` or `dust_dds`? Does it support dynamic types in Rust, armv7, our `cargo deny` policy? Interop with ROS 2? | Phase 10.1 spike (can run earlier) | Scope decided in ADR-027 (MQTT ↔ DDS bridge); candidate `hdds`. See [08](08-future-protocols.md) §3. |
+| ~~Q8~~ | ~~AMQP version~~ | — | **Closed:** AMQP dropped (ADR-027). |
 | Q9 | Is there a **real product / device** this will ship in (affects CRA classification, support period)? | Phase 8 | |
 | Q10 | Should the broker support **bridging** to an upstream cloud broker (edge → cloud)? | Phase 7+ | Very common on gateways. |
 | Q11 | Logging target on device: journald, syslog, file with rotation, or stdout only? | Phase 5 | |

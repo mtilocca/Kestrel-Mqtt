@@ -45,7 +45,7 @@ flowchart LR
     P7["Phase 7<br/>Admin, bench"]:::todo
     P8["Phase 8<br/>v1.0 release"]:::todo
     P9["Phase 9<br/>Persistence"]:::todo
-    P10["Phase 10<br/>DDS / AMQP"]:::todo
+    P10["Phase 10<br/>MQTT ↔ DDS bridge"]:::todo
 
     P0 --> P1 --> P2 --> P3 --> P4 --> P5 --> P6 --> P7 --> P8 --> P9 --> P10
 

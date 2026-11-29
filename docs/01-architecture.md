@@ -7,12 +7,12 @@
 2. **Sans-I/O protocol core.** The MQTT codec and session state machines never
    touch sockets or clocks directly. They take bytes/events in and emit
    bytes/actions out. This makes them testable, fuzzable, and reusable for
-   DDS/AMQP bridges and future MCU clients.
+   the DDS bridge and future MCU clients.
 3. **Secure by default.** Out of the box: no anonymous access, TLS-only listener
    recommended, strict limits. Insecure options must be explicitly enabled and
    are logged loudly at startup.
 4. **Protocol-agnostic core router.** The router deals in an internal `Message`
-   type, not MQTT packets, so AMQP/DDS front-ends can be added later.
+   type, not MQTT packets, so the DDS bridge (Phase 10) plugs in as one more client.
 5. **Learn-friendly first, optimise second.** Start with clear designs
    (actor + channels), measure, then optimise hot paths.
 

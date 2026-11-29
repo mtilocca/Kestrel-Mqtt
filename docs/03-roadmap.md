@@ -18,7 +18,7 @@ Estimates assume ~10 h/week, code first.
 | 7 | Admin, observability, bench | 3 wk | `kestrel admin`, `$SYS`, `kestrel bench` |
 | 8 | Embedded hardening & v1.0 release | 3 wk | Cross-compiled, sized, SBOM, signed release |
 | 9 | Persistence | 3 wk | Sessions/retained survive reboot |
-| 10 | Multi-protocol: DDS & AMQP lite | open | See [08](08-future-protocols.md) |
+| 10 | DDS: MQTT ↔ DDS bridge | 7–9 wk | See [08](08-future-protocols.md) |
 
 **v1.0 ≈ end of Phase 8 (~6–7 months).**
 
@@ -347,8 +347,12 @@ soak test shows flat memory.
 
 ---
 
-## Phase 10 — Multi-protocol: DDS & AMQP lite (open-ended)
+## Phase 10 — DDS: MQTT ↔ DDS bridge (7–9 weeks)
 
-See [08-future-protocols.md](08-future-protocols.md). Starts with refactoring so
-`kestrel-core` has zero MQTT-specific types, then adds AMQP 1.0 and a DDS bridge
-as separate front-end crates, each behind a Cargo feature.
+Kestrel supports MQTT 5 and DDS only (ADR-027). Kestrel joins a DDS domain as
+one participant (candidate library: `hdds`) and maps selected DDS topics ⇄
+MQTT topics, e.g. ROS 2 robot data to MQTT dashboards and the cloud.
+The full plan is in [08-future-protocols.md](08-future-protocols.md):
+10.1 library spike (can run earlier, e.g. during Phase 5), 10.2 core
+preparation, 10.3 `kestrel-dds` bridge MVP, 10.4 security and hardening,
+10.5 interop CI with Cyclone DDS and ROS 2.
