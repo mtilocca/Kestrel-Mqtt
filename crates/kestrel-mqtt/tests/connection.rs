@@ -389,7 +389,13 @@ async fn client_flows_go_through_the_router() {
             subscriptions: vec![
                 Subscription {
                     filter: TopicFilter::parse("sensors/#").unwrap(),
-                    options: SubscriptionOptions::default(),
+                    // No Local: this client publishes to sensors/... below and
+                    // must not get its own messages back, or a delivery would
+                    // arrive where this test expects PUBACK / PUBREC.
+                    options: SubscriptionOptions {
+                        no_local: true,
+                        ..SubscriptionOptions::default()
+                    },
                 },
                 Subscription {
                     filter: TopicFilter::parse("$share/g/jobs").unwrap(),
