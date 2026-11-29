@@ -9,14 +9,22 @@
     reason = "integration-test helpers; a panic is a test failure"
 )]
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use kestrel_broker::{BrokerConfig, serve};
-use kestrel_codec::{Connect, Disconnect, Packet, ReasonCode};
+use kestrel_codec::{
+    Connect, Disconnect, Packet, PacketId, Publish, QoS, ReasonCode, Subscribe,
+    SubscribeProperties, Subscription, SubscriptionOptions, Will, WillProperties,
+};
 use kestrel_mqtt::MqttCodec;
+use kestrel_topic::{TopicFilter, TopicName};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Barrier;
 use tokio::task::JoinSet;
 use tokio_util::codec::Framed;
 
@@ -129,6 +137,285 @@ async fn connection_limit_is_enforced() {
     .await
     .expect("a slot frees up within 5 s");
     ping(&mut d).await;
+}
+
+// --- Phase 3: routing between clients over real TCP -------------------------
+//
+// Tests marked `#[ignore = "needs the real router ..."]` need message
+// delivery, which the kestrel-core skeleton's null router doesn't do. They
+// are written now and enabled (by deleting the attribute) when Writer A's
+// router is merged; `cargo test -- --ignored` runs them before that.
+
+/// SUBSCRIBE to `filter` (options as given) and return the SUBACK codes.
+async fn subscribe_with(
+    client: &mut Client,
+    id: u16,
+    filter: &str,
+    options: SubscriptionOptions,
+    identifier: Option<u32>,
+) -> Vec<ReasonCode> {
+    client
+        .send(Packet::Subscribe(Subscribe {
+            packet_id: PacketId::new(id).unwrap(),
+            properties: SubscribeProperties {
+                subscription_identifier: identifier,
+                user_properties: vec![],
+            },
+            subscriptions: vec![Subscription {
+                filter: TopicFilter::parse(filter).unwrap(),
+                options,
+            }],
+        }))
+        .await
+        .expect("send SUBSCRIBE");
+    match next_packet(client).await {
+        Packet::SubAck(ack) => ack.reason_codes,
+        other => panic!("expected SUBACK, got {other:?}"),
+    }
+}
+
+async fn subscribe(client: &mut Client, id: u16, filter: &str) -> Vec<ReasonCode> {
+    subscribe_with(client, id, filter, SubscriptionOptions::default(), None).await
+}
+
+/// PUBLISH at QoS 0.
+async fn publish(client: &mut Client, topic: &str, payload: &[u8], retain: bool) {
+    let mut p = Publish::new(
+        TopicName::parse(topic).unwrap(),
+        Bytes::copy_from_slice(payload),
+    );
+    p.retain = retain;
+    client.send(Packet::Publish(p)).await.expect("send PUBLISH");
+}
+
+/// The next packet, failing the test after 5 s.
+async fn next_packet(client: &mut Client) -> Packet {
+    match tokio::time::timeout(Duration::from_secs(5), client.next()).await {
+        Ok(Some(Ok(packet))) => packet,
+        other => panic!("expected a packet within 5 s, got {other:?}"),
+    }
+}
+
+async fn next_publish(client: &mut Client) -> Publish {
+    match next_packet(client).await {
+        Packet::Publish(p) => p,
+        other => panic!("expected PUBLISH, got {other:?}"),
+    }
+}
+
+/// Asserts no PUBLISH is on its way: waits briefly (for anything still
+/// passing through the router), then does a PING round trip. If a delivery
+/// had been queued, it would arrive before the PINGRESP and fail the check.
+async fn expect_nothing(client: &mut Client) {
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    client.send(Packet::PingReq).await.expect("send PINGREQ");
+    assert_eq!(next_packet(client).await, Packet::PingResp);
+}
+
+/// E5 over TCP: same client id → the first connection gets DISCONNECT 0x8E.
+/// (Works with the skeleton router too: it does takeover.)
+#[tokio::test]
+async fn takeover_over_tcp() {
+    let addr = start(BrokerConfig::default()).await;
+    let mut first = connect(addr, "same-id").await;
+    ping(&mut first).await;
+    let mut second = connect(addr, "same-id").await;
+    match next_packet(&mut first).await {
+        Packet::Disconnect(d) => assert_eq!(d.reason_code, ReasonCode::SessionTakenOver),
+        other => panic!("expected DISCONNECT 0x8E, got {other:?}"),
+    }
+    ping(&mut second).await;
+}
+
+/// E1: 100 clients each subscribe to the same topic, then each publishes one
+/// message. Every client must receive exactly the 100 messages (its own
+/// included: No Local is off), i.e. 10,000 deliveries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the real router (merge with Writer A)"]
+async fn e1_hundred_clients_pub_sub() {
+    const N: usize = 100;
+    let addr = start(BrokerConfig::default()).await;
+    let ready = Arc::new(Barrier::new(N));
+    let mut clients = JoinSet::new();
+    for i in 0..N {
+        let ready = Arc::clone(&ready);
+        clients.spawn(async move {
+            let mut client = connect(addr, &format!("e1-{i}")).await;
+            assert_eq!(
+                subscribe(&mut client, 1, "e1/all").await,
+                [ReasonCode::Success]
+            );
+            ready.wait().await; // everyone is subscribed before anyone publishes
+            publish(&mut client, "e1/all", i.to_string().as_bytes(), false).await;
+            let mut seen = HashSet::new();
+            while seen.len() < N {
+                let p = next_publish(&mut client).await;
+                let from: usize = std::str::from_utf8(&p.payload).unwrap().parse().unwrap();
+                assert!(seen.insert(from), "client {i} got message {from} twice");
+            }
+            expect_nothing(&mut client).await;
+        });
+    }
+    while let Some(result) = clients.join_next().await {
+        result.expect("client task panicked");
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs the real router (merge with Writer A)"]
+async fn wildcards_and_subscription_identifiers() {
+    let addr = start(BrokerConfig::default()).await;
+    let mut sub = connect(addr, "sub").await;
+    let mut publisher = connect(addr, "pub").await;
+    subscribe_with(
+        &mut sub,
+        1,
+        "sensors/+/temp",
+        SubscriptionOptions::default(),
+        Some(42),
+    )
+    .await;
+
+    publish(&mut publisher, "sensors/kitchen/temp", b"21.5", false).await;
+    publish(&mut publisher, "sensors/kitchen/humidity", b"40", false).await; // no match
+    let p = next_publish(&mut sub).await;
+    assert_eq!(p.topic.unwrap().as_str(), "sensors/kitchen/temp");
+    assert_eq!(&p.payload[..], b"21.5");
+    assert_eq!(p.qos, QoS::AtMostOnce, "Phase 3 delivers at QoS 0");
+    assert_eq!(p.properties.subscription_identifiers, [42]);
+    expect_nothing(&mut sub).await;
+}
+
+#[tokio::test]
+#[ignore = "needs the real router (merge with Writer A)"]
+async fn no_local_skips_own_messages() {
+    let addr = start(BrokerConfig::default()).await;
+    let mut client = connect(addr, "self").await;
+    let options = SubscriptionOptions {
+        no_local: true,
+        ..SubscriptionOptions::default()
+    };
+    subscribe_with(&mut client, 1, "loop/#", options, None).await;
+    publish(&mut client, "loop/x", b"me", false).await;
+    expect_nothing(&mut client).await;
+}
+
+/// E2: a retained message reaches a subscriber that arrives later, with the
+/// RETAIN flag set; an empty retained payload deletes it.
+#[tokio::test]
+#[ignore = "needs the real router (merge with Writer A)"]
+async fn e2_retained_message_for_late_subscriber() {
+    let addr = start(BrokerConfig::default()).await;
+    let mut publisher = connect(addr, "pub").await;
+    publish(&mut publisher, "status/door", b"open", true).await;
+    ping(&mut publisher).await; // the PUBLISH has been read by now
+
+    let mut late = connect(addr, "late").await;
+    assert_eq!(
+        subscribe(&mut late, 1, "status/#").await,
+        [ReasonCode::Success]
+    );
+    let p = next_publish(&mut late).await;
+    assert_eq!(&p.payload[..], b"open");
+    assert!(p.retain, "sent because of the new subscription: RETAIN = 1");
+
+    // Empty payload + RETAIN deletes the retained message.
+    publish(&mut publisher, "status/door", b"", true).await;
+    let _live = next_publish(&mut late).await; // the delete is also delivered live
+    ping(&mut publisher).await;
+    let mut later = connect(addr, "later").await;
+    subscribe(&mut later, 1, "status/#").await;
+    expect_nothing(&mut later).await;
+}
+
+fn will_connect(client_id: &str, topic: &str) -> Connect {
+    let mut c = Connect::new(client_id, 60);
+    c.will = Some(Will {
+        topic: TopicName::parse(topic).unwrap(),
+        payload: Bytes::from_static(b"gone"),
+        qos: QoS::AtMostOnce,
+        retain: false,
+        properties: WillProperties::default(),
+    });
+    c
+}
+
+async fn connect_with(addr: SocketAddr, connect: Connect) -> Client {
+    let stream = TcpStream::connect(addr).await.expect("tcp connect");
+    let mut client = Framed::new(stream, MqttCodec::new(u32::MAX));
+    client
+        .send(Packet::Connect(Box::new(connect)))
+        .await
+        .expect("send CONNECT");
+    assert!(matches!(next_packet(&mut client).await, Packet::ConnAck(_)));
+    client
+}
+
+/// E3: the Will is published when a client vanishes (TCP closed without
+/// DISCONNECT) and after DISCONNECT 0x04, but not after DISCONNECT 0x00.
+#[tokio::test]
+#[ignore = "needs the real router (merge with Writer A)"]
+async fn e3_will_rules() {
+    let addr = start(BrokerConfig::default()).await;
+    let mut watcher = connect(addr, "watcher").await;
+    subscribe(&mut watcher, 1, "will/#").await;
+
+    // Vanishes: Will published.
+    let vanishing = connect_with(addr, will_connect("a", "will/a")).await;
+    drop(vanishing);
+    let p = next_publish(&mut watcher).await;
+    assert_eq!(p.topic.unwrap().as_str(), "will/a");
+    assert_eq!(&p.payload[..], b"gone");
+
+    // DISCONNECT 0x04 "with Will Message": published.
+    let mut b = connect_with(addr, will_connect("b", "will/b")).await;
+    b.send(Packet::Disconnect(Disconnect::new(
+        ReasonCode::DisconnectWithWillMessage,
+    )))
+    .await
+    .unwrap();
+    assert_eq!(
+        next_publish(&mut watcher).await.topic.unwrap().as_str(),
+        "will/b"
+    );
+
+    // Normal DISCONNECT 0x00: the Will is deleted, nothing published.
+    let mut c = connect_with(addr, will_connect("c", "will/c")).await;
+    c.send(Packet::Disconnect(Disconnect::new(ReasonCode::Success)))
+        .await
+        .unwrap();
+    expect_nothing(&mut watcher).await;
+}
+
+/// Phase 3 delivery is QoS 0, whatever the publisher used: a QoS 2 publish
+/// still completes its handshake with the publisher and reaches subscribers.
+#[tokio::test]
+#[ignore = "needs the real router (merge with Writer A)"]
+async fn qos2_publish_is_delivered_at_qos0() {
+    let addr = start(BrokerConfig::default()).await;
+    let mut sub = connect(addr, "sub").await;
+    subscribe(&mut sub, 1, "q/#").await;
+    let mut publisher = connect(addr, "pub").await;
+
+    let mut p = Publish::new(TopicName::parse("q/2").unwrap(), Bytes::from_static(b"x"));
+    p.qos = QoS::ExactlyOnce;
+    p.packet_id = Some(PacketId::new(9).unwrap());
+    publisher.send(Packet::Publish(p.clone())).await.unwrap();
+    assert!(matches!(
+        next_packet(&mut publisher).await,
+        Packet::PubRec(_)
+    ));
+    // A retransmission (DUP) must not be delivered twice.
+    p.dup = true;
+    publisher.send(Packet::Publish(p)).await.unwrap();
+    assert!(matches!(
+        next_packet(&mut publisher).await,
+        Packet::PubRec(_)
+    ));
+
+    let delivered = next_publish(&mut sub).await;
+    assert_eq!(delivered.qos, QoS::AtMostOnce);
+    expect_nothing(&mut sub).await;
 }
 
 /// Like `connect`, but `None` if the broker closed the connection instead.

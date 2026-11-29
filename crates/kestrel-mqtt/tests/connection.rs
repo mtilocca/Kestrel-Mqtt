@@ -25,6 +25,7 @@ use kestrel_codec::{
     Auth, AuthProperties, ConnAck, Connect, Disconnect, Packet, PacketId, Publish, PublishAck, QoS,
     ReasonCode, Subscribe, SubscribeAck, SubscribeProperties, Subscription, SubscriptionOptions,
 };
+use kestrel_core::{RouterConfig, RouterHandle, spawn_router};
 use kestrel_mqtt::{Closed, ConnectionConfig, MqttCodec, ReadBudget, handle_connection};
 use kestrel_topic::{TopicFilter, TopicName};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
@@ -47,9 +48,34 @@ fn start_with_budget(
     pipe_capacity: usize,
     budget: ReadBudget,
 ) -> (DuplexStream, JoinHandle<Closed>) {
+    // Each connection gets its own router unless a test shares one
+    // (`start_with_router`). The router task ends once the connection, the
+    // last holder of its handle, is gone.
+    let (router, _task) = spawn_router(RouterConfig::default());
+    start_on(config, pipe_capacity, budget, router)
+}
+
+fn start_on(
+    config: ConnectionConfig,
+    pipe_capacity: usize,
+    budget: ReadBudget,
+    router: RouterHandle,
+) -> (DuplexStream, JoinHandle<Closed>) {
     let (client, server) = tokio::io::duplex(pipe_capacity);
-    let task = tokio::spawn(handle_connection(server, Arc::new(config), budget));
+    let task = tokio::spawn(handle_connection(server, Arc::new(config), budget, router));
     (client, task)
+}
+
+/// A connection served by a router the test controls (shared by several
+/// connections, or stopped on purpose).
+fn start_with_router(router: RouterHandle) -> (Client, JoinHandle<Closed>) {
+    let (client, task) = start_on(
+        ConnectionConfig::default(),
+        64 * 1024,
+        ReadBudget::new(BUDGET),
+        router,
+    );
+    (Framed::new(client, MqttCodec::new(u32::MAX)), task)
 }
 
 fn start(config: ConnectionConfig) -> (Client, JoinHandle<Closed>) {
@@ -120,9 +146,13 @@ async fn connect_ping_disconnect() {
     let p = &connack.properties;
     assert_eq!(p.receive_maximum, Some(32));
     assert_eq!(p.maximum_packet_size, Some(256 * 1024));
-    assert_eq!(p.retain_available, Some(false));
+    // Phase 3: retain and subscription identifiers are supported, which is
+    // what an *absent* property means (spec defaults); shared subs aren't yet.
+    assert_eq!(p.retain_available, None);
+    assert_eq!(p.subscription_identifiers_available, None);
+    assert_eq!(p.wildcard_subscription_available, None);
     assert_eq!(p.shared_subscription_available, Some(false));
-    assert_eq!(p.subscription_identifiers_available, Some(false));
+    assert_eq!(p.topic_alias_maximum, None, "absent = 0: no topic aliases");
     assert_eq!(
         p.assigned_client_identifier, None,
         "client chose its own id"
@@ -339,27 +369,54 @@ async fn oversize_and_malformed_packets_disconnect() {
     expect_disconnect(&mut client, ReasonCode::MalformedPacket).await;
 }
 
+/// Real client flows, answered from the router's replies. (The skeleton
+/// router grants QoS 0 and refuses `$share/`; actual delivery is tested in
+/// kestrel-broker's TCP tests once the real router is merged.)
 #[tokio::test(start_paused = true)]
-async fn phase2_stubs_answer_real_client_flows() {
+async fn client_flows_go_through_the_router() {
     let (mut client, _task) = start(ConnectionConfig::default());
     connect(&mut client, Connect::new("c", 60)).await;
 
+    // SUBSCRIBE with a Subscription Identifier (accepted since Phase 3).
     send(
         &mut client,
         Packet::Subscribe(Subscribe {
             packet_id: pid(1),
-            properties: SubscribeProperties::default(),
-            subscriptions: vec![Subscription {
-                filter: TopicFilter::parse("sensors/#").unwrap(),
-                options: SubscriptionOptions::default(),
-            }],
+            properties: SubscribeProperties {
+                subscription_identifier: Some(7),
+                user_properties: vec![],
+            },
+            subscriptions: vec![
+                Subscription {
+                    filter: TopicFilter::parse("sensors/#").unwrap(),
+                    options: SubscriptionOptions::default(),
+                },
+                Subscription {
+                    filter: TopicFilter::parse("$share/g/jobs").unwrap(),
+                    options: SubscriptionOptions::default(),
+                },
+            ],
         }),
     )
     .await;
     assert_eq!(
         recv(&mut client).await,
-        Packet::SubAck(SubscribeAck::new(pid(1), vec![ReasonCode::Success]))
+        Packet::SubAck(SubscribeAck::new(
+            pid(1),
+            vec![
+                ReasonCode::Success,
+                ReasonCode::SharedSubscriptionsNotSupported
+            ]
+        ))
     );
+
+    // A retained QoS 0 PUBLISH is accepted now (no reply, no disconnect).
+    let mut retained = Publish::new(
+        TopicName::parse("sensors/r").unwrap(),
+        Bytes::from_static(b"r"),
+    );
+    retained.retain = true;
+    send(&mut client, Packet::Publish(retained)).await;
 
     let mut qos1 = Publish::new(
         TopicName::parse("sensors/a").unwrap(),
@@ -371,7 +428,8 @@ async fn phase2_stubs_answer_real_client_flows() {
     let Packet::PubAck(puback) = recv(&mut client).await else {
         panic!("not PUBACK")
     };
-    assert_eq!(puback.reason_code, ReasonCode::NoMatchingSubscribers);
+    assert_eq!(puback.packet_id, pid(2));
+    assert_eq!(puback.reason_code, ReasonCode::Success);
 
     let mut qos2 = Publish::new(
         TopicName::parse("sensors/b").unwrap(),
@@ -384,11 +442,70 @@ async fn phase2_stubs_answer_real_client_flows() {
         panic!("not PUBREC")
     };
     assert_eq!(pubrec.packet_id, pid(3));
+    assert_eq!(pubrec.reason_code, ReasonCode::Success);
     send(&mut client, Packet::PubRel(PublishAck::new(pid(3)))).await;
     assert_eq!(
         recv(&mut client).await,
         Packet::PubComp(PublishAck::new(pid(3)))
     );
+
+    // UNSUBSCRIBE: the skeleton router reports "didn't exist" for everything.
+    send(
+        &mut client,
+        Packet::Unsubscribe(kestrel_codec::Unsubscribe {
+            packet_id: pid(4),
+            user_properties: vec![],
+            filters: vec![TopicFilter::parse("sensors/#").unwrap()],
+        }),
+    )
+    .await;
+    let Packet::UnsubAck(unsuback) = recv(&mut client).await else {
+        panic!("not UNSUBACK")
+    };
+    assert_eq!(unsuback.packet_id, pid(4));
+    assert_eq!(unsuback.reason_codes.len(), 1);
+}
+
+/// E5: a second CONNECT with the same client id takes the session over; the
+/// first connection gets DISCONNECT 0x8E (spec 3.1.4).
+#[tokio::test(start_paused = true)]
+async fn same_client_id_takes_over_the_old_connection() {
+    let (router, _router_task) = spawn_router(RouterConfig::default());
+    let (mut first, first_task) = start_with_router(router.clone());
+    connect(&mut first, Connect::new("dup", 60)).await;
+    // Make sure the first one is registered before the second connects.
+    send(&mut first, Packet::PingReq).await;
+    assert_eq!(recv(&mut first).await, Packet::PingResp);
+
+    let (mut second, _second_task) = start_with_router(router);
+    connect(&mut second, Connect::new("dup", 60)).await;
+
+    expect_disconnect(&mut first, ReasonCode::SessionTakenOver).await;
+    assert!(matches!(
+        first_task.await.unwrap(),
+        Closed::ServerDisconnect(ReasonCode::SessionTakenOver)
+    ));
+    // The new connection is unaffected.
+    send(&mut second, Packet::PingReq).await;
+    assert_eq!(recv(&mut second).await, Packet::PingResp);
+}
+
+/// If the router stops (broker shutting down), connections are told with
+/// DISCONNECT 0x8B rather than left hanging.
+#[tokio::test(start_paused = true)]
+async fn router_stopping_disconnects_clients() {
+    let (router, router_task) = spawn_router(RouterConfig::default());
+    let (mut client, task) = start_with_router(router);
+    connect(&mut client, Connect::new("c", 60)).await;
+    send(&mut client, Packet::PingReq).await;
+    assert_eq!(recv(&mut client).await, Packet::PingResp);
+
+    router_task.abort(); // drops the router's state, including our outbox
+    expect_disconnect(&mut client, ReasonCode::ServerShuttingDown).await;
+    assert!(matches!(
+        task.await.unwrap(),
+        Closed::ServerDisconnect(ReasonCode::ServerShuttingDown)
+    ));
 }
 
 #[tokio::test(start_paused = true)]
@@ -551,7 +668,7 @@ async fn large_packets_share_a_broker_wide_budget() {
     assert_eq!(budget.available(), 3000, "permits always returned");
 }
 
-// --- F2: will retain while Retain Available = 0 -----------------------------
+// --- Wills (Phase 2's F2 refusal is gone: retain is supported now) ----------
 
 fn will(retain: bool) -> kestrel_codec::Will {
     kestrel_codec::Will {
@@ -563,27 +680,36 @@ fn will(retain: bool) -> kestrel_codec::Will {
     }
 }
 
+/// No sessions are kept in Phase 3: a requested Session Expiry > 0 is
+/// answered with 0 (the value the server uses), and Session Present is 0.
 #[tokio::test(start_paused = true)]
-async fn retained_will_is_refused() {
-    let (mut client, task) = start(ConnectionConfig::default());
-    let mut c = Connect::new("w", 60);
-    c.will = Some(will(true));
-    let connack = connect(&mut client, c).await;
-    assert_eq!(connack.reason_code, ReasonCode::RetainNotSupported);
-    assert!(client.next().await.is_none());
-    assert!(matches!(
-        task.await.unwrap(),
-        Closed::Refused(ReasonCode::RetainNotSupported)
-    ));
-
-    // The same will without RETAIN is accepted (published from Phase 3 on).
+async fn session_expiry_is_granted_as_zero() {
     let (mut client, _task) = start(ConnectionConfig::default());
-    let mut c = Connect::new("w", 60);
-    c.will = Some(will(false));
-    assert_eq!(
-        connect(&mut client, c).await.reason_code,
-        ReasonCode::Success
-    );
+    let mut c = Connect::new("s", 60);
+    c.clean_start = false;
+    c.properties.session_expiry_interval = Some(3600);
+    let connack = connect(&mut client, c).await;
+    assert!(!connack.session_present);
+    assert_eq!(connack.properties.session_expiry_interval, Some(0));
+
+    // Asking for 0 (or nothing) needs no override.
+    let (mut client, _task) = start(ConnectionConfig::default());
+    let connack = connect(&mut client, Connect::new("s2", 60)).await;
+    assert_eq!(connack.properties.session_expiry_interval, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn wills_are_accepted_with_or_without_retain() {
+    for retain in [true, false] {
+        let (mut client, _task) = start(ConnectionConfig::default());
+        let mut c = Connect::new("w", 60);
+        c.will = Some(will(retain));
+        assert_eq!(
+            connect(&mut client, c).await.reason_code,
+            ReasonCode::Success,
+            "retain = {retain}"
+        );
+    }
 }
 
 // --- F3: the client's Maximum Packet Size -----------------------------------
