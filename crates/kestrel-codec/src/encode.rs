@@ -14,6 +14,15 @@ pub fn encode(packet: &Packet, buf: &mut BytesMut) -> Result<(), EncodeError> {
         // `connect` is a `&Box<Connect>`; method calls see through the Box.
         Packet::Connect(connect) => connect.encode(buf),
         Packet::ConnAck(connack) => connack.encode(buf),
+        Packet::Publish(publish) => publish.encode(buf),
+        Packet::PubAck(ack) => ack.encode(PacketType::PubAck, buf),
+        Packet::PubRec(ack) => ack.encode(PacketType::PubRec, buf),
+        Packet::PubRel(ack) => ack.encode(PacketType::PubRel, buf),
+        Packet::PubComp(ack) => ack.encode(PacketType::PubComp, buf),
+        Packet::Subscribe(subscribe) => subscribe.encode(buf),
+        Packet::SubAck(ack) => ack.encode(PacketType::SubAck, buf),
+        Packet::Unsubscribe(unsubscribe) => unsubscribe.encode(buf),
+        Packet::UnsubAck(ack) => ack.encode(PacketType::UnsubAck, buf),
         Packet::PingReq => write_header(PacketType::PingReq, 0, 0, buf),
         Packet::PingResp => write_header(PacketType::PingResp, 0, 0, buf),
         // Packets with a body know how to encode themselves.

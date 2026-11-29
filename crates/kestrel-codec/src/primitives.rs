@@ -8,7 +8,7 @@
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
-use crate::{DecodeError, EncodeError};
+use crate::{DecodeError, EncodeError, PacketId};
 
 /// Largest value a variable byte integer can hold (4 bytes x 7 bits).
 pub const MAX_VAR_INT: u32 = 268_435_455;
@@ -110,6 +110,11 @@ pub(crate) fn read_u16(buf: &mut Bytes) -> Result<u16, DecodeError> {
 
 pub(crate) fn read_u32(buf: &mut Bytes) -> Result<u32, DecodeError> {
     buf.try_get_u32().map_err(|_| DecodeError::UnexpectedEof)
+}
+
+/// Reads a Packet Identifier: a u16 that must not be 0 (spec 2.2.1).
+pub(crate) fn read_packet_id(buf: &mut Bytes) -> Result<PacketId, DecodeError> {
+    PacketId::new(read_u16(buf)?).ok_or(DecodeError::Malformed("packet identifier must not be 0"))
 }
 
 // ---------------------------------------------------------------------------

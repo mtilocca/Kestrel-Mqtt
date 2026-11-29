@@ -108,6 +108,14 @@ pub enum DecodeError {
     #[error("invalid topic name")]
     InvalidTopicName(#[source] TopicError),
 
+    /// A topic filter field (SUBSCRIBE, UNSUBSCRIBE) is not a valid filter.
+    #[error("invalid topic filter")]
+    InvalidTopicFilter(#[source] TopicError),
+
+    /// Retain Handling value 3 in subscription options (only 0, 1, 2 exist).
+    #[error("invalid retain handling {0}")]
+    InvalidRetainHandling(u8),
+
     /// The bytes break a structural rule (e.g. a reserved bit is set).
     /// The text says which rule; it is for logs, not for matching on.
     #[error("malformed packet: {0}")]
@@ -132,12 +140,14 @@ impl DecodeError {
             Self::PacketTooLarge { .. } => ReasonCode::PacketTooLarge,
             Self::UnsupportedProtocol { .. } => ReasonCode::UnsupportedProtocolVersion,
             Self::InvalidTopicName(_) => ReasonCode::TopicNameInvalid,
+            Self::InvalidTopicFilter(_) => ReasonCode::TopicFilterInvalid,
             Self::NotImplemented(_) => ReasonCode::ImplementationSpecificError,
             // The packet could be parsed, but breaks a rule of the protocol.
             Self::ReasonCodeNotAllowed { .. }
             | Self::PropertyNotAllowed { .. }
             | Self::DuplicateProperty(_)
             | Self::InvalidPropertyValue(_)
+            | Self::InvalidRetainHandling(_)
             | Self::ProtocolViolation(_) => ReasonCode::ProtocolError,
             // Everything else: the bytes don't even form a valid packet.
             _ => ReasonCode::MalformedPacket,

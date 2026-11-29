@@ -3,10 +3,15 @@
 use bytes::Bytes;
 use bytes::BytesMut;
 use kestrel_codec::{
-    ConnAck, ConnAckProperties, Connect, ConnectProperties, DecodeError, Disconnect,
-    DisconnectProperties, Packet, Password, QoS, ReasonCode, Will, WillProperties, decode, encode,
+    AckProperties, ConnAck, ConnAckProperties, Connect, ConnectProperties, DecodeError, Disconnect,
+    DisconnectProperties, Packet, PacketId, Password, Publish, PublishAck, PublishProperties, QoS,
+    ReasonCode, Will, WillProperties, decode, encode,
 };
-use kestrel_topic::TopicName;
+use kestrel_codec::{
+    RetainHandling, Subscribe, SubscribeAck, SubscribeProperties, Subscription,
+    SubscriptionOptions, Unsubscribe,
+};
+use kestrel_topic::{TopicFilter, TopicName};
 use proptest::prelude::*;
 
 /// Decodes everything in `buf`, stopping at the first error or "need more".
@@ -236,6 +241,189 @@ fn connack() -> impl Strategy<Value = ConnAck> {
     })
 }
 
+fn publish() -> impl Strategy<Value = Publish> {
+    let props = (
+        any::<Option<bool>>(),
+        any::<Option<u32>>(),
+        prop::option::of(1..=u16::MAX), // Topic Alias: 0 is invalid
+        prop::option::of(topic()),
+        prop::option::of(bytes()),
+        user_props(),
+        prop::collection::vec(1..=268_435_455u32, 0..3), // subscription ids
+        prop::option::of(text()),
+    )
+        .prop_map(
+            |(utf8, expiry, alias, resp, corr, user, sub_ids, content)| PublishProperties {
+                payload_format_indicator: utf8,
+                message_expiry_interval: expiry,
+                topic_alias: alias,
+                response_topic: resp,
+                correlation_data: corr,
+                user_properties: user,
+                subscription_identifiers: sub_ids,
+                content_type: content,
+            },
+        );
+    (
+        qos(),
+        any::<bool>(),
+        any::<bool>(),
+        prop::option::of(topic()),
+        1..=u16::MAX,
+        props,
+        prop::collection::vec(any::<u8>(), 0..64),
+    )
+        .prop_map(|(qos, dup, retain, topic, id, mut properties, payload)| {
+            // Keep the generated packet legal: these rules are tested
+            // separately as *rejections* in the unit tests.
+            let qos0 = qos == QoS::AtMostOnce;
+            if topic.is_none() && properties.topic_alias.is_none() {
+                properties.topic_alias = Some(1);
+            }
+            Publish {
+                dup: dup && !qos0,
+                qos,
+                retain,
+                topic,
+                packet_id: if qos0 { None } else { PacketId::new(id) },
+                properties,
+                payload: Bytes::from(payload),
+            }
+        })
+}
+
+fn publish_ack() -> impl Strategy<Value = Packet> {
+    let ack = (
+        1..=u16::MAX,
+        prop::option::of(text()),
+        user_props(),
+        any::<bool>(),
+    );
+    let kind = prop::sample::select(vec![0u8, 1, 2, 3]);
+    (ack, kind).prop_filter_map("valid packet id", |((id, reason, user, failed), kind)| {
+        let ack = PublishAck {
+            packet_id: PacketId::new(id)?, // `?` on Option: None skips this case
+            reason_code: match (kind, failed) {
+                (_, false) => ReasonCode::Success,
+                (0 | 1, true) => ReasonCode::QuotaExceeded, // PUBACK / PUBREC
+                (_, true) => ReasonCode::PacketIdentifierNotFound, // PUBREL / PUBCOMP
+            },
+            properties: AckProperties {
+                reason_string: reason,
+                user_properties: user,
+            },
+        };
+        Some(match kind {
+            0 => Packet::PubAck(ack),
+            1 => Packet::PubRec(ack),
+            2 => Packet::PubRel(ack),
+            _ => Packet::PubComp(ack),
+        })
+    })
+}
+
+fn filter() -> impl Strategy<Value = TopicFilter> {
+    // Optional "$share/group/" prefix, then levels that may be '+' or '#'.
+    (
+        prop::option::of("[a-z]{1,5}"),
+        "([a-z0-9]{1,4}|\\+)(/([a-z0-9]{0,4}|\\+)){0,3}(/#)?",
+    )
+        .prop_filter_map("valid filter", |(group, rest)| {
+            let raw = match group {
+                Some(g) => format!("$share/{g}/{rest}"),
+                None => rest,
+            };
+            TopicFilter::parse(&raw).ok()
+        })
+}
+
+fn subscribe() -> impl Strategy<Value = Subscribe> {
+    let options = (
+        qos(),
+        any::<bool>(),
+        any::<bool>(),
+        prop::sample::select(vec![
+            RetainHandling::SendOnSubscribe,
+            RetainHandling::SendIfNew,
+            RetainHandling::DoNotSend,
+        ]),
+    );
+    let subscription = (filter(), options).prop_map(|(filter, (max_qos, nl, rap, rh))| {
+        Subscription {
+            // No Local is illegal on shared subscriptions: only set it otherwise.
+            options: SubscriptionOptions {
+                max_qos,
+                no_local: nl && !filter.is_shared(),
+                retain_as_published: rap,
+                retain_handling: rh,
+            },
+            filter,
+        }
+    });
+    (
+        1..=u16::MAX,
+        prop::option::of(1..=268_435_455u32),
+        user_props(),
+        prop::collection::vec(subscription, 1..5),
+    )
+        .prop_filter_map("valid packet id", |(id, sub_id, user, subscriptions)| {
+            Some(Subscribe {
+                packet_id: PacketId::new(id)?,
+                properties: SubscribeProperties {
+                    subscription_identifier: sub_id,
+                    user_properties: user,
+                },
+                subscriptions,
+            })
+        })
+}
+
+fn unsubscribe() -> impl Strategy<Value = Unsubscribe> {
+    (
+        1..=u16::MAX,
+        user_props(),
+        prop::collection::vec(filter(), 1..5),
+    )
+        .prop_filter_map("valid packet id", |(id, user_properties, filters)| {
+            Some(Unsubscribe {
+                packet_id: PacketId::new(id)?,
+                user_properties,
+                filters,
+            })
+        })
+}
+
+fn subscribe_ack() -> impl Strategy<Value = Packet> {
+    let suback_codes = prop::sample::select(vec![
+        ReasonCode::Success,
+        ReasonCode::GrantedQos1,
+        ReasonCode::GrantedQos2,
+        ReasonCode::NotAuthorized,
+        ReasonCode::TopicFilterInvalid,
+    ]);
+    let unsuback_codes = prop::sample::select(vec![
+        ReasonCode::Success,
+        ReasonCode::NoSubscriptionExisted,
+        ReasonCode::NotAuthorized,
+    ]);
+    (
+        1..=u16::MAX,
+        prop::option::of(text()),
+        any::<bool>(),
+        prop::collection::vec(suback_codes, 1..5),
+        prop::collection::vec(unsuback_codes, 1..5),
+    )
+        .prop_filter_map("valid packet id", |(id, reason, is_sub, sub, unsub)| {
+            let mut ack = SubscribeAck::new(PacketId::new(id)?, if is_sub { sub } else { unsub });
+            ack.properties.reason_string = reason;
+            Some(if is_sub {
+                Packet::SubAck(ack)
+            } else {
+                Packet::UnsubAck(ack)
+            })
+        })
+}
+
 /// encode → decode must give back the same packet, consuming every byte.
 fn assert_round_trip(packet: Packet) -> Result<(), TestCaseError> {
     let mut buf = BytesMut::new();
@@ -255,6 +443,31 @@ proptest! {
     #[test]
     fn connack_round_trip(c in connack()) {
         assert_round_trip(Packet::ConnAck(Box::new(c)))?;
+    }
+
+    #[test]
+    fn publish_round_trip(p in publish()) {
+        assert_round_trip(Packet::Publish(p))?;
+    }
+
+    #[test]
+    fn publish_ack_round_trip(p in publish_ack()) {
+        assert_round_trip(p)?;
+    }
+
+    #[test]
+    fn subscribe_round_trip(s in subscribe()) {
+        assert_round_trip(Packet::Subscribe(s))?;
+    }
+
+    #[test]
+    fn unsubscribe_round_trip(u in unsubscribe()) {
+        assert_round_trip(Packet::Unsubscribe(u))?;
+    }
+
+    #[test]
+    fn subscribe_ack_round_trip(p in subscribe_ack()) {
+        assert_round_trip(p)?;
     }
 
     /// decode(encode(p)) == p, for many random packets (roadmap step 8).

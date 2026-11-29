@@ -2,7 +2,10 @@ use bytes::{Buf, Bytes, BytesMut};
 
 use crate::header::FixedHeader;
 use crate::primitives::parse_var_int;
-use crate::{ConnAck, Connect, DecodeError, Disconnect, Packet, PacketType};
+use crate::{
+    ConnAck, Connect, DecodeError, Disconnect, Packet, PacketType, Publish, PublishAck, Subscribe,
+    SubscribeAck, Unsubscribe,
+};
 
 /// Tries to decode one packet from the front of `buf`.
 ///
@@ -63,6 +66,23 @@ fn decode_body(header: FixedHeader, body: &mut Bytes) -> Result<Packet, DecodeEr
         // `Box::new` moves the decoded struct to the heap (see `Packet`).
         PacketType::Connect => Packet::Connect(Box::new(Connect::decode(body)?)),
         PacketType::ConnAck => Packet::ConnAck(Box::new(ConnAck::decode(body)?)),
+        PacketType::Publish => Packet::Publish(Publish::decode(header.flags, body)?),
+        // Same decoder, four packet types. `t @ (A | B)` binds the matched
+        // value to `t` so we can pass it on.
+        t
+        @ (PacketType::PubAck | PacketType::PubRec | PacketType::PubRel | PacketType::PubComp) => {
+            let ack = PublishAck::decode(t, body)?;
+            match t {
+                PacketType::PubAck => Packet::PubAck(ack),
+                PacketType::PubRec => Packet::PubRec(ack),
+                PacketType::PubRel => Packet::PubRel(ack),
+                _ => Packet::PubComp(ack),
+            }
+        }
+        PacketType::Subscribe => Packet::Subscribe(Subscribe::decode(body)?),
+        PacketType::SubAck => Packet::SubAck(SubscribeAck::decode(PacketType::SubAck, body)?),
+        PacketType::Unsubscribe => Packet::Unsubscribe(Unsubscribe::decode(body)?),
+        PacketType::UnsubAck => Packet::UnsubAck(SubscribeAck::decode(PacketType::UnsubAck, body)?),
         PacketType::PingReq => Packet::PingReq,
         PacketType::PingResp => Packet::PingResp,
         PacketType::Disconnect => Packet::Disconnect(Disconnect::decode(body)?),

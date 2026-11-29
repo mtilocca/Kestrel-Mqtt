@@ -6,10 +6,26 @@ use crate::DecodeError;
 mod connack;
 mod connect;
 mod disconnect;
+mod publish;
+mod publish_ack;
+mod subscribe;
+mod subscribe_ack;
 
 pub use connack::{ConnAck, ConnAckProperties};
 pub use connect::{Connect, ConnectProperties, Password, Will, WillProperties};
 pub use disconnect::{Disconnect, DisconnectProperties};
+pub use publish::{Publish, PublishProperties};
+pub use publish_ack::{AckProperties, PublishAck};
+pub use subscribe::{
+    RetainHandling, Subscribe, SubscribeProperties, Subscription, SubscriptionOptions, Unsubscribe,
+};
+pub use subscribe_ack::SubscribeAck;
+
+/// Packet Identifier used by QoS 1/2 PUBLISH, its acks, SUBSCRIBE and
+/// UNSUBSCRIBE. The spec forbids 0, so the type does too: a `NonZeroU16`
+/// can't hold 0. Bonus: `Option<NonZeroU16>` is still 2 bytes, because Rust
+/// uses the impossible 0 to mean `None`.
+pub type PacketId = core::num::NonZeroU16;
 
 /// The 4-bit packet type in the first byte of every packet (spec 2.1.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -89,6 +105,25 @@ pub enum Packet {
     Connect(Box<Connect>),
     /// CONNACK: server accepts or refuses the connection (spec 3.2).
     ConnAck(Box<ConnAck>),
+    /// PUBLISH: an application message, either direction (spec 3.3).
+    /// Not boxed: it's the most common packet, and one allocation less matters.
+    Publish(Publish),
+    /// PUBACK: QoS 1 acknowledgement (spec 3.4).
+    PubAck(PublishAck),
+    /// PUBREC: QoS 2, step 1 of 2 acknowledgements (spec 3.5).
+    PubRec(PublishAck),
+    /// PUBREL: QoS 2, release (spec 3.6).
+    PubRel(PublishAck),
+    /// PUBCOMP: QoS 2, complete (spec 3.7).
+    PubComp(PublishAck),
+    /// SUBSCRIBE: client asks for messages on topic filters (spec 3.8).
+    Subscribe(Subscribe),
+    /// SUBACK: server grants or refuses each filter (spec 3.9).
+    SubAck(SubscribeAck),
+    /// UNSUBSCRIBE: client stops subscriptions (spec 3.10).
+    Unsubscribe(Unsubscribe),
+    /// UNSUBACK: server confirms each filter (spec 3.11).
+    UnsubAck(SubscribeAck),
     /// PINGREQ: client asks "are you there?" (spec 3.12).
     PingReq,
     /// PINGRESP: server answers (spec 3.13).
@@ -104,6 +139,15 @@ impl Packet {
         match self {
             Self::Connect(_) => PacketType::Connect,
             Self::ConnAck(_) => PacketType::ConnAck,
+            Self::Publish(_) => PacketType::Publish,
+            Self::PubAck(_) => PacketType::PubAck,
+            Self::PubRec(_) => PacketType::PubRec,
+            Self::PubRel(_) => PacketType::PubRel,
+            Self::PubComp(_) => PacketType::PubComp,
+            Self::Subscribe(_) => PacketType::Subscribe,
+            Self::SubAck(_) => PacketType::SubAck,
+            Self::Unsubscribe(_) => PacketType::Unsubscribe,
+            Self::UnsubAck(_) => PacketType::UnsubAck,
             Self::PingReq => PacketType::PingReq,
             Self::PingResp => PacketType::PingResp,
             // `_` ignores the data inside the variant; we only need which one it is.

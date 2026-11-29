@@ -19,8 +19,7 @@
 //! ```
 //!
 //! Status (Phase 1, in progress): primitives, fixed header, reason codes,
-//! properties, and the CONNECT / CONNACK / PINGREQ / PINGRESP / DISCONNECT
-//! packets. Other packet
+//! properties, and every MQTT 5 packet except AUTH. Other packet
 //! types return [`DecodeError::NotImplemented`].
 
 // This crate parses untrusted bytes from the network. These two lints make
@@ -43,8 +42,10 @@ pub use decode::decode;
 pub use encode::encode;
 pub use error::{DecodeError, EncodeError};
 pub use packet::{
-    ConnAck, ConnAckProperties, Connect, ConnectProperties, Disconnect, DisconnectProperties,
-    Packet, PacketType, Password, Will, WillProperties,
+    AckProperties, ConnAck, ConnAckProperties, Connect, ConnectProperties, Disconnect,
+    DisconnectProperties, Packet, PacketId, PacketType, Password, Publish, PublishAck,
+    PublishProperties, RetainHandling, Subscribe, SubscribeAck, SubscribeProperties, Subscription,
+    SubscriptionOptions, Unsubscribe, Will, WillProperties,
 };
 pub use primitives::MAX_VAR_INT;
 pub use properties::PropertyId;

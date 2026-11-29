@@ -137,7 +137,7 @@ property test and fuzz, and can be reused by a future microcontroller client.
 | Crate | Introduced in | Status |
 | --- | --- | --- |
 | `kestrel-topic` | Phase 0 | 🟩 done |
-| `kestrel-codec` | Phase 1 | 🟨 primitives, properties, CONNECT, CONNACK, PING, DISCONNECT done |
+| `kestrel-codec` | Phase 1 | 🟨 14 of 15 packet types (all except AUTH); golden-tested against `mosquitto_pub` and `mosquitto_sub` |
 | `kestrel-mqtt`, `kestrel-core` | Phases 2–4 | ⬜ |
 | `kestrel-client`, `kestrel-cli`, `kestrel-broker` | Phase 5 | ⬜ |
 | `kestrel-tls`, `kestrel-auth` | Phase 6 | ⬜ |
@@ -246,6 +246,10 @@ flowchart TD
         CONN["packet/connect.rs<br/>Connect, Will, Password"]
         CACK["packet/connack.rs<br/>ConnAck"]
         DISC["packet/disconnect.rs<br/>Disconnect"]
+        PUBL["packet/publish.rs<br/>Publish"]
+        PACK["packet/publish_ack.rs<br/>PublishAck (x4 types)"]
+        SUBS["packet/subscribe.rs<br/>Subscribe, Unsubscribe"]
+        SACK["packet/subscribe_ack.rs<br/>SubscribeAck (x2 types)"]
         QOS["qos.rs<br/>enum QoS"]
         RC["reason.rs<br/>enum ReasonCode"]
         ERRS["error.rs<br/>DecodeError, EncodeError"]
@@ -264,6 +268,16 @@ flowchart TD
     PKT --> CONN
     PKT --> CACK
     PKT --> DISC
+    PKT --> PUBL
+    PKT --> PACK
+    PUBL --> PROPS
+    PUBL -->|"topic"| TOPICCRATE
+    PACK --> PROPS
+    PKT --> SUBS
+    PKT --> SACK
+    SUBS --> PROPS
+    SUBS -->|"filters"| TOPICCRATE
+    SACK --> PROPS
     CONN --> PROPS
     CONN --> QOS
     CONN -->|"Will topic"| TOPICCRATE["kestrel-topic<br/>TopicName"]
@@ -362,10 +376,10 @@ flowchart LR
     S1["Slice 1<br/>primitives, header,<br/>reason codes, PING"]:::done
     S2["Slice 2<br/>Properties +<br/>DISCONNECT"]:::done
     S3["Slice 3<br/>CONNECT / CONNACK"]:::done
-    S4["Slice 4<br/>PUBLISH + PUBACK,<br/>PUBREC, PUBREL, PUBCOMP"]:::todo
-    S5["Slice 5<br/>SUBSCRIBE / SUBACK,<br/>UNSUBSCRIBE / UNSUBACK"]:::todo
+    S4["Slice 4<br/>PUBLISH + PUBACK,<br/>PUBREC, PUBREL, PUBCOMP"]:::done
+    S5["Slice 5<br/>SUBSCRIBE / SUBACK,<br/>UNSUBSCRIBE / UNSUBACK"]:::done
     S6["Slice 6<br/>AUTH"]:::todo
-    S7["Slice 7<br/>golden tests (Wireshark),<br/>cargo fuzz ≥ 1 h"]:::todo
+    S7["Slice 7<br/>more golden captures,<br/>cargo fuzz ≥ 1 h"]:::wip
 
     S1 --> S2 --> S3 --> S4 --> S5 --> S6 --> S7
 
@@ -383,25 +397,25 @@ classDiagram
         PingResp ✅
         Connect(Box~Connect~) ✅
         ConnAck(Box~ConnAck~) ✅
-        Publish(Publish)
-        PubAck(PubAck)
-        PubRec(PubRec)
-        PubRel(PubRel)
-        PubComp(PubComp)
-        Subscribe(Subscribe)
-        SubAck(SubAck)
-        Unsubscribe(Unsubscribe)
-        UnsubAck(UnsubAck)
+        Publish(Publish) ✅
+        PubAck(PublishAck) ✅
+        PubRec(PublishAck) ✅
+        PubRel(PublishAck) ✅
+        PubComp(PublishAck) ✅
+        Subscribe(Subscribe) ✅
+        SubAck(SubscribeAck) ✅
+        Unsubscribe(Unsubscribe) ✅
+        UnsubAck(SubscribeAck) ✅
         Disconnect(Disconnect) ✅
         Auth(Auth)
     }
     class Publish {
-        topic: TopicName
+        topic: Option~TopicName~
         payload: Bytes
         qos: QoS
         retain: bool
         dup: bool
-        packet_id: Option~u16~
+        packet_id: Option~PacketId~
         properties: PublishProperties
     }
     class Connect {
@@ -439,6 +453,7 @@ flowchart LR
 | No `buf[i]` or unchecked `a + b` in the codec | `clippy::indexing_slicing`, `arithmetic_side_effects` in `kestrel-codec` |
 | No `unsafe` | `unsafe_code = "forbid"` |
 | Untrusted input never panics | property tests now, `cargo fuzz` in slice 7 |
+| Interoperates with real clients | golden tests replay bytes captured from `mosquitto_pub` / `mosquitto_sub` ([capture.py](crates/kestrel-codec/tests/golden/capture.py)); the `.bin` fixtures are committed on purpose |
 | Size limits checked before allocating | `decode()` rejects oversize packets from the header alone |
 | Licenses and advisories checked | `cargo deny check` |
 
