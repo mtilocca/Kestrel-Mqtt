@@ -282,6 +282,87 @@ mark as *Superseded* instead.
   payload `Bytes` keeps its whole receive allocation alive, and must count
   retained Wills and queued messages against a memory budget of their own.
 
+### ADR-021 — Router fan-out: try_send, three outbox limits, one budget
+- **Context:** Phase 3 fans each PUBLISH out to every matching subscriber
+  through one router task (actor, docs/01 §4). A subscriber that doesn't read
+  must not stall the router, and queued messages must not grow without bound
+  on a 256 MB device. A count limit alone isn't enough (1,000 × 256 KB).
+- **Decision:**
+  1. The router never awaits a connection: deliveries are `try_send` into a
+     per-connection outbox. If a limit is hit, the QoS 0 delivery is dropped
+     and counted (`RouterStats::dropped_deliveries`).
+  2. Each outbox is bounded by **messages** (default 1,000, docs/01 §6) and
+     **bytes** (default 1 MiB, by `Message::size`). One message larger than
+     the byte limit is still accepted into an *empty* outbox, so every
+     message can make progress.
+  3. A **broker-wide byte budget** for everything queued (default 32 MiB,
+     `RouterConfig::outbox_budget_bytes`). A message fanned out to N
+     subscribers is one `Arc` in memory, so it is charged **once** (an
+     `Arc<Charge>` shared by its queued copies) and released when the last
+     copy is received or its outbox is dropped. If it doesn't fit, nobody
+     gets it.
+  4. Disconnect orders (takeover) use a separate control lane that the
+     receiver checks first, so a full queue can't hold up `0x8E`.
+- **Why 32 MiB:** the same size as the retained store and Phase 2's
+  large-packet budget. Worst case for Phase 3's new state is then about
+  64 MiB on top of Phase 2's ~65 MB, ~130 MB in all, which leaves headroom
+  on a 256 MB gateway. Tunable down for smaller devices.
+- **Consequences:** under overload, QoS 0 subscribers lose messages instead
+  of the broker running out of memory or slowing every client down. QoS 1/2
+  (Phase 4) will need flow control instead of dropping (Receive Maximum,
+  offline queues).
+
+### ADR-022 — Takeover and Wills without sessions (Phase 3)
+- **Context:** Phase 3 has no session state (Phase 4). Spec 3.1.4: a CONNECT
+  with a client id already connected closes the old connection (`0x8E`).
+  Spec 3.1.2.5: the Will is published when the connection closes without a
+  normal DISCONNECT, after the Will Delay Interval, *unless* a new connection
+  for the same client id is opened before the delay elapses.
+- **Decision:**
+  - Takeover: the old connection gets `Outbound::Disconnect(SessionTakenOver)`
+    on its control lane; its subscriptions are removed (no sessions). Its
+    later `disconnect(old_connection, ..)` is ignored entirely, **including
+    its Will**: the client id is clearly alive, which is what a Will signals.
+    For a non-zero delay this is exactly the spec rule; for delay 0 the spec
+    is ambiguous and we choose not to publish.
+  - Delayed Wills wait in the router (timer inside the actor's `select!`),
+    one per client id; reconnecting cancels it. Delay capped at
+    `max_will_delay_secs` (default 1 day, docs/01 §6).
+  - At most `max_pending_wills` (default 1,000, the connection limit) wait at
+    once. Beyond that a Will is published immediately rather than lost
+    (counted in `RouterStats::wills_published_early`).
+- **Consequences:** bounded memory for wills. Phase 4 (sessions) must revisit:
+  publish at the earlier of Will Delay and Session Expiry, and decide
+  takeover with Clean Start = 1 vs 0. Until then the connection side should
+  pass `delay_secs = min(Will Delay, Session Expiry)` it grants.
+
+### ADR-023 — Subscription tree and retained store
+- **Context:** fan-out must find matching subscriptions without testing every
+  filter; retained messages must be found by filter on SUBSCRIBE; both must
+  stay bounded and must not crash on hostile input.
+- **Decision:**
+  - `kestrel_topic::SubscriptionTree<V>`: a trie over topic levels (literal
+    children in a `BTreeMap`, a `+` child, `#` values per node). `no_std`
+    (`BTreeMap` needs only `alloc`; it also can't be degraded by colliding
+    keys). Matching, removal **and dropping** are iterative: a recursive walk
+    or the default recursive `Drop` overflowed the stack on a 30,000-level
+    filter in testing, which would abort the broker. Property-tested against
+    brute-force `matches()`.
+  - One delivery per client per publish even when several of its filters
+    match, carrying all their Subscription Identifiers. Its RETAIN flag is
+    the published flag if any matching subscription has Retain As Published.
+  - `RetainedStore` trait (Phase 9 adds disk) with `MemoryRetainedStore`:
+    10,000 messages / 32 MiB. Over a limit the new message is refused *and*
+    the topic's previous value removed, so subscribers never get a stale
+    value. Lookups scan the store (≤ 10,000 entries); an index can follow if
+    Phase 7 benchmarks ask for it. No Local doesn't apply to retained
+    messages sent on SUBSCRIBE (stored state, not a forwarded publish).
+  - Every subscription is granted QoS 0 in Phase 3; `$share/` filters are
+    refused (`SharedNotSupported`) until Phase 4.
+- **Consequences:** fan-out cost depends on topic depth and matches, not on
+  the number of subscriptions. Retained expiry (Message Expiry Interval) is
+  not implemented yet (Phase 4).
+
 ---
 
 ## Open questions (to answer when we reach the phase)
