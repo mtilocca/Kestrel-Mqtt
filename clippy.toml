@@ -1,3 +1,5 @@
 # Allow unwrap/expect in tests only (they are warned about elsewhere).
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
+# Words clippy::doc_markdown should accept without backticks. ".." keeps the defaults.
+doc-valid-idents = ["QoS", ".."]

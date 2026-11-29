@@ -1,0 +1,19 @@
+[package]
+name = "kestrel-codec"
+description = "MQTT 5 packet encoder/decoder. Pure: no I/O, no async."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

@@ -1,49 +1,54 @@
 //! MQTT 5 topic names and topic filters (OASIS MQTT 5.0, section 4.7).
 //!
-//! This crate will provide validated newtypes for topic names and filters,
-//! plus the matching rules between them. Phase 0 skeleton: the types exist,
-//! parsing and matching are not implemented yet.
+//! Two validated "newtypes":
+//!
+//! * [`TopicName`]: what a PUBLISH is sent to. No wildcards allowed.
+//! * [`TopicFilter`]: what a SUBSCRIBE asks for. May contain `+` (one level)
+//!   and `#` (this level and everything below), and may be a shared
+//!   subscription (`$share/{group}/{filter}`).
+//!
+//! The only way to get either type is through `parse`, so any function that
+//! takes a `&TopicName` knows the input is already valid.
+//!
+//! ```
+//! use kestrel_topic::{TopicFilter, TopicName, matches};
+//!
+//! let filter = TopicFilter::parse("sensors/+/temperature")?;
+//! let topic = TopicName::parse("sensors/kitchen/temperature")?;
+//! assert!(matches(&filter, &topic));
+//! # Ok::<(), kestrel_topic::TopicError>(())
+//! ```
 
-use core::fmt;
+mod error;
+mod filter;
+mod matching;
+mod name;
 
-/// Errors produced when validating a topic name or filter.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum TopicError {
-    /// The input was empty (zero-length topics are invalid).
-    Empty,
-}
+pub use error::TopicError;
+pub use filter::TopicFilter;
+pub use matching::matches;
+pub use name::TopicName;
 
-impl fmt::Display for TopicError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Empty => f.write_str("topic must not be empty"),
-        }
+/// Maximum length of a topic in bytes. MQTT encodes strings with a two-byte
+/// length prefix, so 65,535 is the protocol limit. The broker will enforce a
+/// much smaller, configurable limit on top of this (see docs/01 section 6).
+pub const MAX_TOPIC_LEN: usize = 65_535;
+
+/// Level separator.
+pub(crate) const SEPARATOR: char = '/';
+
+/// Checks shared by topic names and topic filters.
+pub(crate) fn validate_common(s: &str) -> Result<(), TopicError> {
+    // Note: `&str` is guaranteed valid UTF-8 by Rust itself, so the
+    // "must be UTF-8" rule of the spec is already enforced by the type system.
+    if s.is_empty() {
+        return Err(TopicError::Empty);
     }
-}
-
-impl core::error::Error for TopicError {}
-
-/// A validated MQTT topic name (as used in PUBLISH): no wildcards.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct TopicName(String);
-
-/// A validated MQTT topic filter (as used in SUBSCRIBE): may contain `+` and `#`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct TopicFilter(String);
-
-impl TopicName {
-    /// Returns the topic as a string slice.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
+    if s.len() > MAX_TOPIC_LEN {
+        return Err(TopicError::TooLong { len: s.len() });
     }
-}
-
-impl TopicFilter {
-    /// Returns the filter as a string slice.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
+    if s.contains('\0') {
+        return Err(TopicError::NullCharacter);
     }
+    Ok(())
 }
