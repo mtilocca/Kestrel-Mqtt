@@ -23,7 +23,7 @@
 use std::sync::Arc;
 
 use kestrel_topic::TopicFilter;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until};
 
@@ -55,6 +55,18 @@ pub struct RouterConfig {
     /// Upper bound for Will Delay Interval, in seconds (docs/01 §6:
     /// session expiry max 1 day).
     pub max_will_delay_secs: u32,
+    /// Bytes of stored subscriptions across all clients (estimated per
+    /// subscription: filter bytes, tree nodes, bookkeeping; ADR-028). Past it,
+    /// SUBACK `0x97` Quota exceeded. 16 MiB holds ~50,000 typical filters
+    /// (`site/+/sensor/temp`) or ~4,000 of the largest allowed ones.
+    pub max_subscription_bytes: usize,
+    /// Bytes of PUBLISH messages handed to the router but not processed yet
+    /// (in the command channel, ADR-029). A publisher waits for room, so a
+    /// busy router slows publishers down instead of queueing their payloads.
+    pub max_in_flight_publish_bytes: usize,
+    /// Retained-store tree nodes one subscription may walk (ADR-030). Bounds
+    /// the router's work per SUBSCRIBE whatever the filter.
+    pub max_retained_scan: usize,
 }
 
 impl Default for RouterConfig {
@@ -68,6 +80,9 @@ impl Default for RouterConfig {
             outbox_budget_bytes: 32 * 1024 * 1024,
             max_pending_wills: 1000,
             max_will_delay_secs: 86_400,
+            max_subscription_bytes: 16 * 1024 * 1024,
+            max_in_flight_publish_bytes: 8 * 1024 * 1024,
+            max_retained_scan: 20_000,
         }
     }
 }
@@ -95,7 +110,9 @@ pub(crate) enum RouterCmd {
         filters: Vec<TopicFilter>,
         reply: oneshot::Sender<Vec<bool>>,
     },
-    Publish(Message),
+    /// The permit holds the message's bytes of the in-flight budget until
+    /// the router has processed it (ADR-029).
+    Publish(Message, OwnedSemaphorePermit),
     Disconnect {
         connection: ConnectionId,
         will: Option<Will>,
@@ -107,6 +124,10 @@ pub(crate) enum RouterCmd {
 pub struct RouterHandle {
     tx: mpsc::Sender<RouterCmd>,
     stats: Arc<RouterStats>,
+    /// Bytes of PUBLISH messages queued for the router (one permit per byte).
+    in_flight: Arc<Semaphore>,
+    /// Total permits of `in_flight`: a single message never asks for more.
+    in_flight_max: u32,
 }
 
 impl RouterHandle {
@@ -167,9 +188,25 @@ impl RouterHandle {
     }
 
     /// Publishes a message (fire-and-forget: returns once queued for the
-    /// router, not when delivered). Waits only if the command channel is full.
+    /// router, not when delivered).
+    ///
+    /// Waits while the router is behind: first for room in the in-flight
+    /// byte budget (`RouterConfig::max_in_flight_publish_bytes`), then for a
+    /// slot in the command channel. That's back-pressure on the publisher,
+    /// by design: a channel bounded only by *count* would let 1,024 queued
+    /// 256 KiB payloads hold 256 MiB (ADR-029). The router releases the
+    /// bytes after processing the message. The router itself never waits.
     pub async fn publish(&self, message: Message) -> Result<(), RouterClosed> {
-        self.send(RouterCmd::Publish(message)).await
+        // A message bigger than the whole budget asks for all of it, so it
+        // still goes through (alone) instead of waiting forever.
+        let bytes = u32::try_from(message.size())
+            .unwrap_or(u32::MAX)
+            .min(self.in_flight_max);
+        let permit = Arc::clone(&self.in_flight)
+            .acquire_many_owned(bytes)
+            .await
+            .map_err(|_| RouterClosed)?;
+        self.send(RouterCmd::Publish(message, permit)).await
     }
 
     /// The connection is gone. `will` is `Some` if the Will must be published
@@ -203,10 +240,18 @@ pub fn spawn_router(config: RouterConfig) -> (RouterHandle, JoinHandle<()>) {
     let counters = Arc::new(RouterStats::new(config.outbox_budget_bytes));
     let router_state = RouterState::new(config, Arc::clone(&counters));
     let task = tokio::spawn(run(router_state, rx));
+    let in_flight_max = u32::try_from(
+        config
+            .max_in_flight_publish_bytes
+            .clamp(1, Semaphore::MAX_PERMITS),
+    )
+    .unwrap_or(u32::MAX);
     (
         RouterHandle {
             tx,
             stats: counters,
+            in_flight: Arc::new(Semaphore::new(in_flight_max as usize)),
+            in_flight_max,
         },
         task,
     )
@@ -260,7 +305,10 @@ fn handle(state: &mut RouterState, cmd: RouterCmd) {
         } => {
             let _ = reply.send(state.unsubscribe(connection, filters));
         }
-        RouterCmd::Publish(message) => state.publish(message),
+        RouterCmd::Publish(message, permit) => {
+            state.publish(message);
+            drop(permit); // processed: give its bytes back to publishers
+        }
         RouterCmd::Disconnect { connection, will } => {
             state.disconnect(connection, will, Instant::now());
         }

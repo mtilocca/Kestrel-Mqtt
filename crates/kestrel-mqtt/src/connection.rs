@@ -334,6 +334,18 @@ fn refusal_reason(connect: &Connect, config: &ConnectionConfig) -> Option<Reason
     if user_properties > config.max_user_properties {
         return Some(ReasonCode::PacketTooLarge);
     }
+    // Topic limits (ADR-028) for the Will topic and its Response Topic.
+    let limits = session::TopicLimits::from(config);
+    if let Some(will) = &connect.will {
+        let response_ok = will
+            .properties
+            .response_topic
+            .as_ref()
+            .is_none_or(|t| limits.allow_name(t));
+        if !limits.allow_name(&will.topic) || !response_ok {
+            return Some(ReasonCode::TopicNameInvalid);
+        }
+    }
     None
 }
 
@@ -572,19 +584,28 @@ where
         Action::Subscribe {
             packet_id,
             requests,
+            refused,
         } => match link.router.subscribe(link.connection, requests).await {
             // SUBACK goes out now. Retained messages the router queued for
             // these subscriptions wait in the outbox until the loop next reads
             // it, so the client sees SUBACK first.
-            Ok(outcomes) => reply(framed, session::suback(packet_id, &outcomes), config).await,
+            Ok(outcomes) => {
+                let suback = session::suback(packet_id, &refused, &outcomes);
+                reply(framed, suback, config).await
+            }
             Err(_closed) => Err(router_gone(framed, config).await),
         },
-        Action::Unsubscribe { packet_id, filters } => {
-            match link.router.unsubscribe(link.connection, filters).await {
-                Ok(existed) => reply(framed, session::unsuback(packet_id, &existed), config).await,
-                Err(_closed) => Err(router_gone(framed, config).await),
+        Action::Unsubscribe {
+            packet_id,
+            filters,
+            refused,
+        } => match link.router.unsubscribe(link.connection, filters).await {
+            Ok(existed) => {
+                let unsuback = session::unsuback(packet_id, &refused, &existed);
+                reply(framed, unsuback, config).await
             }
-        }
+            Err(_closed) => Err(router_gone(framed, config).await),
+        },
         Action::Publish { message, ack } => {
             // Waits only if the router's command channel is full: that's
             // back-pressure on a fast publisher, by design.

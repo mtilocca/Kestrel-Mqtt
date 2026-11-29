@@ -52,16 +52,20 @@ pub(crate) enum Action {
     /// The client said goodbye (DISCONNECT with this reason); close.
     ClientDisconnected(ReasonCode),
     /// Ask the router for these subscriptions, then reply with
-    /// [`suback`]`(packet_id, outcomes)`.
+    /// [`suback`]`(packet_id, &refused, outcomes)`. `requests` holds only the
+    /// filters within the topic limits; `refused` has one entry per filter of
+    /// the packet, `true` for those refused here (SUBACK 0x8F).
     Subscribe {
         packet_id: PacketId,
         requests: Vec<SubscriptionRequest>,
+        refused: Vec<bool>,
     },
     /// Ask the router to remove these, then reply with
-    /// [`unsuback`]`(packet_id, existed)`.
+    /// [`unsuback`]`(packet_id, &refused, existed)`. Same split as `Subscribe`.
     Unsubscribe {
         packet_id: PacketId,
         filters: Vec<TopicFilter>,
+        refused: Vec<bool>,
     },
     /// Hand this message to the router, then send `ack` (PUBACK / PUBREC) if
     /// there is one.
@@ -81,6 +85,8 @@ pub(crate) struct Session {
     /// Per-packet limits (ADR-020).
     max_user_properties: usize,
     max_topic_filters: usize,
+    /// Topic length / depth limits (ADR-028).
+    limits: TopicLimits,
     /// QoS 2 messages we answered with PUBREC, waiting for the client's
     /// PUBREL. Bounded by `receive_maximum`: a client can't make it grow.
     awaiting_pubrel: HashSet<PacketId>,
@@ -93,6 +99,7 @@ impl Session {
             receive_maximum: usize::from(config.receive_maximum.get()),
             max_user_properties: config.max_user_properties,
             max_topic_filters: config.max_topic_filters,
+            limits: TopicLimits::from(config),
             awaiting_pubrel: HashSet::new(),
         }
     }
@@ -133,24 +140,42 @@ impl Session {
                 // One Subscription Identifier per SUBSCRIBE, shared by all its
                 // filters (spec 3.8.2.1.2); the router echoes it on deliveries.
                 let identifier = subscribe.properties.subscription_identifier;
-                let requests = subscribe
-                    .subscriptions
-                    .into_iter()
-                    .map(|s| SubscriptionRequest {
-                        filter: s.filter,
-                        options: s.options,
-                        identifier,
-                    })
-                    .collect();
+                let mut refused = Vec::with_capacity(subscribe.subscriptions.len());
+                let mut requests = Vec::with_capacity(subscribe.subscriptions.len());
+                for s in subscribe.subscriptions {
+                    let ok = self.limits.allow_filter(&s.filter);
+                    refused.push(!ok);
+                    if ok {
+                        requests.push(SubscriptionRequest {
+                            filter: s.filter,
+                            options: s.options,
+                            identifier,
+                        });
+                    }
+                }
                 Action::Subscribe {
                     packet_id: subscribe.packet_id,
                     requests,
+                    refused,
                 }
             }
-            Packet::Unsubscribe(unsubscribe) => Action::Unsubscribe {
-                packet_id: unsubscribe.packet_id,
-                filters: unsubscribe.filters,
-            },
+            Packet::Unsubscribe(unsubscribe) => {
+                let refused: Vec<bool> = unsubscribe
+                    .filters
+                    .iter()
+                    .map(|f| !self.limits.allow_filter(f))
+                    .collect();
+                let filters = unsubscribe
+                    .filters
+                    .into_iter()
+                    .filter(|f| self.limits.allow_filter(f))
+                    .collect();
+                Action::Unsubscribe {
+                    packet_id: unsubscribe.packet_id,
+                    filters,
+                    refused,
+                }
+            }
             Packet::Disconnect(disconnect) => Action::ClientDisconnected(disconnect.reason_code),
             // Packets only a server may send, a second CONNECT
             // [MQTT-3.1.0-2], or AUTH (only valid during an extended
@@ -187,6 +212,18 @@ impl Session {
         let Some(topic) = publish.topic.take() else {
             return Action::Disconnect(ReasonCode::ProtocolError);
         };
+        // Topic limits (ADR-028): the router may store this topic (retained)
+        // and walks it level by level. DISCONNECT rather than a 0x90 PUBACK:
+        // QoS 0 has no ack to carry the refusal, and a client sending
+        // kilobyte-long topics is misbehaving, not making a mistake.
+        let response_ok = publish
+            .properties
+            .response_topic
+            .as_ref()
+            .is_none_or(|t| self.limits.allow_name(t));
+        if !self.limits.allow_name(&topic) || !response_ok {
+            return Action::Disconnect(ReasonCode::TopicNameInvalid);
+        }
 
         let ack = match (publish.qos, publish.packet_id) {
             (QoS::AtMostOnce, _) => None,
@@ -312,28 +349,78 @@ pub(crate) fn publish_for(delivery: Delivery) -> Packet {
     Packet::Publish(publish)
 }
 
-/// SUBACK for the router's outcomes (one reason code per filter, in order).
-pub(crate) fn suback(packet_id: PacketId, outcomes: &[SubscribeOutcome]) -> Packet {
-    let codes = outcomes
+/// Topic length and depth limits (docs/01 §6, ADR-028).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TopicLimits {
+    max_len: usize,
+    max_levels: usize,
+}
+
+impl From<&ConnectionConfig> for TopicLimits {
+    fn from(config: &ConnectionConfig) -> Self {
+        Self {
+            max_len: config.max_topic_len,
+            max_levels: config.max_topic_levels,
+        }
+    }
+}
+
+impl TopicLimits {
+    /// A filter within the limits? Levels are counted after `$share/{group}/`.
+    pub(crate) fn allow_filter(self, filter: &TopicFilter) -> bool {
+        filter.as_str().len() <= self.max_len && filter.levels().count() <= self.max_levels
+    }
+
+    /// A topic name within the limits?
+    pub(crate) fn allow_name(self, topic: &TopicName) -> bool {
+        topic.as_str().len() <= self.max_len && topic.levels().count() <= self.max_levels
+    }
+}
+
+/// SUBACK: one reason code per filter of the SUBSCRIBE, in order. Filters
+/// refused by the session (`refused[i]`) get 0x8F; the others take the
+/// router's outcomes, in order.
+pub(crate) fn suback(
+    packet_id: PacketId,
+    refused: &[bool],
+    outcomes: &[SubscribeOutcome],
+) -> Packet {
+    let mut outcomes = outcomes.iter();
+    let codes = refused
         .iter()
-        .map(|outcome| match outcome {
-            SubscribeOutcome::Granted(QoS::AtMostOnce) => ReasonCode::Success, // = Granted QoS 0
-            SubscribeOutcome::Granted(QoS::AtLeastOnce) => ReasonCode::GrantedQos1,
-            SubscribeOutcome::Granted(QoS::ExactlyOnce) => ReasonCode::GrantedQos2,
-            SubscribeOutcome::QuotaExceeded => ReasonCode::QuotaExceeded,
-            SubscribeOutcome::SharedNotSupported => ReasonCode::SharedSubscriptionsNotSupported,
+        .map(|&refused| {
+            if refused {
+                return ReasonCode::TopicFilterInvalid;
+            }
+            match outcomes.next() {
+                Some(SubscribeOutcome::Granted(QoS::AtMostOnce)) => ReasonCode::Success, // = Granted QoS 0
+                Some(SubscribeOutcome::Granted(QoS::AtLeastOnce)) => ReasonCode::GrantedQos1,
+                Some(SubscribeOutcome::Granted(QoS::ExactlyOnce)) => ReasonCode::GrantedQos2,
+                Some(SubscribeOutcome::QuotaExceeded) => ReasonCode::QuotaExceeded,
+                Some(SubscribeOutcome::SharedNotSupported) => {
+                    ReasonCode::SharedSubscriptionsNotSupported
+                }
+                // The router answers once per request; a missing answer is a
+                // bug, and "unspecified error" is the honest code for it.
+                None => ReasonCode::UnspecifiedError,
+            }
         })
         .collect();
     Packet::SubAck(SubscribeAck::new(packet_id, codes))
 }
 
-/// UNSUBACK: `0x00` for filters that were subscribed, `0x11` "No subscription
-/// existed" for the others.
-pub(crate) fn unsuback(packet_id: PacketId, existed: &[bool]) -> Packet {
-    let codes = existed
+/// UNSUBACK: 0x8F for filters refused by the session, then `0x00` for
+/// filters that were subscribed and `0x11` "No subscription existed" for the
+/// others.
+pub(crate) fn unsuback(packet_id: PacketId, refused: &[bool], existed: &[bool]) -> Packet {
+    let mut existed = existed.iter();
+    let codes = refused
         .iter()
-        .map(|&existed| {
-            if existed {
+        .map(|&refused| {
+            if refused {
+                return ReasonCode::TopicFilterInvalid;
+            }
+            if existed.next().copied().unwrap_or(false) {
                 ReasonCode::Success
             } else {
                 ReasonCode::NoSubscriptionExisted
@@ -531,7 +618,8 @@ mod tests {
                         options: SubscriptionOptions::default(),
                         identifier: Some(9),
                     },
-                ]
+                ],
+                refused: vec![false, false],
             }
         );
     }
@@ -569,9 +657,71 @@ mod tests {
             session().handle(unsubscribe),
             Action::Unsubscribe {
                 packet_id: pid(6),
-                filters
+                filters,
+                refused: vec![false, false],
             }
         );
+    }
+
+    /// P1 (ADR-028): filters and topics over the length / depth limits.
+    #[test]
+    fn topic_limits_are_enforced() {
+        let deep = vec!["a"; 17].join("/"); // 17 levels: one too many
+        let long = "a".repeat(1025); // one byte too many
+        let ok = vec!["a"; 16].join("/");
+
+        // SUBSCRIBE: the offending filters are refused, the others go on.
+        match session().handle(subscribe(&[&deep, &ok, &long], None)) {
+            Action::Subscribe {
+                requests, refused, ..
+            } => {
+                assert_eq!(refused, [true, false, true]);
+                assert_eq!(requests.len(), 1);
+                assert_eq!(requests[0].filter.as_str(), ok);
+            }
+            other => panic!("expected Subscribe, got {other:?}"),
+        }
+        // `$share/{group}/` doesn't count as levels.
+        let shared = format!("$share/g/{ok}");
+        match session().handle(subscribe(&[&shared], None)) {
+            Action::Subscribe { refused, .. } => assert_eq!(refused, [false]),
+            other => panic!("expected Subscribe, got {other:?}"),
+        }
+        // UNSUBSCRIBE: same split.
+        let unsubscribe = Packet::Unsubscribe(Unsubscribe {
+            packet_id: pid(7),
+            user_properties: vec![],
+            filters: vec![
+                TopicFilter::parse(&deep).unwrap(),
+                TopicFilter::parse(&ok).unwrap(),
+            ],
+        });
+        match session().handle(unsubscribe) {
+            Action::Unsubscribe {
+                filters, refused, ..
+            } => {
+                assert_eq!(refused, [true, false]);
+                assert_eq!(filters.len(), 1);
+            }
+            other => panic!("expected Unsubscribe, got {other:?}"),
+        }
+        // PUBLISH: topic or Response Topic over a limit → DISCONNECT 0x90.
+        let too_deep = Publish::new(TopicName::parse(&deep).unwrap(), Bytes::new());
+        assert_eq!(
+            session().handle(Packet::Publish(too_deep)),
+            Action::Disconnect(ReasonCode::TopicNameInvalid)
+        );
+        let mut bad_response = Publish::new(TopicName::parse("t").unwrap(), Bytes::new());
+        bad_response.properties.response_topic = Some(TopicName::parse(&long).unwrap());
+        assert_eq!(
+            session().handle(Packet::Publish(bad_response)),
+            Action::Disconnect(ReasonCode::TopicNameInvalid)
+        );
+        let fine = Publish::new(TopicName::parse(&ok).unwrap(), Bytes::new());
+        assert!(matches!(
+            session().handle(Packet::Publish(fine)),
+            Action::Publish { .. }
+        ));
     }
 
     #[test]
@@ -584,12 +734,17 @@ mod tests {
             SubscribeOutcome::SharedNotSupported,
         ];
         assert_eq!(
-            suback(pid(3), &outcomes),
+            suback(
+                pid(3),
+                &[false, false, true, false, false, false],
+                &outcomes
+            ),
             Packet::SubAck(SubscribeAck::new(
                 pid(3),
                 vec![
                     ReasonCode::Success,
                     ReasonCode::GrantedQos1,
+                    ReasonCode::TopicFilterInvalid,
                     ReasonCode::GrantedQos2,
                     ReasonCode::QuotaExceeded,
                     ReasonCode::SharedSubscriptionsNotSupported,
@@ -597,10 +752,14 @@ mod tests {
             ))
         );
         assert_eq!(
-            unsuback(pid(4), &[true, false]),
+            unsuback(pid(4), &[false, true, false], &[true, false]),
             Packet::UnsubAck(SubscribeAck::new(
                 pid(4),
-                vec![ReasonCode::Success, ReasonCode::NoSubscriptionExisted]
+                vec![
+                    ReasonCode::Success,
+                    ReasonCode::TopicFilterInvalid,
+                    ReasonCode::NoSubscriptionExisted
+                ]
             ))
         );
     }

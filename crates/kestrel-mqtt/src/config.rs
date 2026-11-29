@@ -66,6 +66,15 @@ pub struct ConnectionConfig {
     /// subscriptions sends several packets. The per-client total (docs/01 §6:
     /// 100) is Phase 3.
     pub max_topic_filters: usize,
+    /// Longest topic name or filter, in bytes (docs/01 §6: 1 KiB). MQTT allows
+    /// 65,535, but the router *stores* filters (and retained topics) level by
+    /// level, so length and depth are memory (ADR-028). Longer: SUBACK /
+    /// UNSUBACK 0x8F for a filter, DISCONNECT 0x90 for a PUBLISH topic,
+    /// CONNACK 0x90 for a Will topic.
+    pub max_topic_len: usize,
+    /// Most levels in a topic name or filter (docs/01 §6: 16), counted after
+    /// the `$share/{group}/` prefix. Same refusals as `max_topic_len`.
+    pub max_topic_levels: usize,
     /// A large packet (over `small_packet_limit`) must arrive completely
     /// within this time, or the client gets DISCONNECT 0x97. Without it, a few
     /// clients sending large packets *almost* completely could hold the whole
@@ -88,6 +97,8 @@ impl Default for ConnectionConfig {
             max_client_id_len: 256,
             max_user_properties: 32,
             max_topic_filters: 32,
+            max_topic_len: 1024,
+            max_topic_levels: 16,
             large_packet_timeout: Duration::from_secs(30),
             write_timeout: Duration::from_secs(10),
         }
