@@ -91,6 +91,7 @@ name = "kestrel-codec"
 version = "0.0.0"
 dependencies = [
  "bytes",
+ "kestrel-topic",
  "proptest",
  "thiserror",
 ]

@@ -1,5 +1,16 @@
 use crate::DecodeError;
 
+// One file per packet type lives in `src/packet/`. `packet.rs` + a `packet/`
+// folder is how Rust spells "module with submodules" (like a Go package
+// directory). `pub use` re-exports so users write `kestrel_codec::Disconnect`.
+mod connack;
+mod connect;
+mod disconnect;
+
+pub use connack::{ConnAck, ConnAckProperties};
+pub use connect::{Connect, ConnectProperties, Password, Will, WillProperties};
+pub use disconnect::{Disconnect, DisconnectProperties};
+
 /// The 4-bit packet type in the first byte of every packet (spec 2.1.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -70,10 +81,20 @@ impl TryFrom<u8> for PacketType {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Packet {
+    /// CONNECT: client opens a session (spec 3.1).
+    ///
+    /// `Box` puts the (large) struct on the heap, so every `Packet` stays
+    /// small. Without it, *every* Packet, even a 2-byte PINGREQ, would take
+    /// as much memory as the biggest variant.
+    Connect(Box<Connect>),
+    /// CONNACK: server accepts or refuses the connection (spec 3.2).
+    ConnAck(Box<ConnAck>),
     /// PINGREQ: client asks "are you there?" (spec 3.12).
     PingReq,
     /// PINGRESP: server answers (spec 3.13).
     PingResp,
+    /// DISCONNECT: either side closes the connection, with a reason (spec 3.14).
+    Disconnect(Disconnect),
 }
 
 impl Packet {
@@ -81,8 +102,12 @@ impl Packet {
     #[must_use]
     pub fn packet_type(&self) -> PacketType {
         match self {
+            Self::Connect(_) => PacketType::Connect,
+            Self::ConnAck(_) => PacketType::ConnAck,
             Self::PingReq => PacketType::PingReq,
             Self::PingResp => PacketType::PingResp,
+            // `_` ignores the data inside the variant; we only need which one it is.
+            Self::Disconnect(_) => PacketType::Disconnect,
         }
     }
 }

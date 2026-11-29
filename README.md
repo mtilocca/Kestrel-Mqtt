@@ -4,13 +4,17 @@ A small, secure MQTT 5 broker in Rust for embedded Linux gateways
 (256–512 MB RAM, armv7 / aarch64). Status: **Phase 1 in progress** (pre-release).
 
 The full handbook lives in [docs/](docs/README.md); the plan is
-[docs/03-roadmap.md](docs/03-roadmap.md). This README is the visual map:
+[docs/03-roadmap.md](docs/03-roadmap.md). New to Rust? Read
+[docs/09-reading-the-code.md](docs/09-reading-the-code.md) first. This README is the visual map:
 what exists today, how data moves through it, and where it is going.
 
 ```sh
 make check   # fmt + clippy + tests (what CI runs)
 make test    # tests only
 cargo test -p kestrel-codec   # one crate
+
+# Decode raw MQTT bytes (hex) and print the packet:
+cargo run -p kestrel-codec --example decode_hex -- e0 01 8e
 ```
 
 **Legend used in all diagrams:** 🟩 done · 🟨 in progress · ⬜ planned
@@ -119,7 +123,7 @@ flowchart TD
     CLIENT --> CODEC
     CORE --> TOPIC
     AUTH --> TOPIC
-    CODEC -.->|"later: validate topics"| TOPIC
+    CODEC -->|"validates topic names"| TOPIC
 
     classDef done fill:#d3f9d8,stroke:#2b8a3e,color:#000
     classDef wip fill:#fff3bf,stroke:#e67700,color:#000
@@ -133,7 +137,7 @@ property test and fuzz, and can be reused by a future microcontroller client.
 | Crate | Introduced in | Status |
 | --- | --- | --- |
 | `kestrel-topic` | Phase 0 | 🟩 done |
-| `kestrel-codec` | Phase 1 | 🟨 primitives + PING done |
+| `kestrel-codec` | Phase 1 | 🟨 primitives, properties, CONNECT, CONNACK, PING, DISCONNECT done |
 | `kestrel-mqtt`, `kestrel-core` | Phases 2–4 | ⬜ |
 | `kestrel-client`, `kestrel-cli`, `kestrel-broker` | Phase 5 | ⬜ |
 | `kestrel-tls`, `kestrel-auth` | Phase 6 | ⬜ |
@@ -239,22 +243,40 @@ flowchart TD
         DEC["decode.rs<br/>fn decode(buf, max) "]
         ENC["encode.rs<br/>fn encode(packet, buf)"]
         PKT["packet.rs<br/>enum Packet, enum PacketType"]
-        RC["reason.rs<br/>enum ReasonCode (macro-generated)"]
+        CONN["packet/connect.rs<br/>Connect, Will, Password"]
+        CACK["packet/connack.rs<br/>ConnAck"]
+        DISC["packet/disconnect.rs<br/>Disconnect"]
+        QOS["qos.rs<br/>enum QoS"]
+        RC["reason.rs<br/>enum ReasonCode"]
         ERRS["error.rs<br/>DecodeError, EncodeError"]
     end
     subgraph internal["Internal (pub(crate))"]
         HDR["header.rs<br/>FixedHeader: type + flags"]
+        PROPS["properties.rs<br/>PropertyId, Property,<br/>read_block / write_block"]
         PRIM["primitives.rs<br/>var int, u16, u32,<br/>string, binary, string pair"]
+        MAC["macros.rs<br/>byte_enum! generator"]
     end
 
     DEC --> HDR
-    DEC --> PRIM
     DEC --> PKT
     ENC --> HDR
-    ENC --> PRIM
     ENC --> PKT
+    PKT --> CONN
+    PKT --> CACK
+    PKT --> DISC
+    CONN --> PROPS
+    CONN --> QOS
+    CONN -->|"Will topic"| TOPICCRATE["kestrel-topic<br/>TopicName"]
+    CACK --> PROPS
+    DISC --> PROPS
+    DISC --> RC
+    PROPS --> PRIM
+    DEC --> PRIM
+    ENC --> PRIM
     HDR --> PKT
     ERRS --> RC
+    RC -.-> MAC
+    PROPS -.-> MAC
 ```
 
 **Anatomy of an MQTT packet** (what `decode` reads, in order):
@@ -265,9 +287,25 @@ flowchart TD
 │ type|flags│ Remaining Length     │ variable header + properties + payload │
 │ 4b  | 4b  │ variable byte int    │ (exactly "Remaining Length" bytes)     │
 └───────────┴──────────────────────┴────────────────────────────────────────┘
-  header.rs   primitives.rs            per-packet decoders (next slices)
+  header.rs   primitives.rs            packet/*.rs + properties.rs
 
  PINGREQ = [0xC0, 0x00]  →  type 12, flags 0, empty body
+```
+
+**Properties: three layers.** Most packets end their variable header with
+a property block. Each layer has one job:
+
+```mermaid
+flowchart LR
+    W["wire bytes<br/>len · id · value · id · value"] --> L1
+    subgraph properties.rs
+        L1["PropertyIter<br/>(Iterator)"] --> L2["Property enum<br/>id + typed value<br/>checks: 0/1 bytes, non-zero"]
+    end
+    subgraph "packet/disconnect.rs"
+        L3["DisconnectProperties<br/>named Option fields<br/>checks: allowed here? only once?"]
+    end
+    L2 --> L3
+    L3 --> APP["your code:<br/>d.properties.reason_string"]
 ```
 
 **What `decode()` does with the bytes it has so far.** It returns
@@ -322,11 +360,11 @@ new packet type makes the compiler list every place that needs updating.
 ```mermaid
 flowchart LR
     S1["Slice 1<br/>primitives, header,<br/>reason codes, PING"]:::done
-    S2["Slice 2<br/>Properties<br/>(typed, per packet)"]:::todo
-    S3["Slice 3<br/>CONNECT / CONNACK"]:::todo
+    S2["Slice 2<br/>Properties +<br/>DISCONNECT"]:::done
+    S3["Slice 3<br/>CONNECT / CONNACK"]:::done
     S4["Slice 4<br/>PUBLISH + PUBACK,<br/>PUBREC, PUBREL, PUBCOMP"]:::todo
     S5["Slice 5<br/>SUBSCRIBE / SUBACK,<br/>UNSUBSCRIBE / UNSUBACK"]:::todo
-    S6["Slice 6<br/>DISCONNECT, AUTH"]:::todo
+    S6["Slice 6<br/>AUTH"]:::todo
     S7["Slice 7<br/>golden tests (Wireshark),<br/>cargo fuzz ≥ 1 h"]:::todo
 
     S1 --> S2 --> S3 --> S4 --> S5 --> S6 --> S7
@@ -343,8 +381,8 @@ classDiagram
         <<enum>>
         PingReq ✅
         PingResp ✅
-        Connect(Connect)
-        ConnAck(ConnAck)
+        Connect(Box~Connect~) ✅
+        ConnAck(Box~ConnAck~) ✅
         Publish(Publish)
         PubAck(PubAck)
         PubRec(PubRec)
@@ -354,7 +392,7 @@ classDiagram
         SubAck(SubAck)
         Unsubscribe(Unsubscribe)
         UnsubAck(UnsubAck)
-        Disconnect(Disconnect)
+        Disconnect(Disconnect) ✅
         Auth(Auth)
     }
     class Publish {
@@ -372,7 +410,7 @@ classDiagram
         clean_start: bool
         will: Option~Will~
         username: Option~String~
-        password: Option~Bytes~
+        password: Option~Password~
         properties: ConnectProperties
     }
     Packet --> Publish : carries

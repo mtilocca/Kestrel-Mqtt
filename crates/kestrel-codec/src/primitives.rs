@@ -147,6 +147,17 @@ pub(crate) fn read_string_pair(buf: &mut Bytes) -> Result<(String, String), Deco
     Ok((read_string(buf)?, read_string(buf)?))
 }
 
+/// Bytes a string or binary field takes on the wire (2-byte length + data).
+pub(crate) fn field_len(data: &[u8]) -> usize {
+    data.len().saturating_add(2)
+}
+
+/// Adds up field sizes without risking overflow (the lint forbids plain `+`).
+/// Huge totals saturate at `usize::MAX`, which `write_var_int` then rejects.
+pub(crate) fn sum_lens(lens: &[usize]) -> usize {
+    lens.iter().fold(0, |total, len| total.saturating_add(*len))
+}
+
 pub(crate) fn write_binary(data: &[u8], buf: &mut BytesMut) -> Result<(), EncodeError> {
     let len = u16::try_from(data.len()).map_err(|_| EncodeError::FieldTooLong(data.len()))?;
     buf.put_u16(len);

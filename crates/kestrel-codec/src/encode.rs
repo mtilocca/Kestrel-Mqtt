@@ -11,13 +11,19 @@ use crate::{EncodeError, Packet, PacketType};
 /// we never build the body in a temporary buffer just to measure it.
 pub fn encode(packet: &Packet, buf: &mut BytesMut) -> Result<(), EncodeError> {
     match packet {
+        // `connect` is a `&Box<Connect>`; method calls see through the Box.
+        Packet::Connect(connect) => connect.encode(buf),
+        Packet::ConnAck(connack) => connack.encode(buf),
         Packet::PingReq => write_header(PacketType::PingReq, 0, 0, buf),
         Packet::PingResp => write_header(PacketType::PingResp, 0, 0, buf),
+        // Packets with a body know how to encode themselves.
+        Packet::Disconnect(disconnect) => disconnect.encode(buf),
     }
 }
 
 /// Writes the first byte and the Remaining Length.
-fn write_header(
+/// `pub(crate)`: visible to the packet modules, not outside this crate.
+pub(crate) fn write_header(
     packet_type: PacketType,
     flags: u8,
     remaining_len: usize,

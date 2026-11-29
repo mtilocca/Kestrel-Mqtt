@@ -12,6 +12,7 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
+kestrel-topic.workspace = true
 bytes.workspace = true
 thiserror.workspace = true
 

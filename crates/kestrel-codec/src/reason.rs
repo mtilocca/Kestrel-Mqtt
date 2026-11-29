@@ -1,37 +1,15 @@
 //! MQTT 5 reason codes (spec section 2.4).
 
-/// Defines `enum ReasonCode` and its `TryFrom<u8>` from one list, so the two
-/// can never get out of sync.
-///
-/// `macro_rules!` is pattern matching on code: `$( ... ),*` repeats for each
-/// `Name = value` pair in the invocation below.
-macro_rules! reason_codes {
-    ($( $(#[$doc:meta])* $name:ident = $value:literal ),* $(,)?) => {
-        /// A one-byte MQTT 5 reason code.
-        ///
-        /// Values below 0x80 mean success; 0x80 and above mean failure.
-        /// `#[repr(u8)]` makes `code as u8` give the wire value.
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-        #[repr(u8)]
-        #[non_exhaustive]
-        pub enum ReasonCode {
-            $( $(#[$doc])* $name = $value, )*
-        }
+use crate::macros::byte_enum;
 
-        impl TryFrom<u8> for ReasonCode {
-            type Error = crate::DecodeError;
+byte_enum! {
+    /// A one-byte MQTT 5 reason code.
+    ///
+    /// Values below 0x80 mean success; 0x80 and above mean failure.
+    /// `#[repr(u8)]` makes `code as u8` give the wire value.
+    #[non_exhaustive]
+    pub enum ReasonCode, error = crate::DecodeError::InvalidReasonCode;
 
-            fn try_from(value: u8) -> Result<Self, Self::Error> {
-                match value {
-                    $( $value => Ok(Self::$name), )*
-                    other => Err(crate::DecodeError::InvalidReasonCode(other)),
-                }
-            }
-        }
-    };
-}
-
-reason_codes! {
     /// Success. Also "Normal disconnection" (DISCONNECT) and "Granted QoS 0"
     /// (SUBACK): the spec gives 0x00 three names, Rust allows one.
     Success = 0x00,

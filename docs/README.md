@@ -29,6 +29,7 @@ secure by default".
 | 06 | [CLI design](06-cli.md) | `kestrel` command tree: broker, pub, sub, admin, bench |
 | 07 | [Testing, quality & CI](07-testing-and-quality.md) | Unit/property/fuzz/interop tests, cross-compilation, release pipeline |
 | 08 | [Future protocols](08-future-protocols.md) | DDS and AMQP: what "lightweight" means and how the core must prepare |
+| 09 | [Reading the code](09-reading-the-code.md) | How a Rust project is laid out (no `main.rs` yet!) and the syntax you meet in this repo, explained on our own code |
 
 ## How to use this handbook
 

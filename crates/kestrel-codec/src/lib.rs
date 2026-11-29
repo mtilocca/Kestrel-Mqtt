@@ -18,9 +18,10 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! Status (Phase 1, in progress): primitives, fixed header, reason codes and
-//! the PINGREQ / PINGRESP packets. Other packet types return
-//! [`DecodeError::NotImplemented`].
+//! Status (Phase 1, in progress): primitives, fixed header, reason codes,
+//! properties, and the CONNECT / CONNACK / PINGREQ / PINGRESP / DISCONNECT
+//! packets. Other packet
+//! types return [`DecodeError::NotImplemented`].
 
 // This crate parses untrusted bytes from the network. These two lints make
 // every `buf[i]` (can panic) and every `a + b` (can overflow) a warning, which
@@ -31,19 +32,21 @@ mod decode;
 mod encode;
 mod error;
 mod header;
+mod macros;
 mod packet;
-// `expect` is like `allow`, but warns once the lint stops firing. When the
-// next packets use every helper, the compiler tells us to delete this line.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "helpers for packets coming in the next slices")
-)]
 mod primitives;
+mod properties;
+mod qos;
 mod reason;
 
 pub use decode::decode;
 pub use encode::encode;
 pub use error::{DecodeError, EncodeError};
-pub use packet::{Packet, PacketType};
+pub use packet::{
+    ConnAck, ConnAckProperties, Connect, ConnectProperties, Disconnect, DisconnectProperties,
+    Packet, PacketType, Password, Will, WillProperties,
+};
 pub use primitives::MAX_VAR_INT;
+pub use properties::PropertyId;
+pub use qos::QoS;
 pub use reason::ReasonCode;

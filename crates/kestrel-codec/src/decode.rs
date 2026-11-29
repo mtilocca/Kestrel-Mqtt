@@ -2,7 +2,7 @@ use bytes::{Buf, Bytes, BytesMut};
 
 use crate::header::FixedHeader;
 use crate::primitives::parse_var_int;
-use crate::{DecodeError, Packet, PacketType};
+use crate::{ConnAck, Connect, DecodeError, Disconnect, Packet, PacketType};
 
 /// Tries to decode one packet from the front of `buf`.
 ///
@@ -59,17 +59,19 @@ pub fn decode(buf: &mut BytesMut, max_packet_size: u32) -> Result<Option<Packet>
 }
 
 fn decode_body(header: FixedHeader, body: &mut Bytes) -> Result<Packet, DecodeError> {
-    match header.packet_type {
-        PacketType::PingReq => {
-            expect_empty(body)?;
-            Ok(Packet::PingReq)
-        }
-        PacketType::PingResp => {
-            expect_empty(body)?;
-            Ok(Packet::PingResp)
-        }
-        other => Err(DecodeError::NotImplemented(other)),
-    }
+    let packet = match header.packet_type {
+        // `Box::new` moves the decoded struct to the heap (see `Packet`).
+        PacketType::Connect => Packet::Connect(Box::new(Connect::decode(body)?)),
+        PacketType::ConnAck => Packet::ConnAck(Box::new(ConnAck::decode(body)?)),
+        PacketType::PingReq => Packet::PingReq,
+        PacketType::PingResp => Packet::PingResp,
+        PacketType::Disconnect => Packet::Disconnect(Disconnect::decode(body)?),
+        other => return Err(DecodeError::NotImplemented(other)),
+    };
+    // Every packet decoder reads exactly its own fields. Anything left over
+    // means the Remaining Length and the content disagree: malformed.
+    expect_empty(body)?;
+    Ok(packet)
 }
 
 /// Fails if any bytes are left in the body.
@@ -149,10 +151,7 @@ mod tests {
                 &[0xC0, 0x80, 0x80, 0x80, 0x80],
                 DecodeError::MalformedVarInt,
             ),
-            (
-                &[0xE0, 0x00],
-                DecodeError::NotImplemented(PacketType::Disconnect),
-            ),
+            (&[0xF0, 0x00], DecodeError::NotImplemented(PacketType::Auth)),
         ];
         for (input, expected) in cases {
             let mut buf = BytesMut::from(input);

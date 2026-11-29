@@ -12,6 +12,8 @@ authors = ["Kestrel contributors"]
 
 # Shared dependency versions. Crates opt in with `name.workspace = true`.
 [workspace.dependencies]
+# Our own crates, so siblings can depend on them by name.
+kestrel-topic = { path = "crates/kestrel-topic", version = "0.0.0" }
 bytes = "1.12.2"
 thiserror = "2.0.21"
 proptest = "1.11.0"

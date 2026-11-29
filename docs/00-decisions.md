@@ -73,6 +73,25 @@ mark as *Superseded* instead.
 - **Consequences:** Memory-safe TLS stack, no system OpenSSL dependency, easy
   static musl builds.
 
+### ADR-011 — Codec validates topic names with `kestrel-topic`
+- **Context:** Will Topic, Response Topic (and later PUBLISH topics) must be
+  valid topic names. The codec could store raw `String`s and let the broker
+  validate, or validate while decoding.
+- **Decision:** `kestrel-codec` depends on `kestrel-topic` and decodes those
+  fields straight into `TopicName`. Invalid ones fail with
+  `DecodeError::InvalidTopicName` (reason code `0x90`).
+- **Consequences:** "Parse, don't validate": once a packet is decoded its topics
+  are known-good, so router and ACL code never re-check. `kestrel-topic` must
+  stay dependency-free and `no_std + alloc` friendly, like the codec.
+
+### ADR-012 — Secrets get a redacting newtype from day one
+- **Context:** `#[derive(Debug)]` on `Connect` would print the password in logs,
+  test failures and panic messages (threat model: "Logs → credential leakage").
+- **Decision:** `Password(Bytes)` with a hand-written `Debug` that prints
+  `Password(<redacted>)`; raw access only via `Password::expose()`.
+- **Consequences:** Leaks need deliberate code. Phase 6 adds `zeroize` (wipe on
+  drop) and constant-time comparison to the same type.
+
 ---
 
 ## Open questions (to answer when we reach the phase)
