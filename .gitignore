@@ -10,3 +10,5 @@
 .DS_Store
 .idea/
 .vscode/
+# Claude Code agent worktrees (temporary copies of the repo)
+/.claude/worktrees/

@@ -2,30 +2,37 @@
 //!
 //! This is plain, synchronous code: a packet goes in, an [`Action`] comes out.
 //! No sockets, no timers, no `async`. The connection task (`connection.rs`)
-//! does the I/O and asks this module what to answer. Same idea as the codec
-//! (sans-I/O): the protocol rules can be tested without a network.
+//! does the I/O and asks this module what to do. Same idea as the codec
+//! (sans-I/O): the protocol rules can be tested without a network (ADR-017).
 //!
-//! **Phase 2 stubs.** There is no router yet (Phase 3), so messages go
-//! nowhere. To keep real clients working, the answers are honest stubs:
+//! **Routing (Phase 3, ADR-024).** The router is async (`RouterHandle`), and
+//! this module isn't. So for SUBSCRIBE, UNSUBSCRIBE and PUBLISH the session
+//! doesn't answer directly: it returns an action that says *"ask the router
+//! this"*. The connection asks, then builds the reply from the router's answer
+//! with [`suback`] / [`unsuback`]:
 //!
-//! | Client sends            | Phase 2 answer                                   |
-//! |-------------------------|--------------------------------------------------|
-//! | SUBSCRIBE               | SUBACK: QoS 0 granted (shared subs refused)       |
-//! | UNSUBSCRIBE             | UNSUBACK: Success (`0x11` for refused `$share/`)  |
-//! | PUBLISH QoS 0           | dropped                                           |
-//! | PUBLISH QoS 1           | PUBACK: No matching subscribers                   |
-//! | PUBLISH QoS 2           | PUBREC: No matching subscribers, then PUBCOMP     |
+//! | Client sends | Action | Reply |
+//! |---|---|---|
+//! | SUBSCRIBE | [`Action::Subscribe`] → `router.subscribe` | SUBACK from the outcomes |
+//! | UNSUBSCRIBE | [`Action::Unsubscribe`] → `router.unsubscribe` | UNSUBACK `0x00` / `0x11` |
+//! | PUBLISH QoS 0 | [`Action::Publish`] → `router.publish` | none |
+//! | PUBLISH QoS 1 | [`Action::Publish`] | PUBACK Success |
+//! | PUBLISH QoS 2 | [`Action::Publish`] (first copy only) | PUBREC Success, then PUBCOMP |
 //!
 //! **Per-packet limits** (ADR-020): more than `max_user_properties` User
 //! Properties, or more than `max_topic_filters` filters in one SUBSCRIBE /
-//! UNSUBSCRIBE, gets DISCONNECT `0x95` Packet too large. They bound what one
-//! packet can cost us to decode, store and answer.
+//! UNSUBSCRIBE, gets DISCONNECT `0x95` Packet too large.
 
 use std::collections::HashSet;
 
+use bytes::Bytes;
 use kestrel_codec::{
-    Packet, PacketId, Publish, PublishAck, QoS, ReasonCode, Subscribe, SubscribeAck, Will,
+    Packet, PacketId, Publish, PublishAck, PublishProperties, QoS, ReasonCode, SubscribeAck,
 };
+use kestrel_core::{
+    ClientId, Delivery, Message, MessageProperties, SubscribeOutcome, SubscriptionRequest,
+};
+use kestrel_topic::{TopicFilter, TopicName};
 
 use crate::config::ConnectionConfig;
 
@@ -33,7 +40,7 @@ use crate::config::ConnectionConfig;
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(
     clippy::large_enum_variant,
-    reason = "short-lived return value; boxing would allocate on every reply"
+    reason = "short-lived return value; boxing would allocate on every packet"
 )]
 pub(crate) enum Action {
     /// Nothing to send.
@@ -44,11 +51,31 @@ pub(crate) enum Action {
     Disconnect(ReasonCode),
     /// The client said goodbye (DISCONNECT with this reason); close.
     ClientDisconnected(ReasonCode),
+    /// Ask the router for these subscriptions, then reply with
+    /// [`suback`]`(packet_id, outcomes)`.
+    Subscribe {
+        packet_id: PacketId,
+        requests: Vec<SubscriptionRequest>,
+    },
+    /// Ask the router to remove these, then reply with
+    /// [`unsuback`]`(packet_id, existed)`.
+    Unsubscribe {
+        packet_id: PacketId,
+        filters: Vec<TopicFilter>,
+    },
+    /// Hand this message to the router, then send `ack` (PUBACK / PUBREC) if
+    /// there is one.
+    Publish {
+        message: Message,
+        ack: Option<Packet>,
+    },
 }
 
 /// State of one connected client.
 #[derive(Debug)]
 pub(crate) struct Session {
+    /// This client's id: the `origin` of everything it publishes (No Local).
+    client_id: ClientId,
     /// Receive Maximum we announced in CONNACK.
     receive_maximum: usize,
     /// Per-packet limits (ADR-020).
@@ -57,16 +84,12 @@ pub(crate) struct Session {
     /// QoS 2 messages we answered with PUBREC, waiting for the client's
     /// PUBREL. Bounded by `receive_maximum`: a client can't make it grow.
     awaiting_pubrel: HashSet<PacketId>,
-    /// The client's Will, detached from the CONNECT buffer. Kept for Phase 3,
-    /// which publishes it when the client vanishes.
-    #[allow(dead_code, reason = "published from Phase 3 on")]
-    will: Option<Will>,
 }
 
 impl Session {
-    pub(crate) fn new(config: &ConnectionConfig, will: Option<Will>) -> Self {
+    pub(crate) fn new(config: &ConnectionConfig, client_id: ClientId) -> Self {
         Self {
-            will,
+            client_id,
             receive_maximum: usize::from(config.receive_maximum.get()),
             max_user_properties: config.max_user_properties,
             max_topic_filters: config.max_topic_filters,
@@ -88,7 +111,7 @@ impl Session {
         }
         match packet {
             Packet::PingReq => Action::Reply(Packet::PingResp),
-            Packet::Publish(publish) => self.publish(&publish),
+            Packet::Publish(publish) => self.publish(publish),
             Packet::PubRel(ack) => {
                 // `HashSet::remove` returns true if the id was there.
                 let reason = if self.awaiting_pubrel.remove(&ack.packet_id) {
@@ -98,34 +121,36 @@ impl Session {
                 };
                 Action::Reply(Packet::PubComp(ack_with(ack.packet_id, reason)))
             }
-            // We never send PUBLISH yet, so a PUBREC from the client refers
-            // to nothing: answer "unknown id". PUBACK / PUBCOMP need no answer.
+            // We deliver at QoS 0 only (Phase 3), so a PUBREC from the client
+            // refers to nothing: answer "unknown id". PUBACK / PUBCOMP need no
+            // answer.
             Packet::PubRec(ack) => Action::Reply(Packet::PubRel(ack_with(
                 ack.packet_id,
                 ReasonCode::PacketIdentifierNotFound,
             ))),
             Packet::PubAck(_) | Packet::PubComp(_) => Action::None,
-            Packet::Subscribe(subscribe) => subscribe_stub(&subscribe),
-            // We "granted" every SUBACK, so unsubscribing succeeds too; there's
-            // no subscription table to check yet (Phase 3).
-            // `$share/` filters were refused in SUBACK, so they can't exist.
-            Packet::Unsubscribe(unsubscribe) => {
-                let codes = unsubscribe
-                    .filters
-                    .iter()
-                    .map(|f| {
-                        if f.is_shared() {
-                            ReasonCode::NoSubscriptionExisted
-                        } else {
-                            ReasonCode::Success
-                        }
+            Packet::Subscribe(subscribe) => {
+                // One Subscription Identifier per SUBSCRIBE, shared by all its
+                // filters (spec 3.8.2.1.2); the router echoes it on deliveries.
+                let identifier = subscribe.properties.subscription_identifier;
+                let requests = subscribe
+                    .subscriptions
+                    .into_iter()
+                    .map(|s| SubscriptionRequest {
+                        filter: s.filter,
+                        options: s.options,
+                        identifier,
                     })
                     .collect();
-                Action::Reply(Packet::UnsubAck(SubscribeAck::new(
-                    unsubscribe.packet_id,
-                    codes,
-                )))
+                Action::Subscribe {
+                    packet_id: subscribe.packet_id,
+                    requests,
+                }
             }
+            Packet::Unsubscribe(unsubscribe) => Action::Unsubscribe {
+                packet_id: unsubscribe.packet_id,
+                filters: unsubscribe.filters,
+            },
             Packet::Disconnect(disconnect) => Action::ClientDisconnected(disconnect.reason_code),
             // Packets only a server may send, a second CONNECT
             // [MQTT-3.1.0-2], or AUTH (only valid during an extended
@@ -144,44 +169,178 @@ impl Session {
         }
     }
 
-    fn publish(&mut self, publish: &Publish) -> Action {
-        // CONNACK said Retain Available = 0: retained messages are Phase 3.
-        // A client that sends RETAIN anyway gets 0x9A (spec 3.2.2.3.5).
-        if publish.retain {
-            return Action::Disconnect(ReasonCode::RetainNotSupported);
-        }
+    /// Takes the `Publish` by value: its topic, properties and payload move
+    /// into the [`Message`] without cloning the strings.
+    fn publish(&mut self, mut publish: Publish) -> Action {
         // CONNACK said Topic Alias Maximum = 0 (absent): aliases not allowed
         // (spec 3.2.2.3.8), so any alias is invalid.
         if publish.properties.topic_alias.is_some() {
             return Action::Disconnect(ReasonCode::TopicAliasInvalid);
         }
-        // The codec guarantees a packet id for QoS 1 and 2; `let ... else`
-        // handles the impossible case without `unwrap()`.
-        let (qos, Some(id)) = (publish.qos, publish.packet_id) else {
-            return Action::None; // QoS 0: no id, no answer. Dropped (no router yet).
+        // [MQTT-3.3.4-6]: a PUBLISH from a client MUST NOT carry Subscription
+        // Identifiers; only the server adds them, on delivery.
+        if !publish.properties.subscription_identifiers.is_empty() {
+            return Action::Disconnect(ReasonCode::ProtocolError);
+        }
+        // Without aliases the codec guarantees a topic (an empty one needs an
+        // alias); `let ... else` handles the impossible case without unwrap.
+        let Some(topic) = publish.topic.take() else {
+            return Action::Disconnect(ReasonCode::ProtocolError);
         };
-        match qos {
-            QoS::AtLeastOnce => Action::Reply(Packet::PubAck(ack_with(
-                id,
-                ReasonCode::NoMatchingSubscribers,
-            ))),
-            QoS::ExactlyOnce => {
-                // A retransmission (DUP) of an id we already hold is answered
-                // again; a new id must fit within Receive Maximum.
-                if !self.awaiting_pubrel.contains(&id) {
-                    if self.awaiting_pubrel.len() >= self.receive_maximum {
-                        return Action::Disconnect(ReasonCode::ReceiveMaximumExceeded);
-                    }
-                    self.awaiting_pubrel.insert(id);
+
+        let ack = match (publish.qos, publish.packet_id) {
+            (QoS::AtMostOnce, _) => None,
+            (QoS::AtLeastOnce, Some(id)) => Some(Packet::PubAck(ack_with(id, ReasonCode::Success))),
+            (QoS::ExactlyOnce, Some(id)) => {
+                let pubrec = Packet::PubRec(ack_with(id, ReasonCode::Success));
+                // Exactly once: a retransmission (DUP) of an id we already
+                // hold was forwarded the first time. Answer it again, but
+                // don't publish it a second time.
+                if self.awaiting_pubrel.contains(&id) {
+                    return Action::Reply(pubrec);
                 }
-                Action::Reply(Packet::PubRec(ack_with(
-                    id,
-                    ReasonCode::NoMatchingSubscribers,
-                )))
+                if self.awaiting_pubrel.len() >= self.receive_maximum {
+                    return Action::Disconnect(ReasonCode::ReceiveMaximumExceeded);
+                }
+                self.awaiting_pubrel.insert(id);
+                Some(pubrec)
             }
-            QoS::AtMostOnce => Action::None,
+            // QoS 1/2 without a packet id: the codec never produces this.
+            (QoS::AtLeastOnce | QoS::ExactlyOnce, None) => {
+                return Action::Disconnect(ReasonCode::ProtocolError);
+            }
+        };
+        Action::Publish {
+            message: message_from_publish(topic, publish, &self.client_id),
+            ack,
         }
     }
+}
+
+/// Builds the router's [`Message`] from a client's PUBLISH.
+///
+/// **The payload is copied** (`Bytes::copy_from_slice`). The decoded payload
+/// is a zero-copy slice of the connection's read buffer, and a `Bytes` keeps
+/// its *whole* underlying allocation alive. A message sitting in other
+/// clients' outboxes, or retained for hours, would pin up to 256 KiB of this
+/// connection's buffer, and with it whatever other packets shared that read
+/// (ADR-020). One copy here costs exactly the payload size, once, no matter
+/// how many subscribers it reaches. Correlation Data is copied for the same
+/// reason.
+pub(crate) fn message_from_publish(
+    topic: TopicName,
+    publish: Publish,
+    origin: &ClientId,
+) -> Message {
+    let props = publish.properties;
+    Message {
+        topic,
+        payload: Bytes::copy_from_slice(&publish.payload),
+        qos: publish.qos,
+        retain: publish.retain,
+        properties: MessageProperties {
+            payload_format_utf8: props.payload_format_indicator,
+            message_expiry_interval: props.message_expiry_interval,
+            content_type: props.content_type,
+            response_topic: props.response_topic,
+            correlation_data: props
+                .correlation_data
+                .map(|data| Bytes::copy_from_slice(&data)),
+            user_properties: props.user_properties,
+        },
+        origin: Some(origin.clone()),
+    }
+}
+
+/// Builds the router's [`kestrel_core::Will`] from the CONNECT's Will.
+///
+/// Same copying as [`message_from_publish`]: the Will's `Bytes` are slices of
+/// the CONNECT's receive buffer, and the Will may live as long as the
+/// connection.
+pub(crate) fn will_from_connect(
+    will: kestrel_codec::Will,
+    origin: &ClientId,
+) -> kestrel_core::Will {
+    let props = will.properties;
+    kestrel_core::Will {
+        delay_secs: props.will_delay_interval.unwrap_or(0),
+        message: Message {
+            topic: will.topic,
+            payload: Bytes::copy_from_slice(&will.payload),
+            qos: will.qos,
+            retain: will.retain,
+            properties: MessageProperties {
+                payload_format_utf8: props.payload_format_indicator,
+                message_expiry_interval: props.message_expiry_interval,
+                content_type: props.content_type,
+                response_topic: props.response_topic,
+                correlation_data: props
+                    .correlation_data
+                    .map(|data| Bytes::copy_from_slice(&data)),
+                user_properties: props.user_properties,
+            },
+            origin: Some(origin.clone()),
+        },
+    }
+}
+
+/// The PUBLISH to send a subscriber for one delivery.
+///
+/// Phase 3 delivers at **QoS 0 only**: QoS 1/2 deliveries need packet ids and
+/// retry state per subscriber (Phase 4 sessions). The router grants QoS 0 for
+/// every subscription, so `delivery.qos` is always QoS 0; anything else is
+/// sent at QoS 0 too rather than with a missing packet id.
+///
+/// The payload `Bytes` is cloned: that's a reference-count increment, not a
+/// copy. The property strings are cloned, because the encoder needs a `Packet`
+/// that owns its fields.
+pub(crate) fn publish_for(delivery: Delivery) -> Packet {
+    let message = &delivery.message;
+    let props = &message.properties;
+    let mut publish = Publish::new(message.topic.clone(), message.payload.clone());
+    publish.retain = delivery.retain;
+    publish.properties = PublishProperties {
+        payload_format_indicator: props.payload_format_utf8,
+        message_expiry_interval: props.message_expiry_interval,
+        topic_alias: None,
+        response_topic: props.response_topic.clone(),
+        correlation_data: props.correlation_data.clone(),
+        user_properties: props.user_properties.clone(),
+        subscription_identifiers: delivery.subscription_identifiers,
+        content_type: props.content_type.clone(),
+    };
+    Packet::Publish(publish)
+}
+
+/// SUBACK for the router's outcomes (one reason code per filter, in order).
+pub(crate) fn suback(packet_id: PacketId, outcomes: &[SubscribeOutcome]) -> Packet {
+    let codes = outcomes
+        .iter()
+        .map(|outcome| match outcome {
+            SubscribeOutcome::Granted(QoS::AtMostOnce) => ReasonCode::Success, // = Granted QoS 0
+            SubscribeOutcome::Granted(QoS::AtLeastOnce) => ReasonCode::GrantedQos1,
+            SubscribeOutcome::Granted(QoS::ExactlyOnce) => ReasonCode::GrantedQos2,
+            SubscribeOutcome::QuotaExceeded => ReasonCode::QuotaExceeded,
+            SubscribeOutcome::SharedNotSupported => ReasonCode::SharedSubscriptionsNotSupported,
+        })
+        .collect();
+    Packet::SubAck(SubscribeAck::new(packet_id, codes))
+}
+
+/// UNSUBACK: `0x00` for filters that were subscribed, `0x11` "No subscription
+/// existed" for the others.
+pub(crate) fn unsuback(packet_id: PacketId, existed: &[bool]) -> Packet {
+    let codes = existed
+        .iter()
+        .map(|&existed| {
+            if existed {
+                ReasonCode::Success
+            } else {
+                ReasonCode::NoSubscriptionExisted
+            }
+        })
+        .collect();
+    Packet::UnsubAck(SubscribeAck::new(packet_id, codes))
 }
 
 /// How many User Properties a packet carries. For CONNECT this includes the
@@ -225,46 +384,26 @@ fn ack_with(packet_id: PacketId, reason_code: ReasonCode) -> PublishAck {
     ack
 }
 
-/// Phase 2 stub: grant QoS 0 for every filter, refuse what we said in CONNACK
-/// we don't support (shared subscriptions, subscription identifiers).
-fn subscribe_stub(subscribe: &Subscribe) -> Action {
-    if subscribe.properties.subscription_identifier.is_some() {
-        // CONNACK said Subscription Identifiers Available = 0 (spec 3.2.2.3.12).
-        return Action::Disconnect(ReasonCode::SubscriptionIdentifiersNotSupported);
-    }
-    let codes = subscribe
-        .subscriptions
-        .iter()
-        .map(|s| {
-            if s.filter.is_shared() {
-                ReasonCode::SharedSubscriptionsNotSupported
-            } else {
-                ReasonCode::Success // = "Granted QoS 0"
-            }
-        })
-        .collect();
-    Action::Reply(Packet::SubAck(SubscribeAck::new(
-        subscribe.packet_id,
-        codes,
-    )))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bytes::Bytes;
+    use std::sync::Arc;
+
     use kestrel_codec::{
-        Auth, AuthProperties, ConnAck, Connect, Disconnect, SubscribeProperties, Subscription,
-        SubscriptionOptions, Unsubscribe,
+        Auth, AuthProperties, ConnAck, Connect, Disconnect, Subscribe, SubscribeProperties,
+        Subscription, SubscriptionOptions, Unsubscribe, WillProperties,
     };
-    use kestrel_topic::{TopicFilter, TopicName};
 
     fn pid(n: u16) -> PacketId {
         PacketId::new(n).unwrap()
     }
 
+    fn client() -> ClientId {
+        ClientId::from("me")
+    }
+
     fn session() -> Session {
-        Session::new(&ConnectionConfig::default(), None)
+        Session::new(&ConnectionConfig::default(), client())
     }
 
     fn publish(qos: QoS, id: Option<u16>) -> Packet {
@@ -291,6 +430,14 @@ mod tests {
         })
     }
 
+    /// The message and ack of an `Action::Publish`, or a panic.
+    fn published(action: Action) -> (Message, Option<Packet>) {
+        match action {
+            Action::Publish { message, ack } => (message, ack),
+            other => panic!("expected Action::Publish, got {other:?}"),
+        }
+    }
+
     #[test]
     fn ping() {
         assert_eq!(
@@ -300,35 +447,37 @@ mod tests {
     }
 
     #[test]
-    fn qos0_is_dropped_qos1_acked() {
+    fn publishes_go_to_the_router_with_success_acks() {
         let mut s = session();
-        assert_eq!(s.handle(publish(QoS::AtMostOnce, None)), Action::None);
+        let (message, ack) = published(s.handle(publish(QoS::AtMostOnce, None)));
+        assert_eq!(message.topic.as_str(), "t");
+        assert_eq!(message.origin.as_deref(), Some("me"));
+        assert_eq!(ack, None, "QoS 0: no answer");
+
+        let (_, ack) = published(s.handle(publish(QoS::AtLeastOnce, Some(1))));
         assert_eq!(
-            s.handle(publish(QoS::AtLeastOnce, Some(1))),
-            Action::Reply(Packet::PubAck(ack_with(
-                pid(1),
-                ReasonCode::NoMatchingSubscribers
-            )))
+            ack,
+            Some(Packet::PubAck(ack_with(pid(1), ReasonCode::Success)))
         );
     }
 
     #[test]
-    fn qos2_handshake() {
+    fn qos2_is_forwarded_exactly_once() {
         let mut s = session();
-        let pubrec = Action::Reply(Packet::PubRec(ack_with(
-            pid(7),
-            ReasonCode::NoMatchingSubscribers,
-        )));
-        assert_eq!(s.handle(publish(QoS::ExactlyOnce, Some(7))), pubrec);
-        // Retransmission of the same id: same answer, still one slot used.
-        assert_eq!(s.handle(publish(QoS::ExactlyOnce, Some(7))), pubrec);
+        let pubrec = Packet::PubRec(ack_with(pid(7), ReasonCode::Success));
+        let (_, ack) = published(s.handle(publish(QoS::ExactlyOnce, Some(7))));
+        assert_eq!(ack, Some(pubrec.clone()));
+        // Retransmission of the same id: answered again, NOT published again.
+        assert_eq!(
+            s.handle(publish(QoS::ExactlyOnce, Some(7))),
+            Action::Reply(pubrec)
+        );
         assert_eq!(s.awaiting_pubrel.len(), 1);
-        // PUBREL completes it.
+        // PUBREL completes it; after that the id is free (a new message).
         assert_eq!(
             s.handle(Packet::PubRel(PublishAck::new(pid(7)))),
             Action::Reply(Packet::PubComp(PublishAck::new(pid(7))))
         );
-        // A second PUBREL for the same id: unknown now.
         assert_eq!(
             s.handle(Packet::PubRel(PublishAck::new(pid(7)))),
             Action::Reply(Packet::PubComp(ack_with(
@@ -336,6 +485,10 @@ mod tests {
                 ReasonCode::PacketIdentifierNotFound
             )))
         );
+        assert!(matches!(
+            s.handle(publish(QoS::ExactlyOnce, Some(7))),
+            Action::Publish { .. }
+        ));
     }
 
     #[test]
@@ -345,16 +498,10 @@ mod tests {
                 receive_maximum: core::num::NonZeroU16::new(2).unwrap(),
                 ..ConnectionConfig::default()
             },
-            None,
+            client(),
         );
-        assert!(matches!(
-            s.handle(publish(QoS::ExactlyOnce, Some(1))),
-            Action::Reply(_)
-        ));
-        assert!(matches!(
-            s.handle(publish(QoS::ExactlyOnce, Some(2))),
-            Action::Reply(_)
-        ));
+        published(s.handle(publish(QoS::ExactlyOnce, Some(1))));
+        published(s.handle(publish(QoS::ExactlyOnce, Some(2))));
         assert_eq!(
             s.handle(publish(QoS::ExactlyOnce, Some(3))),
             Action::Disconnect(ReasonCode::ReceiveMaximumExceeded)
@@ -362,57 +509,178 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_features_are_refused() {
+    fn retain_and_subscription_identifiers_are_supported_now() {
         let mut s = session();
         let mut retained = Publish::new(TopicName::parse("t").unwrap(), Bytes::new());
         retained.retain = true;
-        assert_eq!(
-            s.handle(Packet::Publish(retained)),
-            Action::Disconnect(ReasonCode::RetainNotSupported)
-        );
+        let (message, _) = published(s.handle(Packet::Publish(retained)));
+        assert!(message.retain);
 
+        assert_eq!(
+            s.handle(subscribe(&["a", "b/+"], Some(9))),
+            Action::Subscribe {
+                packet_id: pid(5),
+                requests: vec![
+                    SubscriptionRequest {
+                        filter: TopicFilter::parse("a").unwrap(),
+                        options: SubscriptionOptions::default(),
+                        identifier: Some(9),
+                    },
+                    SubscriptionRequest {
+                        filter: TopicFilter::parse("b/+").unwrap(),
+                        options: SubscriptionOptions::default(),
+                        identifier: Some(9),
+                    },
+                ]
+            }
+        );
+    }
+
+    #[test]
+    fn still_refused() {
+        let mut s = session();
         let mut aliased = Publish::new(TopicName::parse("t").unwrap(), Bytes::new());
         aliased.properties.topic_alias = Some(1);
         assert_eq!(
             s.handle(Packet::Publish(aliased)),
             Action::Disconnect(ReasonCode::TopicAliasInvalid)
         );
-
+        // [MQTT-3.3.4-6]: Subscription Identifiers are server-to-client only.
+        let mut with_sub_id = Publish::new(TopicName::parse("t").unwrap(), Bytes::new());
+        with_sub_id.properties.subscription_identifiers = vec![1];
         assert_eq!(
-            s.handle(subscribe(&["a"], Some(9))),
-            Action::Disconnect(ReasonCode::SubscriptionIdentifiersNotSupported)
+            s.handle(Packet::Publish(with_sub_id)),
+            Action::Disconnect(ReasonCode::ProtocolError)
         );
     }
 
     #[test]
-    fn subscribe_and_unsubscribe_stubs() {
-        let mut s = session();
-        assert_eq!(
-            s.handle(subscribe(&["a/#", "$share/g/b"], None)),
-            Action::Reply(Packet::SubAck(SubscribeAck::new(
-                pid(5),
-                vec![
-                    ReasonCode::Success,
-                    ReasonCode::SharedSubscriptionsNotSupported
-                ]
-            )))
-        );
+    fn unsubscribe_asks_the_router() {
+        let filters = vec![
+            TopicFilter::parse("a/#").unwrap(),
+            TopicFilter::parse("$share/g/b").unwrap(),
+        ];
         let unsubscribe = Packet::Unsubscribe(Unsubscribe {
             packet_id: pid(6),
             user_properties: vec![],
-            filters: vec![
-                TopicFilter::parse("a/#").unwrap(),
-                TopicFilter::parse("$share/g/b").unwrap(),
-            ],
+            filters: filters.clone(),
         });
         assert_eq!(
-            s.handle(unsubscribe),
-            Action::Reply(Packet::UnsubAck(SubscribeAck::new(
-                pid(6),
-                // The shared one was refused in SUBACK, so it never existed.
-                vec![ReasonCode::Success, ReasonCode::NoSubscriptionExisted]
-            )))
+            session().handle(unsubscribe),
+            Action::Unsubscribe {
+                packet_id: pid(6),
+                filters
+            }
         );
+    }
+
+    #[test]
+    fn suback_and_unsuback_codes() {
+        let outcomes = [
+            SubscribeOutcome::Granted(QoS::AtMostOnce),
+            SubscribeOutcome::Granted(QoS::AtLeastOnce),
+            SubscribeOutcome::Granted(QoS::ExactlyOnce),
+            SubscribeOutcome::QuotaExceeded,
+            SubscribeOutcome::SharedNotSupported,
+        ];
+        assert_eq!(
+            suback(pid(3), &outcomes),
+            Packet::SubAck(SubscribeAck::new(
+                pid(3),
+                vec![
+                    ReasonCode::Success,
+                    ReasonCode::GrantedQos1,
+                    ReasonCode::GrantedQos2,
+                    ReasonCode::QuotaExceeded,
+                    ReasonCode::SharedSubscriptionsNotSupported,
+                ]
+            ))
+        );
+        assert_eq!(
+            unsuback(pid(4), &[true, false]),
+            Packet::UnsubAck(SubscribeAck::new(
+                pid(4),
+                vec![ReasonCode::Success, ReasonCode::NoSubscriptionExisted]
+            ))
+        );
+    }
+
+    #[test]
+    fn message_payload_is_copied_out_of_the_read_buffer() {
+        // A "read buffer" with the payload as a slice in the middle of it.
+        let buffer = Bytes::from(vec![7u8; 4096]);
+        let mut p = Publish::new(TopicName::parse("t").unwrap(), buffer.slice(100..200));
+        p.properties.correlation_data = Some(buffer.slice(300..310));
+        p.properties.user_properties = vec![("k".into(), "v".into())];
+        p.properties.content_type = Some("text/plain".into());
+        let message = message_from_publish(TopicName::parse("t").unwrap(), p, &client());
+
+        let inside = |b: &Bytes| {
+            let start = buffer.as_ptr() as usize;
+            (start..start + buffer.len()).contains(&(b.as_ptr() as usize))
+        };
+        assert_eq!(message.payload.len(), 100);
+        assert!(!inside(&message.payload), "payload must not pin the buffer");
+        let corr = message.properties.correlation_data.as_ref().unwrap();
+        assert!(!inside(corr), "correlation data must not pin the buffer");
+        assert_eq!(
+            message.properties.content_type.as_deref(),
+            Some("text/plain")
+        );
+        assert_eq!(message.properties.user_properties.len(), 1);
+    }
+
+    #[test]
+    fn will_conversion_keeps_everything_and_copies_bytes() {
+        let buffer = Bytes::from(vec![1u8; 1024]);
+        let will = kestrel_codec::Will {
+            topic: TopicName::parse("status/me").unwrap(),
+            payload: buffer.slice(10..20),
+            qos: QoS::AtLeastOnce,
+            retain: true,
+            properties: WillProperties {
+                will_delay_interval: Some(30),
+                user_properties: vec![("reason".into(), "lost".into())],
+                ..WillProperties::default()
+            },
+        };
+        let core = will_from_connect(will, &client());
+        assert_eq!(core.delay_secs, 30);
+        assert_eq!(core.message.topic.as_str(), "status/me");
+        assert_eq!(core.message.qos, QoS::AtLeastOnce);
+        assert!(core.message.retain);
+        assert_eq!(core.message.origin.as_deref(), Some("me"));
+        assert_eq!(core.message.payload.len(), 10);
+        assert_ne!(core.message.payload.as_ptr(), buffer.slice(10..20).as_ptr());
+    }
+
+    #[test]
+    fn delivery_becomes_a_qos0_publish() {
+        let mut message = message_from_publish(
+            TopicName::parse("a/b").unwrap(),
+            Publish::new(TopicName::parse("a/b").unwrap(), Bytes::from_static(b"hi")),
+            &client(),
+        );
+        message.properties.content_type = Some("text/plain".into());
+        message.properties.user_properties = vec![("k".into(), "v".into())];
+        let delivery = Delivery {
+            message: Arc::new(message),
+            qos: QoS::AtMostOnce,
+            retain: true,
+            subscription_identifiers: vec![3, 9],
+        };
+        let Packet::Publish(p) = publish_for(delivery) else {
+            panic!("not a PUBLISH")
+        };
+        assert_eq!(p.qos, QoS::AtMostOnce);
+        assert_eq!(p.packet_id, None);
+        assert!(p.retain);
+        assert_eq!(p.topic.unwrap().as_str(), "a/b");
+        assert_eq!(&p.payload[..], b"hi");
+        assert_eq!(p.properties.subscription_identifiers, [3, 9]);
+        assert_eq!(p.properties.content_type.as_deref(), Some("text/plain"));
+        assert_eq!(p.properties.user_properties.len(), 1);
+        assert_eq!(p.properties.topic_alias, None);
     }
 
     #[test]
@@ -465,9 +733,9 @@ mod tests {
 #[cfg(test)]
 mod limit_tests {
     use super::*;
-    use bytes::Bytes;
-    use kestrel_codec::{SubscribeProperties, Subscription, SubscriptionOptions, Unsubscribe};
-    use kestrel_topic::{TopicFilter, TopicName};
+    use kestrel_codec::{
+        Subscribe, SubscribeProperties, Subscription, SubscriptionOptions, Unsubscribe,
+    };
 
     fn publish_with_user_properties(n: usize) -> Packet {
         let mut p = Publish::new(TopicName::parse("t").unwrap(), Bytes::new());
@@ -481,12 +749,16 @@ mod limit_tests {
             .collect()
     }
 
+    fn session(config: &ConnectionConfig) -> Session {
+        Session::new(config, ClientId::from("me"))
+    }
+
     #[test]
     fn user_properties_are_capped() {
         let config = ConnectionConfig::default();
-        let mut s = Session::new(&config, None);
+        let mut s = session(&config);
         let at_limit = publish_with_user_properties(config.max_user_properties);
-        assert_eq!(s.handle(at_limit), Action::None);
+        assert!(matches!(s.handle(at_limit), Action::Publish { .. }));
         let over = publish_with_user_properties(config.max_user_properties + 1);
         assert_eq!(
             s.handle(over),
@@ -497,7 +769,7 @@ mod limit_tests {
     #[test]
     fn topic_filters_per_packet_are_capped() {
         let config = ConnectionConfig::default();
-        let mut s = Session::new(&config, None);
+        let mut s = session(&config);
         let pid = PacketId::new(1).unwrap();
         let subscribe = |n| {
             Packet::Subscribe(Subscribe {
@@ -514,7 +786,7 @@ mod limit_tests {
         };
         assert!(matches!(
             s.handle(subscribe(config.max_topic_filters)),
-            Action::Reply(_)
+            Action::Subscribe { .. }
         ));
         assert_eq!(
             s.handle(subscribe(config.max_topic_filters + 1)),

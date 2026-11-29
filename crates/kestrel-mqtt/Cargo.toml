@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 kestrel-codec.workspace = true
+kestrel-core.workspace = true
 kestrel-topic.workspace = true
 # `std` feature: this crate runs on Linux and uses `std::io::Error`.
 bytes = { workspace = true, features = ["std"] }
