@@ -30,7 +30,10 @@ use tokio::time::{Instant, sleep_until};
 use crate::outbox::{OutboxLimits, OutboxReceiver};
 use crate::state::RouterState;
 use crate::stats::RouterStats;
-use crate::types::{ClientId, ConnectionId, Message, SubscribeOutcome, SubscriptionRequest, Will};
+use crate::types::{
+    ClientId, Connected, ConnectionId, ConnectionState, Message, SessionRequest, SubscribeOutcome,
+    SubscriptionRequest, Will,
+};
 
 /// Router limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,11 +102,16 @@ pub struct RouterClosed;
 /// Commands from connections to the router. Internal: connections use
 /// [`RouterHandle`].
 #[derive(Debug)]
+#[expect(
+    dead_code,
+    reason = "Phase 4 contract skeleton: `session` / `state` are stored by Writer A; the compiler asks to remove this once they are"
+)]
 pub(crate) enum RouterCmd {
     Connect {
         client_id: ClientId,
         connection: ConnectionId,
-        reply: oneshot::Sender<OutboxReceiver>,
+        session: SessionRequest,
+        reply: oneshot::Sender<Connected>,
     },
     Subscribe {
         connection: ConnectionId,
@@ -121,6 +129,7 @@ pub(crate) enum RouterCmd {
     Disconnect {
         connection: ConnectionId,
         will: Option<Will>,
+        state: ConnectionState,
     },
 }
 
@@ -136,19 +145,39 @@ pub struct RouterHandle {
 }
 
 impl RouterHandle {
-    /// Registers a connection after CONNACK and returns its outbox.
-    ///
-    /// If another connection already has `client_id`, the router sends that
-    /// connection `Outbound::Disconnect(SessionTakenOver)` (takeover, `0x8E`).
+    /// Registers a connection with a clean, non-persistent session and
+    /// returns its outbox. Shorthand for [`connect_session`](Self::connect_session)
+    /// with `SessionRequest::default()` (the Phase 3 behaviour; used by tests).
     pub async fn connect(
         &self,
         client_id: ClientId,
         connection: ConnectionId,
     ) -> Result<OutboxReceiver, RouterClosed> {
+        let connected = self
+            .connect_session(client_id, connection, SessionRequest::default())
+            .await?;
+        Ok(connected.outbox)
+    }
+
+    /// Registers a connection after CONNACK has been decided. Resumes the
+    /// client's stored session unless `session.clean_start` (then
+    /// `session_present` is false and any stored session is discarded).
+    /// Messages queued while the client was offline are pushed into the new
+    /// outbox before this returns.
+    ///
+    /// If another connection already has `client_id`, the router sends that
+    /// connection `Outbound::Disconnect(SessionTakenOver)` (takeover, `0x8E`).
+    pub async fn connect_session(
+        &self,
+        client_id: ClientId,
+        connection: ConnectionId,
+        session: SessionRequest,
+    ) -> Result<Connected, RouterClosed> {
         let (reply, rx) = oneshot::channel();
         self.send(RouterCmd::Connect {
             client_id,
             connection,
+            session,
             reply,
         })
         .await?;
@@ -222,7 +251,26 @@ impl RouterHandle {
         connection: ConnectionId,
         will: Option<Will>,
     ) -> Result<(), RouterClosed> {
-        self.send(RouterCmd::Disconnect { connection, will }).await
+        self.disconnect_session(connection, will, ConnectionState::default())
+            .await
+    }
+
+    /// Like [`disconnect`](Self::disconnect), handing back the connection's
+    /// QoS 1/2 state. If the session outlives the connection (granted
+    /// Session Expiry > 0), the router stores `state` and returns it in
+    /// [`Connected::resumed`] on the next connect.
+    pub async fn disconnect_session(
+        &self,
+        connection: ConnectionId,
+        will: Option<Will>,
+        state: ConnectionState,
+    ) -> Result<(), RouterClosed> {
+        self.send(RouterCmd::Disconnect {
+            connection,
+            will,
+            state,
+        })
+        .await
     }
 
     /// The router's counters (deliveries, drops, wills, queued bytes).
@@ -292,9 +340,15 @@ fn handle(state: &mut RouterState, cmd: RouterCmd) {
         RouterCmd::Connect {
             client_id,
             connection,
+            session: _, // CONTRACT SKELETON: sessions are Writer A's (Phase 4)
             reply,
         } => {
-            let _ = reply.send(state.connect(client_id, connection));
+            let outbox = state.connect(client_id, connection);
+            let _ = reply.send(Connected {
+                outbox,
+                session_present: false,
+                resumed: ConnectionState::default(),
+            });
         }
         RouterCmd::Subscribe {
             connection,
@@ -314,7 +368,11 @@ fn handle(state: &mut RouterState, cmd: RouterCmd) {
             state.publish(message);
             drop(permit); // processed: give its bytes back to publishers
         }
-        RouterCmd::Disconnect { connection, will } => {
+        RouterCmd::Disconnect {
+            connection,
+            will,
+            state: _, // CONTRACT SKELETON: stored by Writer A (Phase 4)
+        } => {
             state.disconnect(connection, will, Instant::now());
         }
     }
@@ -346,6 +404,7 @@ mod tests {
             retain,
             properties: MessageProperties::default(),
             origin: None,
+            published_at: tokio::time::Instant::now(),
         }
     }
 

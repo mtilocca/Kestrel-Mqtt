@@ -7,8 +7,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
-use kestrel_codec::{QoS, SubscriptionOptions};
+use kestrel_codec::{PacketId, QoS, SubscriptionOptions};
 use kestrel_topic::{TopicFilter, TopicName};
+use tokio::time::Instant;
+
+use crate::outbox::OutboxReceiver;
 
 /// A client identifier. `Arc<str>`: cloning copies a pointer, not the string,
 /// so the router can store it in many places cheaply.
@@ -65,6 +68,11 @@ pub struct Message {
     /// Who published it (for No Local). `None` for messages the broker itself
     /// creates (e.g. `$SYS`, Phase 7).
     pub origin: Option<ClientId>,
+    /// When the broker received it. Message Expiry Interval counts from here:
+    /// queued messages past it are dropped, and deliveries carry the
+    /// *remaining* interval (spec 3.3.2.3.3). `tokio::time::Instant`, so
+    /// tests can fast-forward the clock.
+    pub published_at: Instant,
 }
 
 /// PUBLISH properties the broker forwards to subscribers (spec 3.3.2.3).
@@ -175,6 +183,79 @@ pub enum Outbound {
     Disconnect(DisconnectReason),
 }
 
+// --- Phase 4 contract: sessions (docs/11-phase-4-plan.md §4) ---------------
+
+/// What a connecting client asks for (from CONNECT), after the connection
+/// has applied its limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionRequest {
+    /// CONNECT Clean Start: discard any stored session first.
+    pub clean_start: bool,
+    /// Session Expiry Interval the broker **granted** (seconds; 0 = the
+    /// session ends with the connection; `u32::MAX` = never, capped by the
+    /// router's config).
+    pub expiry_secs: u32,
+}
+
+impl Default for SessionRequest {
+    /// Clean start, no session kept: the Phase 3 behaviour.
+    fn default() -> Self {
+        Self {
+            clean_start: true,
+            expiry_secs: 0,
+        }
+    }
+}
+
+/// The router's answer to a connect.
+#[derive(Debug)]
+pub struct Connected {
+    /// Deliveries for this connection.
+    pub outbox: OutboxReceiver,
+    /// A stored session was resumed (CONNACK Session Present = 1).
+    pub session_present: bool,
+    /// QoS 1/2 state saved when the session's previous connection ended
+    /// (empty for a new session). The connection resends these first
+    /// (spec 4.4): PUBLISH with DUP = 1, or PUBREL.
+    pub resumed: ConnectionState,
+}
+
+/// Per-session QoS 1/2 state that must survive a reconnect (spec 4.1). The
+/// connection owns it while connected, hands it to the router on
+/// disconnect, and gets it back on resume.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConnectionState {
+    /// Deliveries sent to the client and not fully acknowledged yet, in the
+    /// order they were sent.
+    pub outbound: Vec<Inflight>,
+    /// Packet ids of QoS 2 `PUBLISH` packets received from the client and
+    /// acknowledged with PUBREC, waiting for the client's PUBREL. A
+    /// re-sent PUBLISH with one of these ids must not be routed again
+    /// (exactly once).
+    pub inbound_awaiting_pubrel: Vec<PacketId>,
+}
+
+/// One outbound QoS 1/2 delivery in flight.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Inflight {
+    /// The packet id it was sent with.
+    pub packet_id: PacketId,
+    /// How far the handshake got.
+    pub stage: InflightStage,
+}
+
+/// Where an outbound QoS 1/2 handshake stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InflightStage {
+    /// QoS 1 PUBLISH sent, waiting for PUBACK.
+    AwaitPubAck(Delivery),
+    /// QoS 2 PUBLISH sent, waiting for PUBREC.
+    AwaitPubRec(Delivery),
+    /// QoS 2: PUBREC received, PUBREL sent, waiting for PUBCOMP. The
+    /// message itself is no longer needed.
+    AwaitPubComp,
+}
+
 /// Why the router closes a connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -204,6 +285,7 @@ mod tests {
             retain: false,
             properties: MessageProperties::default(),
             origin: None,
+            published_at: tokio::time::Instant::now(),
         };
         let mut big = small.clone();
         big.payload = Bytes::from(vec![0u8; 1000]);

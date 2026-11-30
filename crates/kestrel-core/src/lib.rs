@@ -49,6 +49,7 @@ pub use retained::{MemoryRetainedStore, RetainOutcome, RetainedStore};
 pub use router::{RouterClosed, RouterConfig, RouterHandle, spawn_router};
 pub use stats::RouterStats;
 pub use types::{
-    ClientId, ConnectionId, Delivery, DisconnectReason, Message, MessageProperties, Outbound,
-    SubscribeOutcome, SubscriptionRequest, Will,
+    ClientId, Connected, ConnectionId, ConnectionState, Delivery, DisconnectReason, Inflight,
+    InflightStage, Message, MessageProperties, Outbound, SessionRequest, SubscribeOutcome,
+    SubscriptionRequest, Will,
 };

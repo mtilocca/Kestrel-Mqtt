@@ -312,6 +312,7 @@ mod tests {
             retain: false,
             properties: MessageProperties::default(),
             origin: None,
+            published_at: tokio::time::Instant::now(),
         };
         let size = message.size();
         (

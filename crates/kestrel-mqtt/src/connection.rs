@@ -1005,9 +1005,11 @@ mod tests {
             Closed::ServerDisconnect(ReasonCode::SessionTakenOver),
         ];
         for closed in keep {
+            // One Will, cloned: two `will()` calls differ in `published_at`.
+            let w = will();
             assert_eq!(
-                will_on_close(&closed, Some(will())),
-                Some(will()),
+                will_on_close(&closed, Some(w.clone())),
+                Some(w),
                 "{closed:?}"
             );
         }
