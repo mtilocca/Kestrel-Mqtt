@@ -43,7 +43,7 @@ anyhow = { version = "1.0.105", default-features = false }
 serde = { version = "1.0.229", default-features = false }
 toml = { version = "1.2.3", default-features = false }
 # Phase 6: security (docs/14-phase-6-plan.md). TLS through rustls with the
-# `ring` crypto provider (ADR-056: no cmake/C toolchain for armv7 builds,
+# `ring` crypto provider (ADR-056: no cmake for armv7 builds, only `cc`,
 # no FIPS need). `default-features = false` everywhere keeps aws-lc-rs out.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

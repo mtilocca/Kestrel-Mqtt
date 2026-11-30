@@ -26,7 +26,7 @@ checklist: [04-security.md](04-security.md) §2 and §5.
 | S2 | TLS 1.2/1.3 only, ALPN `mqtt`; `testssl.sh` shows no weak protocol or cipher | `scripts/testssl.sh` (by hand; Docker) |
 | S3 | mTLS: `required` / `optional` / `off`; identity from CN, SAN DNS or SAN URI; optional cert-id == client-id; revoked (CRL), expired, wrong-CA and self-signed client certificates refused | TLS tests with `rcgen`-made certificates |
 | S4 | Passwords: Argon2id PHC file managed by `kestrel admin passwd`; verification off the async threads with a concurrency cap; unknown users cost the same time as known ones | tests (incl. a timing sanity check) |
-| S5 | ACLs deny by default and are enforced on publish (incl. Wills), subscribe and **every delivery** (retained, shared groups, session queue); `$`-topics only by explicit rule; sessions belong to their principal | table test + one test per path (ADR-044) |
+| S5 | ACLs deny by default and are enforced on publish (incl. Wills), subscribe and **every delivery** (retained, shared groups, session queue); `$`-topics only by explicit rule; sessions belong to their principal, Clean Start included; no username is special; `%u`/`%c` substitution can't escape a level | table test + one test per path (ADR-044), and a test through the real `kestrel broker` proving an unlisted user is denied (no fail-open wiring) |
 | S6 | DoS: connection rate per IP, auth-failure backoff per IP and per user, TLS handshake inside the connect timeout and the handshake cap | tests |
 | S7 | SIGHUP reloads certificates, CRLs, password file and ACLs atomically; a broken file keeps the old config and logs ERROR; new ACLs apply to stored messages | tests + a real `kill -HUP` |
 | S8 | Every item in docs/04 §5 for this phase ticked (the release items: §5 below) | checklist in the review |
@@ -36,7 +36,7 @@ checklist: [04-security.md](04-security.md) §2 and §5.
 | Step | Who | What |
 | --- | --- | --- |
 | 0 | me | contract (§4), ADR-056–059, threat model rows, new dependencies (locked, `cargo deny` clean). **You commit it**, then the writers start from that commit |
-| 1a | Writer A (Phase 5 client writer) | **authorisation + client side:** the ACL engine (`kestrel-core::acl`: compile, `%u`/`%c`, filter ⊆ pattern for subscribe, deny wins, built-in `admin` role, `arc-swap` reload); principal on `Message`, `StoredSession` and subscriptions; `authorize` at Wills, subscribe and every delivery path; session ownership (`ConnectError::NotAuthorized`); `$`-topic rules; TLS + credentials in the client's tokio adapter and in `kestrel pub` / `sub` / `health` (`--cafile`, `--cert`, `--key`, `-u`, `-P`/`--password-file`, `--insecure` for health only, dev-credential discovery) |
+| 1a | Writer A (Phase 5 client writer) | **authorisation + client side:** the ACL engine (`kestrel-core::acl`: compile, `%u`/`%c`, filter ⊆ pattern for subscribe, deny wins, built-in `admin` role, `arc-swap` reload); principal on `StoredSession` and subscriptions (not on `Message`, ADR-059); `authorize` at Wills, subscribe and every delivery path; session ownership (`ConnectError::NotAuthorized`); `$`-topic rules; TLS + credentials in the client's tokio adapter and in `kestrel pub` / `sub` / `health` (`--cafile`, `--cert`, `--key`, `-u`, `-P`/`--password-file`, `--insecure` for health only, dev-credential discovery) |
 | 1b | Writer B (Phase 5 broker writer) | **transport + authentication:** TLS listener (`tokio-rustls`, ALPN, PEM, key-file permission check), optional plain listener, mTLS + identity mapping + CRL, password file + Argon2id in `spawn_blocking` behind a semaphore + dummy hash, `kestrel admin passwd add/delete/list`, first-run dev credentials, the `[tls]` / `[auth]` / `[acl]` / `state_dir` config (mapping `[acl]` to `AclRules`), the PUBLISH check before PUBACK, connection-rate and auth-failure backoff, SIGHUP reload, `dist/` (systemd `StateDirectory`, Docker volume, example config), `scripts/interop.sh` over TLS, `scripts/testssl.sh` |
 | 2 | me | merge into your folder (uncommitted), integration: S1–S8, interop over TLS both directions, Paho suite (via a plain listener), memory spot check with Argon2 load |
 | 3 | 1 reviewer | security review: authentication bypass, ACL bypass (`+`/`#`, `$SYS`, `$share` tricks, Wills, retained, session queue), TLS config, reload races, DoS |
@@ -101,7 +101,7 @@ max_connection_rate_per_ip = "20/10s"
 
 [[acl.role]]
 name = "sensor"
-rules = [ { allow = "write", topic = "devices/%c/telemetry/#" } ]
+rules = [ { allow = "write", topic = "devices/%u/telemetry/#" } ]
 
 [[acl.user]]
 name = "sensor-7"
@@ -119,8 +119,11 @@ blocking 0.1.0).
 
 ## 7. Known items carried into Phase 6
 
-| Item (docs/13 §7) | Where |
+| Item | Where |
 | --- | --- |
+| Paho Python 2.1 ignores the reason code of a 1-byte DISCONNECT (valid MQTT 5), so apps see "normal disconnection" for a takeover or shutdown (found by tests/e2e) | Writer B: add a short Reason String to server DISCONNECTs when it fits the client's Maximum Packet Size |
+| MSRV 1.88 not verified in CI | Writer B: a `cargo +1.88 check --workspace` CI job |
+| Step 0 review notes | Writer B: PUBLISH check after topic-alias resolution; optionally refuse a Will whose topic isn't authorised at CONNECT (`0x87`). Writer A: `+` never matches a `$` first level |
 | Minor 8: per-IP limit per address; IPv6 /64 spreading | Writer B: count per /64 for IPv6 |
 | Minor 6: `max_session_expiry` / `wills.max_delay` accept `u32::MAX` | Writer B: upper bounds in config |
 

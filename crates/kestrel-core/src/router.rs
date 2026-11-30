@@ -124,8 +124,9 @@ pub struct RouterClosed;
 ///
 /// Phase 6 contract (ADR-059): `NotAuthorized` is returned by the router
 /// (Writer A) when the client id's stored session or live connection
-/// belongs to a different principal (a takeover or resume by another user,
-/// ADR-039). The connection (Writer B) answers CONNACK `0x87`.
+/// belongs to a different principal (`!same_user`), **whatever Clean Start
+/// says**: another user can't resume, take over or wipe it (ADR-039). The
+/// connection (Writer B) answers CONNACK `0x87`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectError {
     /// The router has stopped (broker shutting down): CONNACK `0x88`.

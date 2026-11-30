@@ -100,8 +100,7 @@ How the packages will be built and published: [release plan](docs/12-release-pla
 
 ### Build from source
 
-Requirements: [Rust](https://rustup.rs) (stable; the repository pins the
-version it needs) and `git`.
+Requirements: [Rust](https://rustup.rs) 1.88 or newer (stable) and `git`.
 
 ```sh
 git clone https://github.com/mtilocca/kestrel-mqtt.git
