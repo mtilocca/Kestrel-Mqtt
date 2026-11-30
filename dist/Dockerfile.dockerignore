@@ -1,0 +1,17 @@
+# Docker build context filter for dist/Dockerfile. BuildKit reads
+# <Dockerfile>.dockerignore next to the Dockerfile, so this applies to
+# `docker build -f dist/Dockerfile .` without a root .dockerignore.
+
+# Build output and VCS data: large, and not needed to build.
+target/
+fuzz/target/
+.git/
+.github/
+.claude/
+# rust-toolchain.toml asks rustup for extra components and the
+# thumbv7em target (no_std checks): not needed in the image's toolchain.
+rust-toolchain.toml
+# Local files that must never end up in an image.
+**/*.pem
+**/*.key
+.env

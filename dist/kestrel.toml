@@ -1,0 +1,165 @@
+# Kestrel broker configuration: every key, with its default value.
+#
+# Install as /etc/kestrel/kestrel.toml (the default path), or pass
+# `kestrel broker --config FILE` / set KESTREL_CONFIG=FILE.
+# Every key is optional: a missing key keeps its default, an empty file is
+# valid. Unknown keys are errors (a typo must not be silently ignored).
+#
+# Check a file before (re)starting:  kestrel broker check-config -c FILE
+#   - prints the effective configuration and the memory budget total;
+#   - exits 2 with FILE:LINE:COLUMN on any error.
+#
+# Units:
+#   sizes      bytes, or "512B", "64KiB", "32MiB", "1GiB" (binary units only)
+#   durations  seconds, or "250ms", "10s", "5m", "2h", "1d"
+#
+# Precedence: command-line flags > KESTREL_* environment > this file > defaults.
+#   KESTREL_CONFIG           this file's path
+#   KESTREL_BIND             listener.bind
+#   KESTREL_LOG              log.level
+#   KESTREL_LOG_FORMAT       log.format
+#   KESTREL_WORKER_THREADS   runtime.worker_threads
+#   KESTREL_MAX_CONNECTIONS  limits.max_connections
+#
+# Values that would make memory unbounded (a 0 budget, no keep-alive cap,
+# a packet size above MQTT's 256 MiB limit) are refused, not accepted as
+# "unlimited".
+
+[listener]
+# Address and port to listen on (plain TCP; TLS arrives in Phase 6).
+# "0.0.0.0:1884" listens on every interface. 1884, not 1883, so Kestrel can
+# run next to an existing Mosquitto.
+#bind = "127.0.0.1:1884"
+
+[limits]
+# Most simultaneous client connections. 1..=100000.
+#max_connections = 1000
+# Most simultaneous connections from one IP address, so one host can't take
+# every slot. 1..=max_connections; set it equal to max_connections to turn
+# the per-IP limit off (e.g. behind a NAT or proxy that hides client IPs).
+#max_connections_per_ip = 32
+# Most connections between TCP accept and CONNACK at once. 1..=10000.
+#max_handshaking = 100
+# A client must send CONNECT within this. 1s..=300s.
+#connect_timeout = "10s"
+# Largest MQTT packet accepted (also announced to clients in CONNACK).
+# 1KiB..=268435455 (MQTT's maximum).
+#max_packet_size = "256KiB"
+# Packets up to this size are read without touching the shared large-packet
+# budget. 1KiB..=max_packet_size.
+#small_packet_limit = "16KiB"
+# Receive Maximum announced to clients: their unacknowledged QoS 1/2
+# PUBLISHes towards us. 1..=65535.
+#receive_maximum = 32
+# Our unacknowledged QoS 1/2 PUBLISHes towards one client (the client's own
+# Receive Maximum lowers it further). 1..=65535.
+#max_outbound_inflight = 32
+# Bytes of unacknowledged QoS 1/2 messages towards one client. 1KiB..=256MiB.
+#max_inflight_bytes = "1MiB"
+# Longest keep-alive a client may ask for; longer requests are lowered (the
+# CONNACK tells the client). 1s..=65535s. No "unlimited": a vanished client
+# must free its slot.
+#max_keep_alive = "600s"
+# Shortest keep-alive accepted; 0 = no minimum. 0..=max_keep_alive.
+#min_keep_alive = "0s"
+# Longest client id. 23..=65535 (MQTT requires at least 23).
+#max_client_id_len = 256
+# Most user properties in one packet. 0..=1024.
+#max_user_properties = 32
+# Most topic filters in one SUBSCRIBE/UNSUBSCRIBE. 1..=1024.
+#max_topic_filters = 32
+# Longest topic name or filter, in bytes. 1..=65535.
+#max_topic_len = 1024
+# Most levels ("a/b/c" has 3) in a topic or filter. 1..=128.
+#max_topic_levels = 16
+# Most subscriptions one client holds. 1..=100000.
+#max_subscriptions_per_client = 100
+# Topic aliases a client may use towards us; 0 = none. 0..=1024.
+#topic_alias_maximum = 16
+# A large packet must arrive completely within this. 1s..=600s.
+#large_packet_timeout = "30s"
+# A write to a client must complete within this. 1s..=600s.
+#write_timeout = "10s"
+# A client whose outbox stays full this long is disconnected. 1s..=600s.
+#slow_client_timeout = "5s"
+# A client that acknowledges nothing for this long while QoS 1/2 messages
+# wait is disconnected (its session keeps them). 1s..=3600s.
+#inflight_stall_timeout = "60s"
+
+[memory]
+# Broker-wide budgets: shared by all clients, so many clients together can't
+# exceed them. Each 64KiB..=4GiB; 0 is refused. With the defaults, all
+# budgets plus the estimates below add up to ~183 MiB (ADR-054), which fits
+# a 256 MB device; `kestrel broker check-config` prints the total.
+# Partially received large packets (above limits.small_packet_limit).
+#large_packet_budget = "32MiB"
+# Large packets being written to clients.
+#large_write_budget = "12MiB"
+# Unacknowledged QoS 1/2 messages towards all clients.
+#inflight_budget = "12MiB"
+# Messages waiting in connected clients' outboxes.
+#outbox_budget = "12MiB"
+# Messages queued for disconnected persistent sessions.
+#session_queue_budget = "12MiB"
+# Subscription tables (filters, options).
+#subscription_budget = "44MiB"
+# Incoming QoS 1/2 PUBLISHes being routed.
+#in_flight_publish_budget = "8MiB"
+# At startup, warn if the budgets above + retained.max_bytes +
+# wills.max_pending x limits.small_packet_limit + max_connections x ~40 KiB
+# add up to more than this (the total is always logged). Sized for a
+# 256 MB device; raise it on bigger ones. 16MiB..=64GiB.
+#memory_target = "192MiB"
+
+[outbox]
+# Per connected client: messages and bytes waiting to be written.
+# max_messages 1..=100000; max_bytes 4KiB..=1GiB.
+#max_messages = 1000
+#max_bytes = "1MiB"
+
+[sessions]
+# Most stored sessions of disconnected clients; 0 = none kept. 0..=1000000.
+#max_persistent = 2000
+# Longest Session Expiry Interval granted; longer requests are lowered.
+# 0s..=4294967295s ("0s" = sessions end with the connection).
+#max_session_expiry = "1d"
+# Per stored session: queued messages and bytes.
+# queue_max_messages 1..=100000; queue_max_bytes 4KiB..=1GiB.
+#queue_max_messages = 1000
+#queue_max_bytes = "1MiB"
+
+[retained]
+# Retained messages kept; 0 = retained messages refused. 0..=1000000.
+#max_messages = 10000
+# Their total size. 0..=4GiB.
+#max_bytes = "8MiB"
+# Most retained messages scanned for one SUBSCRIBE. 1..=1000000.
+#max_scan = 20000
+
+[wills]
+# Wills waiting for their Will Delay Interval. Each is at most one
+# pre-CONNACK packet (limits.small_packet_limit), counted in the memory
+# total. Past the limit, a Will is published at once instead of waiting.
+# 1..=1000000.
+#max_pending = 256
+# Longest Will Delay Interval honoured; longer ones are shortened.
+#max_delay = "1d"
+
+[log]
+# error | warn | info | debug | trace. Also KESTREL_LOG, --log-level, -v.
+#level = "info"
+# text (one line per event; colours only on a terminal) | json (one object
+# per line, for log shippers). Logs always go to stderr; journald / Docker
+# collect them. Payloads and passwords are never logged.
+#format = "text"
+
+[runtime]
+# Async worker threads: 0 = one per CPU core, 1 = single-threaded (small
+# single-core devices). 0..=1024.
+#worker_threads = 0
+# On SIGTERM/SIGINT: how long connections get to close (each client gets
+# DISCONNECT 0x8B Server shutting down) before the broker exits anyway.
+# A second signal exits at once. 0s..=300s.
+#shutdown_grace = "5s"
+# Router command queue length (back-pressure point). 1..=1000000.
+#command_capacity = 1024

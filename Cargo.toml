@@ -7,7 +7,7 @@ version = "0.0.0"
 edition = "2024"
 license = "Apache-2.0 OR MIT"
 rust-version = "1.85"
-repository = "https://github.com/OWNER/kestrel" # TODO: set real URL
+repository = "https://github.com/mtilocca/kestrel-mqtt"
 authors = ["Kestrel contributors"]
 
 # Shared dependency versions. Crates opt in with `name.workspace = true`.
