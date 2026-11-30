@@ -871,6 +871,31 @@ mark as *Superseded* instead.
 
 ---
 
+### ADR-045 — First public release after Phase 6
+- **Context:** the broker has no TLS or authentication until Phase 6. A
+  public preview after Phase 5 was considered (docs/12-release-plan.md §7).
+- **Decision:** no public release before Phase 6. Phases 5–6 build the
+  artifacts (tarballs, Docker image) in CI without publishing them; **0.1.0**
+  is the first public release, after Phase 6, with tarballs, Docker image,
+  `.deb`, and the getting-started, configuration and security guides.
+- **Consequences:** the first thing users can download is safe to expose on
+  a network. The release plan's timeline follows this (§7).
+
+### ADR-046 — SDK: a client SDK for embedded systems only
+- **Context:** an SDK "for other languages" could mean bindings for PC
+  languages (Python, Node, Go), an embeddable broker, or a client for
+  microcontrollers. PC languages already have good MQTT 5 clients that work
+  with Kestrel.
+- **Decision:** the Kestrel SDK is a **client SDK for embedded systems**
+  (ESP32, STM32): the `no_std` client core (ADR-015) with Rust adapters
+  (`embassy-net`, `esp-idf`) and a C API (static library + `cbindgen`
+  header). No bindings for PC languages, no embeddable broker.
+- **Consequences:** the SDK reuses the fuzzed codec; TLS comes from the
+  platform (mbedTLS, `embedded-tls`). Order: Rust core (Phase 5) → ESP32
+  example → C API → STM32 example (docs/12-release-plan.md §5).
+
+---
+
 ## Open questions (to answer when we reach the phase)
 
 These are **deliberately not assumed**. I'll ask you about each when we get there.
@@ -888,3 +913,7 @@ These are **deliberately not assumed**. I'll ask you about each when we get ther
 | Q9 | Is there a **real product / device** this will ship in (affects CRA classification, support period)? | Phase 8 | |
 | Q10 | Should the broker support **bridging** to an upstream cloud broker (edge → cloud)? | Phase 7+ | Very common on gateways. |
 | Q11 | Logging target on device: journald, syslog, file with rotation, or stdout only? | Phase 5 | |
+| Q12 | **Project name and repository URL**: `OWNER/kestrel` is a placeholder (Cargo.toml, README, SECURITY.md). Is "Kestrel" free on crates.io, Docker Hub, trademarks? | before Phase 6 | Check now: cheap to change today. |
+| Q15 | **Registries**: GitHub Container Registry only, or also Docker Hub? APT repository self-hosted or a service? | Phase 6 / 1.0 | GHCR first; APT repo at 1.0 (docs/12 §8). |
+| Q16 | **Minimum supported Rust version** for building from source and for the SDK crates | Phase 6 | Latest stable − 2. |
+| Q17 | **First SDK boards**: which ESP32 variant (S3? RISC-V C3?) and which STM32 family? | Phase 5 (core) / after 0.1.0 (examples) | The boards you actually ship. |

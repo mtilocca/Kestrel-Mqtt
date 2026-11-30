@@ -19,7 +19,7 @@ deny:
 NOSTD_TARGET := thumbv7em-none-eabihf
 nostd:
 	rustup target add $(NOSTD_TARGET)
-	cargo build -p kestrel-codec -p kestrel-topic --target $(NOSTD_TARGET)
+	cargo build -p kestrel-codec -p kestrel-topic -p kestrel-client --target $(NOSTD_TARGET)
 
 check: lint test nostd
 

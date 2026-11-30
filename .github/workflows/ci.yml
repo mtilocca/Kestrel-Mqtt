@@ -40,7 +40,7 @@ jobs:
         with:
           targets: thumbv7em-none-eabihf
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build -p kestrel-codec -p kestrel-topic --target thumbv7em-none-eabihf
+      - run: cargo build -p kestrel-codec -p kestrel-topic -p kestrel-client --target thumbv7em-none-eabihf
 
   deny:
     runs-on: ubuntu-latest

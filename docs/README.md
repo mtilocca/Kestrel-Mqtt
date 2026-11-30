@@ -33,6 +33,7 @@ secure by default".
 | 10 | [Phase 3 plan](10-phase-3-plan.md) | Router and QoS 0 pub/sub: design, interface contract, how two writer agents split the work, memory budget |
 | 11 | [Phase 4 plan](11-phase-4-plan.md) | Sessions, QoS 1/2 delivery, MQTT 5 features: exit criteria (Paho suite), memory budget, work split |
 | 12 | [Release plan](12-release-plan.md) | Binaries, Docker image, `.deb` package, SDKs for other languages, user guide, release timeline and open questions |
+| 13 | [Phase 5 plan](13-phase-5-plan.md) | `kestrel` CLI, config file, logging (Q11: stderr), graceful shutdown, `kestrel-client` (embedded SDK core): exit criteria and work split |
 | — | [Diagrams](diagrams/README.md) | All Mermaid diagrams: architecture, topic, codec, connections, router |
 
 ## How to use this handbook
