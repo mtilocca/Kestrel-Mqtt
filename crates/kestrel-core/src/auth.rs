@@ -38,9 +38,10 @@ pub enum AuthMethod {
 /// [`Message`](crate::Message), stored session and subscription, so the
 /// router can re-check permissions at delivery time (ADR-044).
 ///
-/// Two principals are equal when both the username and the method match.
-/// The client id is *not* part of the identity: a user may connect with
-/// several client ids. It's carried for `%c` substitution in ACL patterns.
+/// The *identity* is the username and the method: use [`same_user`](Self::same_user)
+/// to compare users (session ownership). `==` compares all fields,
+/// client id included. A user may connect with several client ids; the
+/// client id is carried for `%c` substitution in ACL patterns.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Principal {
     /// The user name the ACL rules are written for; `None` = anonymous.

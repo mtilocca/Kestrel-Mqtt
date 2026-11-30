@@ -11,8 +11,8 @@
 //! [[acl.role]]
 //! name = "sensor"
 //! rules = [
-//!   { allow = "write", topic = "devices/%c/telemetry/#" },
-//!   { allow = "read",  topic = "devices/%c/cmd/#" },
+//!   { allow = "write", topic = "devices/%u/telemetry/#" },
+//!   { allow = "read",  topic = "devices/%u/cmd/#" },
 //! ]
 //! [[acl.user]]
 //! name = "gw-admin"
@@ -38,17 +38,29 @@ pub enum Permission {
 
 /// One rule: a permission on a topic pattern. The pattern uses MQTT
 /// wildcards (`+`, `#`) and the substitutions `%u` (username) and `%c`
-/// (client id); a substitution is never itself treated as a wildcard.
+/// (client id).
+///
+/// Substitution rules (ADR-059): a rule with `%u` / `%c` **doesn't match**
+/// when the value is empty, contains `/`, `+` or `#`, or starts with `$`;
+/// a substituted value is never a wildcard. `+` and `#` never match a
+/// first level starting with `$`. With passwords the client picks its
+/// client id, so prefer `%u`; `%c` isolates devices only with
+/// `require_identity_matches_client_id` or one user per device.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rule {
     /// What the rule grants or denies.
     pub permission: Permission,
-    /// Topic pattern, e.g. `devices/%c/telemetry/#`.
+    /// Topic pattern, e.g. `devices/%u/telemetry/#`.
     pub pattern: String,
 }
 
 /// A named set of rules. The role [`ADMIN_ROLE`] is built in and allows
-/// everything, `$`-topics included; a config may not redefine it.
+/// everything, `$`-topics included; a config may not redefine it, and it
+/// may not be in [`AclRules::anonymous_roles`].
+///
+/// No username is special (ADR-059): a user named `admin` gets nothing
+/// unless a [`UserRoles`] entry gives it the `admin` role. With development
+/// credentials, Writer B adds that entry for the generated user.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Role {
     /// Role name, referenced by [`UserRoles::roles`].

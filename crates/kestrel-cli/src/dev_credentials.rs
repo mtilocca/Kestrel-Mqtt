@@ -34,7 +34,8 @@ pub const ADMIN_PASSWORD: &str = "admin-password";
 pub const ADMIN_USER: &str = "admin";
 
 /// The state directory when the config doesn't set `state_dir`:
-/// `$KESTREL_STATE_DIR`, else `/var/lib/kestrel` if it exists, else
+/// `$KESTREL_STATE_DIR`, else systemd's `$STATE_DIRECTORY` (set by
+/// `StateDirectory=` in the unit), else `/var/lib/kestrel` if it exists, else
 /// `$XDG_STATE_HOME/kestrel`, else `~/.local/state/kestrel`. `None` if
 /// none can be determined (no `HOME`).
 ///
@@ -44,6 +45,11 @@ pub const ADMIN_USER: &str = "admin";
 pub fn default_state_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     if let Some(dir) = env("KESTREL_STATE_DIR").filter(|d| !d.is_empty()) {
         return Some(PathBuf::from(dir));
+    }
+    // systemd may list several directories separated by ':'; ours is first.
+    if let Some(dirs) = env("STATE_DIRECTORY").filter(|d| !d.is_empty()) {
+        let first = dirs.split(':').next().unwrap_or_default();
+        return Some(PathBuf::from(first));
     }
     let system = Path::new("/var/lib/kestrel");
     if system.is_dir() {
@@ -64,6 +70,16 @@ mod tests {
     fn explicit_state_dir_wins() {
         let env = |name: &str| (name == "KESTREL_STATE_DIR").then(|| "/tmp/k".to_owned());
         assert_eq!(default_state_dir(&env), Some(PathBuf::from("/tmp/k")));
+    }
+
+    #[test]
+    fn systemd_state_directory_next() {
+        let env =
+            |name: &str| (name == "STATE_DIRECTORY").then(|| "/var/lib/kestrel:/x".to_owned());
+        assert_eq!(
+            default_state_dir(&env),
+            Some(PathBuf::from("/var/lib/kestrel"))
+        );
     }
 
     #[test]

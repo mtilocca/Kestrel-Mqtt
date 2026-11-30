@@ -12,3 +12,18 @@
 .vscode/
 # Claude Code agent worktrees (temporary copies of the repo)
 /.claude/worktrees/
+# Claude Code per-user settings (may hold local permissions)
+/.claude/settings.local.json
+
+# Python (end-to-end tests in tests/e2e and helper scripts)
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local archives and secrets that must never be committed
+*.zip
+*.pem
+*.key
+!tests/**/fixtures/**/*.pem

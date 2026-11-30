@@ -83,8 +83,8 @@ we assume a **hostile local network**.
 [[acl.role]]
 name = "sensor"
 rules = [
-  { allow = "write", topic = "devices/%c/telemetry/#" },
-  { allow = "read",  topic = "devices/%c/cmd/#" },
+  { allow = "write", topic = "devices/%u/telemetry/#" },
+  { allow = "read",  topic = "devices/%u/cmd/#" },
 ]
 
 [[acl.role]]

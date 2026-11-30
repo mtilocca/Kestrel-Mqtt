@@ -1146,7 +1146,7 @@ mark as *Superseded* instead.
 ### ADR-056 — TLS crypto provider: `ring` (answers Q3)
 - **Context:** rustls needs a crypto provider. `aws-lc-rs` is its default
   and FIPS 140-3 capable, but cross-compiling it for armv7/aarch64 musl
-  needs cmake and a C toolchain, and it is larger. No deployment needs FIPS.
+  needs cmake (and Go/NASM on some targets) on top of a C cross-compiler, and it is larger. `ring` still needs the C cross-compiler (`cc`), nothing else. No deployment needs FIPS.
 - **Decision:** `ring`, everywhere (broker, `kestrel` tools, client
   adapter, `rcgen`). Every rustls-family crate is declared with
   `default-features = false` so aws-lc-rs never enters the tree. TLS 1.3
@@ -1180,8 +1180,10 @@ mark as *Superseded* instead.
     = true` (WARN at startup).
   - If no `tls.cert_file` / `tls.key_file` are configured, Kestrel uses
     **development credentials** in its state directory (`state_dir`,
-    default `/var/lib/kestrel` when writable, else
-    `$XDG_STATE_HOME/kestrel` or `~/.local/state/kestrel`), creating them
+    default `$KESTREL_STATE_DIR`, then systemd's `$STATE_DIRECTORY`, then
+    `/var/lib/kestrel` if it exists, else `$XDG_STATE_HOME/kestrel` or
+    `~/.local/state/kestrel`; if the broker can't write there it stops
+    with a clear error, no silent fallback), creating them
     on the first run: a dev CA (`dev-ca.pem`), a server certificate for
     `localhost`, `127.0.0.1`, `::1` signed by it (1 year), a password file
     with user **`admin`** (role `admin`) and a random 24-character password
@@ -1195,7 +1197,13 @@ mark as *Superseded* instead.
     (`--cafile`, `-u`, `-P` override), so the quick start stays three
     commands.
   - Key files must not be group/world readable (refused at startup, docs/04
-    §2); the dev files are created 0600 (`dev-ca.pem` 0644).
+    §2). The state directory is created 0700; dev files are created with
+    their final mode at open (`create_new`, no symlink following, never
+    chmod afterwards): keys and `admin-password` 0600, certificates 0644.
+    The dev CA is name-constrained to `localhost`/loopback addresses, so
+    its key can't sign certificates for real hosts. The tools refuse an
+    `admin-password` file that is group/world readable or owned by another
+    user.
 - **Consequences:** a fresh install is never plain-text or anonymous; the
   quick start works; production configs set real certificates and a real
   password file. The Docker image keeps its state in a `/var/lib/kestrel`
@@ -1218,11 +1226,40 @@ mark as *Superseded* instead.
     SUBSCRIBE (`SubscribeOutcome::NotAuthorized` → SUBACK `0x87`) and
     every delivery (dropped silently, counted).
   - `SessionRequest::principal` carries the identity to the router (the
-    struct is no longer `Copy`). The router refuses a resume or takeover by
-    another principal with `ConnectError::NotAuthorized` → CONNACK `0x87`.
+    struct is no longer `Copy`). **Session ownership:** any CONNECT for a
+    client id whose live connection *or* stored session belongs to another
+    principal (`!same_user`) is refused with `ConnectError::NotAuthorized`
+    → CONNACK `0x87`, **whatever Clean Start says**: another user can
+    neither resume, take over, nor wipe (Clean Start 1) a session. All
+    anonymous principals count as one user; acceptable only because
+    anonymous access needs `allow_insecure_anonymous`.
+  - The principal is recorded on `StoredSession` (owner) and on
+    subscriptions, **not on `Message`** (review of step 0): PUBLISH is
+    checked in the connection, a Will against its session's owner, and a
+    delivery against the subscriber. This keeps `Message` literals in
+    Writer B's crate unchanged (amends ADR-044's "recorded on `Message`").
+  - **No username is special.** The ACL engine never grants anything
+    because a username is `admin`; only `UserRoles` entries give roles.
+    With development credentials (ADR-058), Writer B adds
+    `UserRoles { username: "admin", roles: ["admin"] }` to the rules;
+    otherwise the operator's `[acl]` decides. `Acl::compile` refuses the
+    `admin` role in `anonymous_roles`.
+  - **Substitutions are safe:** a rule with `%u` / `%c` doesn't match when
+    the substituted value is empty, contains `/`, `+` or `#`, or starts
+    with `$` (so `devices/%c/#` with client id `a` can't cover `a/b`).
+    With passwords the client chooses its client id, so `%c` isolates
+    devices only with `require_identity_matches_client_id` or one user
+    per device; examples use `%u`.
+  - Pattern `+` and `#` never match a first level starting with `$`
+    (spec 4.7.2), in rules as in subscriptions.
   - A reload (SIGHUP) swaps the ACL inside the authorizer (`arc-swap`), so
     both checks change at once and stored messages are re-checked at
     delivery.
+  - The library defaults (`AllowAll` in `spawn_router` and
+    `ConnectionConfig::default()`) are fail-open for tests; `kestrel broker`
+    must always wire a `SharedAcl`, logs which authorizer it uses at
+    startup, and a test through the real binary proves an unlisted user is
+    denied.
 
 ---
 
