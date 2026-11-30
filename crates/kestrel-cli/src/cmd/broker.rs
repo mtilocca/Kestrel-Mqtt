@@ -129,13 +129,13 @@ fn check_config(settings: &Settings) -> ExitCode {
     for (name, bytes) in &memory.parts {
         println!("#   {name:<26} {}", human(*bytes));
     }
-    if let Some(target) = settings.memory_target {
-        if memory.total > target {
-            println!(
-                "# WARNING: more than memory.memory_target ({})",
-                Size(target)
-            );
-        }
+    if let Some(target) = settings.memory_target
+        && memory.total > target
+    {
+        println!(
+            "# WARNING: more than memory.memory_target ({})",
+            Size(target)
+        );
     }
     println!("# environment overrides (CLI flags > env > file > defaults):");
     for (name, meaning) in config::ENV_VARS {
@@ -196,14 +196,14 @@ async fn serve(settings: Settings) -> ExitCode {
         connections = config.max_connections,
         "memory budgets (upper bound; `kestrel broker check-config` lists them)"
     );
-    if let Some(target) = settings.memory_target {
-        if memory.total > target {
-            warn!(
-                total = %human(memory.total),
-                memory_target = %Size(target),
-                "memory budgets add up to more than memory.memory_target; lower some [memory] budgets or limits.max_connections"
-            );
-        }
+    if let Some(target) = settings.memory_target
+        && memory.total > target
+    {
+        warn!(
+            total = %human(memory.total),
+            memory_target = %Size(target),
+            "memory budgets add up to more than memory.memory_target; lower some [memory] budgets or limits.max_connections"
+        );
     }
 
     // Signal handlers are installed *before* we start serving, so a SIGTERM

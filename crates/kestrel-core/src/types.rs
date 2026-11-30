@@ -11,6 +11,7 @@ use kestrel_codec::{PacketId, QoS, SubscriptionOptions};
 use kestrel_topic::{TopicFilter, TopicName};
 use tokio::time::Instant;
 
+use crate::auth::Principal;
 use crate::outbox::OutboxReceiver;
 
 /// A client identifier. `Arc<str>`: cloning copies a pointer, not the string,
@@ -154,6 +155,9 @@ pub enum SubscribeOutcome {
     Granted(QoS),
     /// Per-client subscription limit reached (SUBACK `0x97` Quota exceeded).
     QuotaExceeded,
+    /// The ACL doesn't allow this filter (SUBACK `0x87` Not authorized).
+    /// Phase 6 contract (ADR-059): returned by the router (Writer A).
+    NotAuthorized,
     /// `$share/...` filter not supported (SUBACK `0x9E`). Since Phase 4 the
     /// router supports shared subscriptions and no longer returns this; the
     /// variant stays for compatibility.
@@ -190,7 +194,10 @@ pub enum Outbound {
 
 /// What a connecting client asks for (from CONNECT), after the connection
 /// has applied its limits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Phase 6 (ADR-059): no longer `Copy`, because it carries the
+/// authenticated [`Principal`] (two `Arc`s); use `.clone()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionRequest {
     /// CONNECT Clean Start: discard any stored session first.
     pub clean_start: bool,
@@ -198,14 +205,19 @@ pub struct SessionRequest {
     /// session ends with the connection; `u32::MAX` = never, capped by the
     /// router's config).
     pub expiry_secs: u32,
+    /// Who the client authenticated as (Phase 6, Writer B fills it in).
+    /// The router records it as the session's owner and on everything the
+    /// connection publishes and subscribes (ADR-044).
+    pub principal: Principal,
 }
 
 impl Default for SessionRequest {
-    /// Clean start, no session kept: the Phase 3 behaviour.
+    /// Clean start, no session kept, anonymous: the Phase 3 behaviour.
     fn default() -> Self {
         Self {
             clean_start: true,
             expiry_secs: 0,
+            principal: Principal::default(),
         }
     }
 }

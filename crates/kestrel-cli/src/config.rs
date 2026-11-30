@@ -124,9 +124,9 @@ impl fmt::Display for Size {
         let n = self.0;
         match n {
             0 => write!(f, "0"),
-            _ if n % GIB == 0 => write!(f, "{}GiB", n / GIB),
-            _ if n % MIB == 0 => write!(f, "{}MiB", n / MIB),
-            _ if n % KIB == 0 => write!(f, "{}KiB", n / KIB),
+            _ if n.is_multiple_of(GIB) => write!(f, "{}GiB", n / GIB),
+            _ if n.is_multiple_of(MIB) => write!(f, "{}MiB", n / MIB),
+            _ if n.is_multiple_of(KIB) => write!(f, "{}KiB", n / KIB),
             _ => write!(f, "{n}B"),
         }
     }
@@ -154,9 +154,9 @@ impl fmt::Display for Dur {
         let s = d.as_secs();
         match s {
             0 => write!(f, "0s"),
-            _ if s % 86_400 == 0 => write!(f, "{}d", s / 86_400),
-            _ if s % 3600 == 0 => write!(f, "{}h", s / 3600),
-            _ if s % 60 == 0 => write!(f, "{}m", s / 60),
+            _ if s.is_multiple_of(86_400) => write!(f, "{}d", s / 86_400),
+            _ if s.is_multiple_of(3600) => write!(f, "{}h", s / 3600),
+            _ if s.is_multiple_of(60) => write!(f, "{}m", s / 60),
             _ => write!(f, "{s}s"),
         }
     }

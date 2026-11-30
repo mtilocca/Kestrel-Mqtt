@@ -50,7 +50,11 @@ mark as *Superseded* instead.
 - **Consequences:** Cargo features allow stripping `bench` from production
   images to save flash.
 
-### ADR-007 — Solo, open source, dual licensed Apache-2.0 OR MIT
+### ADR-007 — Solo, open source, licensed Apache-2.0
+- **Changed 2026-11-30:** originally dual Apache-2.0 OR MIT; now
+  **Apache-2.0 only** (decided by the user). Apache-2.0 includes an explicit
+  patent grant, which matters for a broker shipped inside commercial
+  devices. Dependencies may still be MIT, BSD, ISC… (`deny.toml`).
 - **Consequences:** Public repo, `SECURITY.md`, `cargo-deny` license policy,
   conventional commits. Note: under the EU CRA, free open-source software that
   is **not monetised** is generally out of scope — but we design for CRA
@@ -1139,6 +1143,87 @@ mark as *Superseded* instead.
     Size is dropped with `PublishFailed { reason_code: Some(PacketTooLarge) }`;
     the client stays connected and sends the remaining held messages.
 
+### ADR-056 — TLS crypto provider: `ring` (answers Q3)
+- **Context:** rustls needs a crypto provider. `aws-lc-rs` is its default
+  and FIPS 140-3 capable, but cross-compiling it for armv7/aarch64 musl
+  needs cmake and a C toolchain, and it is larger. No deployment needs FIPS.
+- **Decision:** `ring`, everywhere (broker, `kestrel` tools, client
+  adapter, `rcgen`). Every rustls-family crate is declared with
+  `default-features = false` so aws-lc-rs never enters the tree. TLS 1.3
+  and 1.2 only, rustls' default (strong) cipher suites, ALPN `mqtt`.
+- **Consequences:** simple cross builds; no FIPS mode. Switching later is a
+  feature flag on the same crates, if a customer needs FIPS.
+- **Also:** MSRV raised from 1.85 to **1.88** (partly answers Q16): the fix
+  for RUSTSEC-2026-0009 (`time` ≥ 0.3.47, pulled in by `x509-parser` and
+  `rcgen`) needs it. Policy: raise the MSRV only when a dependency or a
+  security fix requires it, and say so in the changelog.
+
+### ADR-057 — Certificate revocation: CRL files (answers Q4)
+- **Context:** gateways often can't reach an OCSP responder; short-lived
+  certificates alone leave a stolen certificate valid until it expires.
+- **Decision:** `tls.crl_files`: PEM/DER CRLs given to rustls'
+  `WebPkiClientVerifier`, checked for every client certificate, reloaded on
+  SIGHUP with the certificates. An unreadable or expired CRL at startup is a
+  configuration error; at reload the old CRL stays and an ERROR is logged.
+  OCSP stays out of scope (post-1.0).
+
+### ADR-058 — Secure by default: TLS + authentication even with no config; first-run development credentials
+- **Context:** docs/04 §1 requires no plain TCP and no anonymous access by
+  default. A broker that refuses to start without certificates breaks the
+  three-command quick start. Decided with the user (2026-11-30): require
+  TLS + authentication always, and generate development credentials on the
+  first run.
+- **Decision:**
+  - Default listener: **TLS on 127.0.0.1:8883**. Plain TCP only with an
+    explicit `[listener.plain]` section and `allow_insecure_plain = true`
+    (WARN at startup). Anonymous access only with `auth.allow_insecure_anonymous
+    = true` (WARN at startup).
+  - If no `tls.cert_file` / `tls.key_file` are configured, Kestrel uses
+    **development credentials** in its state directory (`state_dir`,
+    default `/var/lib/kestrel` when writable, else
+    `$XDG_STATE_HOME/kestrel` or `~/.local/state/kestrel`), creating them
+    on the first run: a dev CA (`dev-ca.pem`), a server certificate for
+    `localhost`, `127.0.0.1`, `::1` signed by it (1 year), a password file
+    with user **`admin`** (role `admin`) and a random 24-character password
+    stored in `admin-password` (mode 0600, never logged). The startup log
+    says where they are, with a WARN that they are for development.
+    Existing files are reused, never overwritten.
+  - With development credentials the listener stays on loopback unless the
+    operator also sets `allow_insecure_dev_credentials = true`.
+  - `kestrel pub` / `sub` / `health`, connecting to `localhost`, use the
+    dev CA and the admin credentials automatically if they can read them
+    (`--cafile`, `-u`, `-P` override), so the quick start stays three
+    commands.
+  - Key files must not be group/world readable (refused at startup, docs/04
+    §2); the dev files are created 0600 (`dev-ca.pem` 0644).
+- **Consequences:** a fresh install is never plain-text or anonymous; the
+  quick start works; production configs set real certificates and a real
+  password file. The Docker image keeps its state in a `/var/lib/kestrel`
+  volume.
+
+### ADR-059 — Phase 6 contract: principal, authorizer, refusals
+- **Context:** ADR-044 designed "one check, every path". Phase 6 splits
+  authentication (Writer B: connection and broker) from authorisation
+  (Writer A: router), so they need a shared contract.
+- **Decision (`kestrel-core::auth`):**
+  - `Principal { username: Option<Arc<str>>, method: AuthMethod, client_id }`,
+    cheap to clone; `same_user` compares username + method (not client id).
+  - `Authorizer::authorize(&Principal, Action, &str) -> bool` with
+    `Action::{Publish, Subscribe, Receive}`; deny by default; `AllowAll`
+    (everything except `$`-topics) for tests and the library default.
+  - One `Arc<dyn Authorizer>` is shared: the connection checks PUBLISH
+    before PUBACK/PUBREC (`0x87`, QoS 0 dropped silently) via
+    `ConnectionConfig::authorizer`; the router gets the same `Arc` through
+    `spawn_router_with_authorizer` and checks Wills (when published),
+    SUBSCRIBE (`SubscribeOutcome::NotAuthorized` → SUBACK `0x87`) and
+    every delivery (dropped silently, counted).
+  - `SessionRequest::principal` carries the identity to the router (the
+    struct is no longer `Copy`). The router refuses a resume or takeover by
+    another principal with `ConnectError::NotAuthorized` → CONNACK `0x87`.
+  - A reload (SIGHUP) swaps the ACL inside the authorizer (`arc-swap`), so
+    both checks change at once and stored messages are re-checked at
+    delivery.
+
 ---
 
 ## Open questions (to answer when we reach the phase)
@@ -1149,8 +1234,8 @@ These are **deliberately not assumed**. I'll ask you about each when we get ther
 |----|----------|-----------|-------|
 | Q1 | **musl or glibc** target builds? | Phase 8 | musl = fully static, simpler deploy; glibc = slightly faster allocator, matches Yocto images. Can do both. |
 | Q2 | **Admin API transport**: MQTT control topics (`$CONTROL/...`, Mosquitto dynsec style) vs. Unix domain socket vs. local HTTP? | Phase 7 | Recommendation: MQTT control topics — reuses auth/TLS/ACL, zero extra deps. |
-| Q3 | rustls **crypto provider**: `aws-lc-rs` (default, FIPS-capable, needs cmake + C toolchain to cross-compile) vs. `ring` (easier cross-compile)? | Phase 6 | Do you need FIPS 140-3 anywhere? |
-| Q4 | **Certificate revocation**: CRL files, OCSP, or short-lived certs only? | Phase 6 | Embedded fleets often have no OCSP reachability; CRL file reload is the pragmatic default. |
+| ~~Q3~~ | ~~rustls crypto provider~~ | — | **Closed:** `ring` (ADR-056). |
+| ~~Q4~~ | ~~Certificate revocation~~ | — | **Closed:** CRL files, reloaded on SIGHUP (ADR-057). |
 | Q5 | Do you need **MQTT over WebSockets** (browser dashboards)? | Phase 7+ | Adds `tokio-tungstenite`. |
 | Q6 | **Persistence backend**: `redb`, `fjall`, or a custom append-only log? Flash type (eMMC, SD, raw NAND/UBIFS)? | Phase 9 | Drives write-amplification strategy. |
 | Q7 | **DDS library**: `hdds`, `rustdds` or `dust_dds`? Does it support dynamic types in Rust, armv7, our `cargo deny` policy? Interop with ROS 2? | Phase 10.1 spike (can run earlier) | Scope decided in ADR-027 (MQTT ↔ DDS bridge); candidate `hdds`. See [08](08-future-protocols.md) §3. |
@@ -1160,5 +1245,5 @@ These are **deliberately not assumed**. I'll ask you about each when we get ther
 | ~~Q11~~ | ~~Logging target on device~~ | — | **Closed:** stderr only, text or JSON (ADR-051). |
 | Q12 | **Project name**: is "Kestrel" free on crates.io, Docker Hub, trademarks? (Repository URL decided: `github.com/mtilocca/kestrel-mqtt`.) | before Phase 6 | Check before the first release. |
 | Q15 | **Registries**: GitHub Container Registry only, or also Docker Hub? APT repository self-hosted or a service? | Phase 6 / 1.0 | GHCR first; APT repo at 1.0 (docs/12 §8). |
-| Q16 | **Minimum supported Rust version** for building from source and for the SDK crates | Phase 6 | Latest stable − 2. |
+| Q16 | **Minimum supported Rust version** for building from source and for the SDK crates | 0.1.0 | Now 1.88, raised only when a dependency or security fix needs it (ADR-056). Confirm the policy before 0.1.0. |
 | Q17 | **First SDK boards**: which ESP32 variant (S3? RISC-V C3?) and which STM32 family? | Phase 5 (core) / after 0.1.0 (examples) | The boards you actually ship. |
