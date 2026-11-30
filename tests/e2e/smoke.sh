@@ -9,7 +9,8 @@
 set -u
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 K="${KESTREL_BIN:-$REPO/target/release/kestrel}"
-WORK="$(mktemp -d -t kestrel-smoke)"
+# A template with a path works with both macOS and GNU (Linux) mktemp.
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/kestrel-smoke.XXXXXX")"
 PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
 ADDR="127.0.0.1:$PORT"
 BROKER_PID=""

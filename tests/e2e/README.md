@@ -28,6 +28,14 @@ The broker's config in these tests is the "safe" one in
 [`harness.py`](harness.py): local-only listener, tight limits, JSON logs.
 Phase 6 adds TLS and authentication to it.
 
+## In CI
+
+[`.github/workflows/e2e.yml`](../../.github/workflows/e2e.yml) runs smoke,
+integration and e2e plus `scripts/interop.sh` on every push to `main` and
+every pull request (Ubuntu, Mosquitto clients from apt). Nightly and on
+manual dispatch the scenario runs as a 5-minute soak. On failure the broker
+logs are uploaded as a workflow artifact. Unit tests run in `ci.yml`.
+
 ## Known client quirk
 
 Paho Python 2.1 reads a DISCONNECT's reason code only when the packet is

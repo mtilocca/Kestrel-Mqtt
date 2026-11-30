@@ -21,3 +21,4 @@ arc-swap = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["sync", "rt", "time", "macros", "test-util"] }
+proptest.workspace = true

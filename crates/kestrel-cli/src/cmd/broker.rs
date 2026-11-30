@@ -5,20 +5,27 @@
 //! (e.g. the port is taken), 2 = configuration error.
 //!
 //! ```text
-//!   load config ──► logging ──► runtime ──► bind ──► serve_until(token)
-//!                                                         ▲
-//!   SIGTERM / SIGINT ──► token.cancel() ──────────────────┘ graceful (ADR-052)
+//!   load config ──► logging ──► runtime ──► security (certificates, passwords,
+//!   ACL; dev credentials on the first run) ──► bind TLS (+ plain) ──► serve_listeners(token)
+//!                                                                          ▲
+//!   SIGTERM / SIGINT ──► token.cancel() ───────────────────────────────────┘ graceful (ADR-052)
 //!   second signal    ──► exit at once
+//!   SIGHUP           ──► reload certificates, CRLs, password file, ACL (ADR-067)
 //! ```
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
+
+use kestrel_broker::Listener;
+use kestrel_broker::tls::TlsServer;
 
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 use crate::config::{self, Format, Level, Settings, Size, human};
+use crate::security::{self, Mode, Security, SetupError};
 
 /// Exit code for configuration errors (sysexits-style "usage" code 2, so
 /// scripts can tell "fix your config" from "the broker crashed").
@@ -46,13 +53,13 @@ enum Action {
 /// Flags shared by every `kestrel broker` action. `global = true` lets them
 /// appear before or after the action: `kestrel broker -c x.toml run` and
 /// `kestrel broker run -c x.toml` both work.
-#[derive(Debug, clap::Args)]
+#[derive(Debug, Clone, clap::Args)]
 struct CommonArgs {
     /// Config file (default: `$KESTREL_CONFIG`, then
     /// `/etc/kestrel/kestrel.toml` if it exists, else built-in defaults).
     #[arg(long, short = 'c', global = true)]
     config: Option<PathBuf>,
-    /// Listen address, e.g. 0.0.0.0:1884 (overrides listener.bind).
+    /// TLS listen address, e.g. 0.0.0.0:8883 (overrides listener.bind).
     #[arg(long, global = true)]
     bind: Option<SocketAddr>,
     /// Log level: error, warn, info, debug, trace (overrides log.level).
@@ -85,7 +92,7 @@ pub fn run(args: BrokerArgs) -> ExitCode {
     };
     match args.action {
         Some(Action::CheckConfig) => check_config(&settings),
-        Some(Action::Run) | None => run_broker(settings),
+        Some(Action::Run) | None => run_broker(settings, args.common),
         Some(Action::Version) => ExitCode::SUCCESS, // handled above
     }
 }
@@ -114,14 +121,52 @@ fn print_version() {
     println!("target:   {}", env!("KESTREL_TARGET"));
     println!("profile:  {}", env!("KESTREL_PROFILE"));
     // No optional cargo features yet; this line lists what the build can do.
-    println!("features: mqtt5, tcp, qos0-2, sessions (in memory); no tls (Phase 6)");
+    println!(
+        "features: mqtt5, qos0-2, sessions (in memory), tls 1.2/1.3 (rustls + ring), \
+         mtls + crl, argon2id passwords, acl"
+    );
+}
+
+fn env_var(name: &str) -> Option<String> {
+    std::env::var(name).ok()
 }
 
 /// Prints the effective config (valid TOML) on stdout, the memory summary
-/// as comments. Exit 0: if we got here, the config is valid.
+/// as comments. Also checks the security setup without changing anything
+/// on disk (certificates, password file, ACL). Exit 0 = valid.
 fn check_config(settings: &Settings) -> ExitCode {
+    let prepared = match security::prepare(settings, &env_var, Mode::CheckOnly) {
+        Ok(prepared) => prepared,
+        Err(err) => {
+            eprintln!("kestrel: configuration error: {err}");
+            return ExitCode::from(EXIT_CONFIG);
+        }
+    };
+    let tls_note = if prepared.tls.cert_file.exists() {
+        if let Err(err) = TlsServer::new(&prepared.tls) {
+            eprintln!("kestrel: configuration error: {err}");
+            return ExitCode::from(EXIT_CONFIG);
+        }
+        format!("TLS certificate {}", prepared.tls.cert_file.display())
+    } else {
+        format!(
+            "development credentials will be generated at the first start in {}",
+            prepared
+                .tls
+                .cert_file
+                .parent()
+                .map_or_else(String::new, |d| d.display().to_string())
+        )
+    };
     let memory = settings.memory_summary();
     println!("# configuration OK (from {})", settings.source);
+    println!("# {tls_note}");
+    println!(
+        "# password users: {}, acl roles: {}, acl users: {}",
+        prepared.passwords.len(),
+        prepared.rules.roles.len(),
+        prepared.rules.users.len()
+    );
     println!(
         "# memory budgets add up to at most {}:",
         human(memory.total)
@@ -146,7 +191,7 @@ fn check_config(settings: &Settings) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn run_broker(settings: Settings) -> ExitCode {
+fn run_broker(settings: Settings, common: CommonArgs) -> ExitCode {
     crate::logging::init(settings.log);
 
     // `#[tokio::main]` would hide this; written out, you can see what an
@@ -159,7 +204,7 @@ fn run_broker(settings: Settings) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let code = runtime.block_on(serve(settings));
+    let code = runtime.block_on(serve(settings, common));
     // Tasks still running after the grace period are dropped here, not
     // waited for (the grace period already was the wait).
     runtime.shutdown_timeout(std::time::Duration::from_millis(100));
@@ -182,9 +227,60 @@ fn build_runtime(threads: usize) -> std::io::Result<tokio::runtime::Runtime> {
     builder.enable_all().build()
 }
 
-async fn serve(settings: Settings) -> ExitCode {
+/// Exit code for a failed security setup.
+fn setup_failed(err: &SetupError) -> ExitCode {
+    error!("{err}");
+    match err {
+        SetupError::Config(_) => ExitCode::from(EXIT_CONFIG),
+        SetupError::Runtime(_) => ExitCode::FAILURE,
+    }
+}
+
+/// The WARN lines every startup repeats while something insecure is on.
+fn warn_insecure(settings: &Settings, prepared: &security::Prepared) {
+    let s = &settings.security;
+    if let Some(dev) = &prepared.dev {
+        // Paths only: the password itself is never logged.
+        warn!(
+            state_dir = %dev.paths.dir.display(),
+            ca = %dev.paths.ca_cert.display(),
+            admin_password_file = %dev.paths.admin_password.display(),
+            created = ?dev.created,
+            "using DEVELOPMENT credentials (no tls.cert_file / tls.key_file configured): \
+             a local CA, a localhost certificate and user `admin`. Fine on your machine, \
+             not for production"
+        );
+    }
+    if s.allow_insecure_dev_credentials && prepared.dev.is_some() {
+        warn!(
+            "tls.allow_insecure_dev_credentials: development credentials on a non-loopback address"
+        );
+    }
+    if s.allow_insecure_anonymous {
+        warn!(
+            "auth.allow_insecure_anonymous: clients without credentials are let in (with the [acl] anonymous_roles)"
+        );
+    }
+    if let Some(plain) = s.plain_bind {
+        warn!(address = %plain, "listener.plain: MQTT without TLS; passwords and messages travel unencrypted");
+    }
+}
+
+async fn serve(settings: Settings, common: CommonArgs) -> ExitCode {
+    // Signal handlers are installed *first*, before the security setup (dev
+    // credentials and the dummy hash take a moment), so a SIGTERM arriving
+    // during startup isn't lost (it would kill the process).
+    let shutdown = CancellationToken::new();
+    let signals = match Signals::install() {
+        Ok(signals) => signals,
+        Err(err) => {
+            error!(%err, "could not install signal handlers");
+            return ExitCode::FAILURE;
+        }
+    };
+    tokio::spawn(signals.watch(shutdown.clone()));
+
     let memory = settings.memory_summary();
-    let config = settings.broker;
     info!(
         version = env!("CARGO_PKG_VERSION"),
         commit = env!("KESTREL_GIT_HASH"),
@@ -193,7 +289,7 @@ async fn serve(settings: Settings) -> ExitCode {
     );
     info!(
         total = %human(memory.total),
-        connections = config.max_connections,
+        connections = settings.broker.max_connections,
         "memory budgets (upper bound; `kestrel broker check-config` lists them)"
     );
     if let Some(target) = settings.memory_target
@@ -206,34 +302,111 @@ async fn serve(settings: Settings) -> ExitCode {
         );
     }
 
-    // Signal handlers are installed *before* we start serving, so a SIGTERM
-    // that arrives during startup isn't lost (it would kill the process).
-    let shutdown = CancellationToken::new();
-    let signals = match Signals::install() {
-        Ok(signals) => signals,
-        Err(err) => {
-            error!(%err, "could not install signal handlers");
-            return ExitCode::FAILURE;
-        }
+    // Security (ADR-063..067): certificates, passwords, ACL. Any problem
+    // here stops the broker before it listens.
+    let prepared = match security::prepare(&settings, &env_var, Mode::Create) {
+        Ok(prepared) => prepared,
+        Err(err) => return setup_failed(&err),
     };
-    tokio::spawn(signals.watch(shutdown.clone()));
+    warn_insecure(&settings, &prepared);
+    info!(
+        authenticator = "password file + client certificates",
+        password_file = ?prepared.password_file,
+        password_users = prepared.passwords.len(),
+        client_auth = ?settings.security.client_auth,
+        authorizer = "acl (deny by default)",
+        acl_roles = prepared.rules.roles.len(),
+        acl_users = prepared.rules.users.len(),
+        "security"
+    );
+    let security = match Security::start(&settings, prepared) {
+        Ok(security) => security,
+        Err(err) => return setup_failed(&err),
+    };
+    let mut config = settings.broker;
+    // The same ACL `Arc` for connections and router (`serve_listeners`
+    // hands `connection.authorizer` to the router): one check, every path.
+    config.connection.authorizer = security.acl.clone();
+    config.connection.authenticator = security.authenticator.clone();
 
-    let listener = match tokio::net::TcpListener::bind(config.bind).await {
-        Ok(listener) => listener,
+    if let Err(err) = watch_reload(common, security.clone()) {
+        error!(%err, "could not install the SIGHUP handler");
+        return ExitCode::FAILURE;
+    }
+
+    let mut listeners = Vec::new();
+    match tokio::net::TcpListener::bind(config.bind).await {
+        Ok(tcp) => listeners.push(Listener::tls(tcp, Arc::clone(&security.tls))),
         Err(err) => {
             error!(%err, address = %config.bind, "could not listen");
             return ExitCode::FAILURE;
         }
-    };
+    }
+    if let Some(plain) = settings.security.plain_bind {
+        match tokio::net::TcpListener::bind(plain).await {
+            Ok(tcp) => listeners.push(Listener::plain(tcp)),
+            Err(err) => {
+                error!(%err, address = %plain, "could not listen (listener.plain)");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     info!(
         address = %config.bind,
+        tls = true,
+        plain = ?settings.security.plain_bind,
         max_connections = config.max_connections,
         max_connections_per_ip = config.max_connections_per_ip,
         "Kestrel broker listening"
     );
-    kestrel_broker::serve_until(listener, config, shutdown).await;
+    kestrel_broker::serve_listeners(listeners, config, shutdown).await;
     info!("Kestrel stopped");
     ExitCode::SUCCESS
+}
+
+/// SIGHUP → reload certificates, CRLs, password file and ACL (ADR-067).
+/// The config file is read again with the same flags; only those parts
+/// change (listeners, limits and budgets need a restart).
+#[cfg(unix)]
+fn watch_reload(common: CommonArgs, security: Security) -> std::io::Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut hangup = signal(SignalKind::hangup())?;
+    tokio::spawn(async move {
+        while hangup.recv().await.is_some() {
+            info!("SIGHUP: reloading certificates, CRLs, password file and ACL");
+            let common = common.clone();
+            let security = security.clone();
+            // Reading files and building the TLS config is blocking work:
+            // keep it off the async threads.
+            let result = tokio::task::spawn_blocking(move || {
+                let settings = settings(&common).map_err(|e| SetupError::Config(e.to_string()))?;
+                let prepared = security::prepare(&settings, &env_var, Mode::Create)?;
+                let summary = (prepared.passwords.len(), prepared.rules.roles.len());
+                security.reload(prepared)?;
+                Ok::<_, SetupError>(summary)
+            })
+            .await;
+            match result {
+                Ok(Ok((users, roles))) => info!(
+                    password_users = users,
+                    acl_roles = roles,
+                    "reload done (listener, limits and budget changes need a restart)"
+                ),
+                Ok(Err(err)) => {
+                    error!(%err, "reload failed; the previous configuration stays in use");
+                }
+                Err(err) => {
+                    error!(%err, "reload task failed; the previous configuration stays in use");
+                }
+            }
+        }
+    });
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn watch_reload(_common: CommonArgs, _security: Security) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// SIGTERM (systemd, Docker, `kill`) and SIGINT (Ctrl-C).

@@ -31,5 +31,7 @@ rustls-pki-types = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest.workspace = true
+# Certificates for the TLS tests (a test CA, server and client certificates).
+rcgen.workspace = true
 kestrel-broker.workspace = true
 tokio = { workspace = true, features = ["net", "io-util", "time", "sync", "rt", "rt-multi-thread", "macros", "test-util"] }

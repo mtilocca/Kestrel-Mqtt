@@ -8,6 +8,7 @@ use std::sync::Arc;
 use kestrel_core::{AllowAll, Authorizer};
 use tokio_util::sync::CancellationToken;
 
+use crate::auth::{Authenticator, NoAuthentication};
 use crate::budget::{HandshakeLimit, ReadBudget};
 
 // Compile-time constants: `NonZeroU32::new` returns an Option, and in a
@@ -155,6 +156,11 @@ pub struct ConnectionConfig {
     /// before answering PUBACK/PUBREC (`0x87` Not authorized). Must be the
     /// same `Arc` the router got (`spawn_router_with_authorizer`).
     pub authorizer: Arc<dyn Authorizer>,
+    /// Who a connecting client is (ADR-064): checks the password or the
+    /// certificate identity after CONNECT. The default,
+    /// [`NoAuthentication`], lets everyone in anonymously (tests);
+    /// `kestrel broker` always sets a real one.
+    pub authenticator: Arc<dyn Authenticator>,
 }
 
 impl Default for ConnectionConfig {
@@ -185,6 +191,7 @@ impl Default for ConnectionConfig {
             handshakes: None,
             shutdown: None,
             authorizer: Arc::new(AllowAll),
+            authenticator: Arc::new(NoAuthentication),
         }
     }
 }

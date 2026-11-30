@@ -16,6 +16,7 @@
 # Precedence: command-line flags > KESTREL_* environment > this file > defaults.
 #   KESTREL_CONFIG           this file's path
 #   KESTREL_BIND             listener.bind
+#   KESTREL_STATE_DIR        state_dir (when the file doesn't set it)
 #   KESTREL_LOG              log.level
 #   KESTREL_LOG_FORMAT       log.format
 #   KESTREL_WORKER_THREADS   runtime.worker_threads
@@ -24,12 +25,32 @@
 # Values that would make memory unbounded (a 0 budget, no keep-alive cap,
 # a packet size above MQTT's 256 MiB limit) are refused, not accepted as
 # "unlimited".
+#
+# Secure by default (ADR-058): the listener always speaks TLS and every
+# client must authenticate. With no [tls] certificate configured, the first
+# start generates DEVELOPMENT credentials in the state directory (a local
+# CA, a certificate for localhost, user `admin` with a random password in
+# <state_dir>/admin-password); `kestrel pub` / `sub` find them by themselves.
+# Production: set tls.cert_file / tls.key_file and auth.password_file.
+# Reload certificates, CRLs, the password file and [acl] without a restart:
+# SIGHUP (`systemctl reload kestrel`). Other changes need a restart.
+
+# Where development credentials live. Default: $KESTREL_STATE_DIR, then
+# systemd's $STATE_DIRECTORY, then /var/lib/kestrel if it exists, else
+# ~/.local/state/kestrel. Must be writable when dev credentials are in use.
+# state_dir = "/var/lib/kestrel"
 
 [listener]
-# Address and port to listen on (plain TCP; TLS arrives in Phase 6).
-# "0.0.0.0:1884" listens on every interface. 1884, not 1883, so Kestrel can
-# run next to an existing Mosquitto.
-#bind = "127.0.0.1:1884"
+# Address and port of the TLS listener. "0.0.0.0:8883" listens on every
+# interface (needs a real certificate, see [tls]).
+#bind = "127.0.0.1:8883"
+
+# An extra listener WITHOUT TLS, for tests and legacy devices on a trusted
+# network only. Passwords and messages travel unencrypted; it needs
+# allow_insecure_plain = true and is logged as a WARN at every start.
+# [listener.plain]
+# bind = "127.0.0.1:1883"
+# allow_insecure_plain = true
 
 [limits]
 # Most simultaneous client connections. 1..=100000.
@@ -85,11 +106,16 @@
 # A client that acknowledges nothing for this long while QoS 1/2 messages
 # wait is disconnected (its session keeps them). 1s..=3600s.
 #inflight_stall_timeout = "60s"
+# New connections per address per period, checked before the TLS handshake
+# (IPv6: per /64, like max_connections_per_ip). "count/period": count
+# 1..=100000, period 1s..=1h.
+#max_connection_rate_per_ip = "20/10s"
 
 [memory]
 # Broker-wide budgets: shared by all clients, so many clients together can't
 # exceed them. Each 64KiB..=4GiB; 0 is refused. With the defaults, all
-# budgets plus the estimates below add up to ~183 MiB (ADR-054), which fits
+# budgets plus the estimates below add up to ~202 MiB (ADR-054 + one Argon2
+# check, ADR-065), which fits
 # a 256 MB device; `kestrel broker check-config` prints the total.
 # Partially received large packets (above limits.small_packet_limit).
 #large_packet_budget = "32MiB"
@@ -107,9 +133,10 @@
 #in_flight_publish_budget = "8MiB"
 # At startup, warn if the budgets above + retained.max_bytes +
 # wills.max_pending x limits.small_packet_limit + max_connections x ~40 KiB
-# add up to more than this (the total is always logged). Sized for a
-# 256 MB device; raise it on bigger ones. 16MiB..=64GiB.
-#memory_target = "192MiB"
+# + auth.max_concurrent_hashes x 19 MiB add up to more than this (the total
+# is always logged). Sized for a 256 MB device; raise it on bigger ones.
+# 16MiB..=64GiB.
+#memory_target = "208MiB"
 
 [outbox]
 # Per connected client: messages and bytes waiting to be written.
@@ -121,7 +148,7 @@
 # Most stored sessions of disconnected clients; 0 = none kept. 0..=1000000.
 #max_persistent = 2000
 # Longest Session Expiry Interval granted; longer requests are lowered.
-# 0s..=4294967295s ("0s" = sessions end with the connection).
+# 0s..=365d ("0s" = sessions end with the connection).
 #max_session_expiry = "1d"
 # Per stored session: queued messages and bytes.
 # queue_max_messages 1..=100000; queue_max_bytes 4KiB..=1GiB.
@@ -142,7 +169,7 @@
 # total. Past the limit, a Will is published at once instead of waiting.
 # 1..=1000000.
 #max_pending = 256
-# Longest Will Delay Interval honoured; longer ones are shortened.
+# Longest Will Delay Interval honoured; longer ones are shortened. 0s..=30d.
 #max_delay = "1d"
 
 [log]
@@ -163,3 +190,76 @@
 #shutdown_grace = "5s"
 # Router command queue length (back-pressure point). 1..=1000000.
 #command_capacity = 1024
+
+[tls]
+# Server certificate chain and private key (PEM). Both, or neither (=
+# development credentials). The key file must not be readable by group or
+# others (chmod 600), or the broker refuses to start.
+# cert_file = "/etc/kestrel/server.pem"
+# key_file = "/etc/kestrel/server-key.pem"
+# Oldest TLS version: "1.2" or "1.3". TLS 1.0/1.1 are never offered.
+#min_version = "1.2"
+# Client certificates (mTLS): "off", "optional" (clients without one use a
+# password) or "required".
+#client_auth = "off"
+# CA that signs client certificates (needed unless client_auth is "off").
+# client_ca_file = "/etc/kestrel/clients-ca.pem"
+# Certificate revocation lists (PEM or DER), checked for every client
+# certificate. An unreadable or expired CRL stops the broker at startup;
+# at reload the previous one stays.
+#crl_files = []
+# Which certificate field becomes the username: "cn", "san_dns", "san_uri".
+#identity = "cn"
+# With a client certificate, the MQTT client id must equal that username
+# (makes `%c` in ACL rules safe, ADR-059).
+#require_identity_matches_client_id = false
+# Development credentials on a non-loopback listener. Don't.
+#allow_insecure_dev_credentials = false
+
+[auth]
+# The password file: `user:$argon2id$...` lines, managed with
+#   kestrel admin passwd add|delete|list
+# Default with development credentials: <state_dir>/passwd.
+# password_file = "/etc/kestrel/passwd"
+# Let clients without credentials in (anonymous, with acl.anonymous_roles).
+# WARN at every start. For tests only.
+#allow_insecure_anonymous = false
+# Password checks (Argon2id, ~19 MiB each) running at once; the rest wait
+# (inside connect_timeout). Counted in the memory total. 1..=64.
+#max_concurrent_hashes = 1
+# After a failed login the address and the username are blocked for this
+# long, doubling per failure up to failure_backoff_max (CONNACK 0x9F,
+# password not checked meanwhile). 10ms..=10m and up to 1h.
+#failure_backoff = "1s"
+#failure_backoff_max = "60s"
+
+[acl]
+# Deny by default: a user may only do what one of its roles allows. The
+# built-in role "admin" allows everything, $SYS included. No username is
+# special: a user named "admin" gets nothing unless listed with the role
+# (the development `admin` user gets it automatically).
+# Rules: { allow = "read" | "write" | "readwrite", topic = "pattern" } or
+# { deny = true, topic = "pattern" }; deny wins. Patterns use + and #, plus
+# %u (username) and %c (client id): a value with / + # or a leading $ never
+# matches, so %u can't escape its level.
+# Roles for anonymous clients (only with auth.allow_insecure_anonymous).
+#anonymous_roles = []
+#
+# [[acl.role]]
+# name = "sensor"
+# rules = [
+#   { allow = "write", topic = "devices/%u/telemetry/#" },
+#   { allow = "read",  topic = "devices/%u/cmd/#" },
+# ]
+#
+# [[acl.role]]
+# name = "dashboard"
+# rules = [ { allow = "read", topic = "devices/+/telemetry/#" } ]
+#
+# [[acl.user]]
+# name = "sensor-7"
+# roles = ["sensor"]
+#
+# [[acl.user]]
+# name = "ops"
+# roles = ["admin"]

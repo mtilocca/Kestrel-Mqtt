@@ -34,14 +34,15 @@
 //! ends, so a resumed session continues where it stopped.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use kestrel_codec::{
     Packet, PacketId, Publish, PublishAck, PublishProperties, QoS, ReasonCode, SubscribeAck,
 };
 use kestrel_core::{
-    ClientId, ConnectionState, Delivery, Message, MessageProperties, SubscribeOutcome,
-    SubscriptionRequest,
+    Action as AclAction, Authorizer, ClientId, ConnectionState, Delivery, Message,
+    MessageProperties, Principal, SubscribeOutcome, SubscriptionRequest,
 };
 use kestrel_topic::{TopicFilter, TopicName};
 use tokio::time::Instant;
@@ -119,6 +120,10 @@ pub(crate) struct Session {
     /// Receive Maximum (it may have lowered it since). Sent one by one as
     /// acknowledgements make room ([`Session::next_deferred_resend`]).
     deferred_resend: VecDeque<(PacketId, Packet)>,
+    /// Who this client is (ADR-059): PUBLISH is checked against it.
+    principal: Principal,
+    /// The ACL shared with the router (`ConnectionConfig::authorizer`).
+    authorizer: Arc<dyn Authorizer>,
 }
 
 /// An outbound window of `window` messages with the configured byte limits.
@@ -145,7 +150,7 @@ pub(crate) enum Delivered {
 impl Session {
     pub(crate) fn new(config: &ConnectionConfig, client_id: ClientId) -> Self {
         Self {
-            client_id,
+            client_id: client_id.clone(),
             receive_maximum: usize::from(config.receive_maximum.get()),
             max_user_properties: config.max_user_properties,
             max_topic_filters: config.max_topic_filters,
@@ -157,7 +162,15 @@ impl Session {
             granted_expiry: 0,
             disconnect_expiry: None,
             deferred_resend: VecDeque::new(),
+            principal: Principal::anonymous(client_id),
+            authorizer: Arc::clone(&config.authorizer),
         }
+    }
+
+    /// Records the authenticated principal (ADR-064).
+    pub(crate) fn with_principal(mut self, principal: Principal) -> Self {
+        self.principal = principal;
+        self
     }
 
     /// Caps the outbound window by the client's Receive Maximum (CONNECT;
@@ -435,6 +448,27 @@ impl Session {
         // are 1..=alias_max, so the map holds at most `alias_max` topics.
         if let Some(a) = alias {
             self.aliases.insert(a, topic.clone());
+        }
+
+        // Authorisation (ADR-044, ADR-059), on the real topic: after alias
+        // resolution, so an alias can't hide a forbidden topic. QoS 1/2 get
+        // a PUBACK / PUBREC 0x87 (for QoS 2 the exchange ends there: the id
+        // isn't kept waiting for a PUBREL). QoS 0 has no ack: dropped
+        // silently, like the spec allows; the client isn't told which topics
+        // exist or are guarded.
+        if !self
+            .authorizer
+            .authorize(&self.principal, AclAction::Publish, topic.as_str())
+        {
+            return match (publish.qos, publish.packet_id) {
+                (QoS::AtLeastOnce, Some(id)) => {
+                    Action::Reply(Packet::PubAck(ack_with(id, ReasonCode::NotAuthorized)))
+                }
+                (QoS::ExactlyOnce, Some(id)) => {
+                    Action::Reply(Packet::PubRec(ack_with(id, ReasonCode::NotAuthorized)))
+                }
+                _ => Action::None,
+            };
         }
 
         // Payload Format Indicator = 1 promises UTF-8 text. We check it

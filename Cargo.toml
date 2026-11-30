@@ -61,6 +61,11 @@ zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
 subtle = { version = "2.6.1", default-features = false, features = ["std"] }
 # Swap a config (ACLs, certificates) atomically on SIGHUP; readers never block.
 arc-swap = { version = "1.9.5", default-features = false }
+# --- Writer B (Phase 6) ---
+# Dates for the first-run development certificates (ADR-058); already in
+# the tree through rcgen / x509-parser (>= 0.3.47 for RUSTSEC-2026-0009).
+time = { version = "0.3.47", default-features = false, features = ["std"] }
+# --- end Writer B ---
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

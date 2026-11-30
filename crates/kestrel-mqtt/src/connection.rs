@@ -34,14 +34,16 @@ use kestrel_codec::{
     ReasonCode,
 };
 use kestrel_core::{
-    ClientId, ConnectError, ConnectionId, Delivery, DisconnectReason, Outbound, OutboxReceiver,
-    RouterHandle, RouterStats, SessionRequest,
+    Action as AclAction, ClientId, ConnectError, ConnectionId, Delivery, DisconnectReason,
+    Outbound, OutboxReceiver, RouterHandle, RouterStats, SessionRequest,
 };
+use secrecy::SecretSlice;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::Instant;
 use tokio_util::codec::Framed;
 use tracing::{debug, info};
 
+use crate::auth::{AuthDecision, AuthRequest, PeerInfo};
 use crate::budget::ReadBudget;
 use crate::client_id;
 use crate::codec::{MqttCodec, ReadError, WriteError};
@@ -135,6 +137,24 @@ pub async fn handle_connection<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    handle_connection_with_peer(stream, PeerInfo::default(), config, budget, router).await
+}
+
+/// [`handle_connection`] with what the broker knows about the peer: its
+/// address, the identity from its client certificate (mTLS) and the
+/// deadline for CONNECT, set at TCP accept so the TLS handshake counts
+/// inside `connect_timeout` (ADR-063). The peer goes to the
+/// [`Authenticator`](crate::Authenticator) with the CONNECT's credentials.
+pub async fn handle_connection_with_peer<S>(
+    stream: S,
+    peer: PeerInfo,
+    config: Arc<ConnectionConfig>,
+    budget: ReadBudget,
+    router: RouterHandle,
+) -> Closed
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     // `Framed` = socket + read buffer + our codec. `.next()` gives packets,
     // `.send()` writes them. Until CONNACK, only small packets are accepted.
     let small = config.small_packet_limit.get();
@@ -149,7 +169,7 @@ where
         connection,
         mut outbox,
         resend,
-    } = match establish(&mut framed, &config, &router).await {
+    } = match establish(&mut framed, &config, &router, peer).await {
         Ok(established) => established,
         Err(closed) => return closed,
     };
@@ -276,15 +296,23 @@ fn connect_refusal(err: ConnectError) -> ReasonCode {
 /// starts. A `Connect` can be far bigger in memory than on the wire (a 16 KiB
 /// CONNECT of tiny User Properties decodes to ~190 KB), and its `Bytes`
 /// fields would keep the whole receive buffer alive (ADR-020).
+#[allow(
+    clippy::too_many_lines,
+    reason = "the CONNECT sequence reads top to bottom; splitting it hides the order"
+)]
 async fn establish<S>(
     framed: &mut Framed<S, MqttCodec>,
     config: &ConnectionConfig,
     router: &RouterHandle,
+    peer: PeerInfo,
 ) -> Result<Established, Closed>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let connect = wait_for_connect(framed, config).await?;
+    let deadline = peer
+        .connect_deadline
+        .unwrap_or_else(|| Instant::now() + config.connect_timeout);
+    let connect = wait_for_connect(framed, config, deadline).await?;
     // [MQTT-3.1.2-24]: from now on, never send this client more than it accepts.
     framed
         .codec_mut()
@@ -340,6 +368,48 @@ where
         connect.clean_start || connack.properties.assigned_client_identifier.is_some();
     let requested_expiry = connect.properties.session_expiry_interval.unwrap_or(0);
     let client_receive_maximum = connect.properties.receive_maximum;
+
+    // Authentication (ADR-064): who is this? The password is copied into a
+    // `SecretSlice` (wiped on drop, never printed). Bounded by
+    // `connect_timeout`: a password check queued behind many others must not
+    // hold this handshake slot forever.
+    let request = AuthRequest {
+        username: connect.username.clone(),
+        password: connect
+            .password
+            .as_ref()
+            .map(|p| SecretSlice::from(p.expose().to_vec())),
+        client_id: client_id.clone(),
+        peer,
+    };
+    let decision = tokio::time::timeout(
+        config.connect_timeout,
+        config.authenticator.authenticate(request),
+    )
+    .await;
+    let principal = match decision {
+        Ok(AuthDecision::Allow(principal)) => principal,
+        Ok(AuthDecision::Refuse(reason)) => {
+            debug!(?reason, "authentication refused");
+            return Err(refuse(framed, reason, config).await);
+        }
+        Err(_elapsed) => {
+            debug!("authentication took too long");
+            return Err(refuse(framed, ReasonCode::ServerBusy, config).await);
+        }
+    };
+    // A Will is a PUBLISH the broker makes later on the client's behalf.
+    // Refuse it now if its topic isn't allowed, rather than accept a Will
+    // that will be dropped silently (the router checks again when it is
+    // published, against the session's owner: rules may change meanwhile).
+    if let Some(will) = &connect.will
+        && !config
+            .authorizer
+            .authorize(&principal, AclAction::Publish, will.topic.as_str())
+    {
+        debug!("Will topic not authorised");
+        return Err(refuse(framed, ReasonCode::NotAuthorized, config).await);
+    }
     // `*connect` moves the struct out of its `Box`; the pattern keeps only the
     // Will, and every other field is dropped at the end of this statement.
     let Connect { will, .. } = *connect;
@@ -357,9 +427,9 @@ where
     let request = SessionRequest {
         clean_start,
         expiry_secs: session_expiry,
-        // Phase 6 contract: anonymous until Writer B authenticates the
-        // CONNECT (password or client certificate) and fills this in.
-        principal: kestrel_core::Principal::anonymous(client_id.clone()),
+        // Who owns the session (ADR-059): the router refuses a client id
+        // whose session belongs to another user.
+        principal: principal.clone(),
     };
     let connected = match router
         .connect_session(client_id.clone(), connection, request)
@@ -379,7 +449,8 @@ where
     }
     let mut session = Session::new(config, client_id.clone())
         .with_client_receive_maximum(config, client_receive_maximum)
-        .with_session_expiry(session_expiry);
+        .with_session_expiry(session_expiry)
+        .with_principal(principal.clone());
     let resend = session.resume(connected.resumed, Instant::now());
 
     if let Err(closed) = send(framed, Packet::ConnAck(Box::new(connack)), config).await {
@@ -398,6 +469,7 @@ where
     // so every later log line carries it (truncated: the client chose it).
     tracing::Span::current().record("client_id", for_log(&client_id).as_ref());
     info!(
+        principal = ?principal,
         keep_alive,
         clean_start,
         session_expiry,
@@ -470,6 +542,7 @@ where
 async fn wait_for_connect<S>(
     framed: &mut Framed<S, MqttCodec>,
     config: &ConnectionConfig,
+    deadline: Instant,
 ) -> Result<Box<Connect>, Closed>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -479,7 +552,7 @@ where
     // Raced against shutdown: an unauthenticated socket must not keep a
     // shutting-down broker waiting for its connect timeout (ADR-052).
     let next = tokio::select! {
-        next = tokio::time::timeout(config.connect_timeout, framed.next()) => next,
+        next = tokio::time::timeout_at(deadline, framed.next()) => next,
         () = shutdown_requested(config) => return Err(Closed::ServerShutdown),
     };
     let first = match next {
@@ -1242,13 +1315,43 @@ async fn disconnect<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let packet = Packet::Disconnect(Disconnect::new(reason));
-    match send(framed, packet, config).await {
+    // With a short Reason String: some clients (Paho Python 2.1) ignore the
+    // reason *code* of a DISCONNECT and report "normal disconnection" for a
+    // takeover or a shutdown; the text survives. If the client's Maximum
+    // Packet Size is too small for it, send the bare form instead.
+    let mut with_text = Disconnect::new(reason);
+    with_text.properties.reason_string = Some(reason_text(reason).to_owned());
+    let sent = match send(framed, Packet::Disconnect(with_text), config).await {
+        Err(Closed::Write(WriteError::TooLargeForPeer { .. })) => {
+            send(framed, Packet::Disconnect(Disconnect::new(reason)), config).await
+        }
+        other => other,
+    };
+    match sent {
         Ok(()) => {
             close_gracefully(framed).await;
             Closed::ServerDisconnect(reason)
         }
         Err(closed) => closed,
+    }
+}
+
+/// The Reason String for a server DISCONNECT: a few words, for humans.
+fn reason_text(reason: ReasonCode) -> &'static str {
+    match reason {
+        ReasonCode::ServerShuttingDown => "server shutting down",
+        ReasonCode::SessionTakenOver => "session taken over by another connection",
+        ReasonCode::KeepAliveTimeout => "keep alive timeout",
+        ReasonCode::QuotaExceeded => "quota exceeded",
+        ReasonCode::PacketTooLarge => "packet too large",
+        ReasonCode::ProtocolError => "protocol error",
+        ReasonCode::MalformedPacket => "malformed packet",
+        ReasonCode::TopicNameInvalid => "topic name invalid",
+        ReasonCode::TopicAliasInvalid => "topic alias invalid",
+        ReasonCode::ReceiveMaximumExceeded => "receive maximum exceeded",
+        ReasonCode::PayloadFormatInvalid => "payload format invalid",
+        ReasonCode::NotAuthorized => "not authorized",
+        _ => "disconnected by the server",
     }
 }
 

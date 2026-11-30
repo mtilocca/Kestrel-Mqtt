@@ -28,6 +28,9 @@ secrecy = { workspace = true }
 zeroize = { workspace = true }
 subtle = { workspace = true }
 arc-swap = { workspace = true }
+kestrel-codec.workspace = true
+# OS randomness for the dummy password hash (ADR-065).
+getrandom = { workspace = true, features = ["std"] }
 # --- end Writer B ---
 
 [dev-dependencies]
@@ -38,3 +41,6 @@ kestrel-topic.workspace = true
 tokio-util = { workspace = true, features = ["codec"] }
 futures-util = { workspace = true, features = ["sink", "std"] }
 bytes = { workspace = true, features = ["std"] }
+# Phase 6: certificates, CRLs for the TLS tests (rcgen + ring).
+rcgen = { workspace = true }
+time = { workspace = true }

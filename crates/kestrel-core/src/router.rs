@@ -149,7 +149,7 @@ pub(crate) enum RouterCmd {
         client_id: ClientId,
         connection: ConnectionId,
         session: SessionRequest,
-        reply: oneshot::Sender<Connected>,
+        reply: oneshot::Sender<Result<Connected, ConnectError>>,
     },
     Subscribe {
         connection: ConnectionId,
@@ -223,9 +223,10 @@ impl RouterHandle {
             reply,
         })
         .await?;
-        // Phase 6 (Writer A): the reply becomes `Result<Connected,
-        // ConnectError>` once the router checks session ownership.
-        rx.await.map_err(|_| ConnectError::RouterClosed)
+        // The outer `Err`: the router dropped the reply (shutting down).
+        // The inner `Result`: its answer (`NotAuthorized` when the client id
+        // belongs to another user, ADR-059).
+        rx.await.map_err(|_| ConnectError::RouterClosed)?
     }
 
     /// Adds subscriptions; one outcome per request, in order.
@@ -368,24 +369,19 @@ pub fn spawn_router(config: RouterConfig) -> (RouterHandle, JoinHandle<()>) {
 /// *same* `Arc` as [`ConnectionConfig::authorizer`] in kestrel-mqtt, so a
 /// reload (SIGHUP) changes both at once.
 ///
-/// Phase 6 contract (ADR-059): Writer A stores and uses `authorizer`.
+/// The router checks Wills (when published), SUBSCRIBE and every delivery
+/// with it (ADR-044, ADR-061).
 #[must_use]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "Phase 6 contract: Writer A moves `authorizer` into the router state"
-)]
 pub fn spawn_router_with_authorizer(
     config: RouterConfig,
     authorizer: Arc<dyn crate::Authorizer>,
 ) -> (RouterHandle, JoinHandle<()>) {
-    let _unused = &authorizer; // Writer A: keep it in RouterState
-
     let (tx, rx) = mpsc::channel(config.command_capacity.max(1));
     let counters = Arc::new(RouterStats::with_session_budget(
         config.outbox_budget_bytes,
         config.session_queue_budget_bytes,
     ));
-    let router_state = RouterState::new(config, Arc::clone(&counters));
+    let router_state = RouterState::new(config, Arc::clone(&counters), authorizer);
     let task = tokio::spawn(run(router_state, rx));
     let in_flight_max = u32::try_from(
         config

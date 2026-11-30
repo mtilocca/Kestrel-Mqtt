@@ -78,4 +78,9 @@ pub enum ClientError {
     /// Transport error reported by an adapter (e.g. the tokio one).
     #[error("I/O error: {0}")]
     Io(String),
+    /// TLS setup or handshake failed (bad certificate or key file, server
+    /// certificate not trusted, wrong host name…). Reported by the tokio
+    /// adapter; the `no_std` core never does TLS itself.
+    #[error("TLS error: {0}")]
+    Tls(String),
 }
