@@ -117,7 +117,7 @@ and minor items 1, 7, and 9. These stay open:
 
 | Item | Status |
 | --- | --- |
-| E2: interop against Mosquitto, both directions, isn't automated in CI | run by hand with `scripts/interop.sh`. Add a CI job with a Mosquitto container later |
+| E2: interop against Mosquitto, both directions, isn't automated in CI | **Partly done:** `.github/workflows/e2e.yml` runs `scripts/interop.sh` (Mosquitto clients → Kestrel) and the tests/e2e suite on every push and PR. `kestrel pub/sub` → a Mosquitto *broker* is still by hand |
 | E4: no automated test captures the log output (spans, no payloads/passwords) | checked by hand. Add a test that captures stderr |
 | Minor 2: `kestrel sub` writes stdout synchronously on a current-thread runtime; a stalled pipe stops keep-alive pings | Phase 7 (write stdout from a blocking task) |
 | Minor 3: adapter awaits `messages.send()` in `dispatch_events`; an app that awaits `publish()` without draining `Messages` can deadlock at 1,024 queued | document in the SDK guide; revisit with the embedded SDK |

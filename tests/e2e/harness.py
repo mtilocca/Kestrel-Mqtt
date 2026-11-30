@@ -37,13 +37,35 @@ def free_port() -> int:
 
 # A "safe" configuration as a cautious operator would write it: local-only
 # listener, tight limits for a small gateway, JSON logs for a log shipper.
+# Phase 6: the broker always has a TLS listener (here on `tls_port`, with
+# development credentials in the test's directory). These tests speak plain
+# MQTT with anonymous Paho clients, so the config adds a `[listener.plain]`
+# on `port` and lets anonymous clients do everything except `$`-topics
+# (both flags are logged as WARN; never in production).
 SAFE_CONFIG = """\
+state_dir = "{state_dir}"
+
 [listener]
+bind = "{host}:{tls_port}"
+
+[listener.plain]
 bind = "{host}:{port}"
+allow_insecure_plain = true
+
+[auth]
+allow_insecure_anonymous = true
+
+[acl]
+anonymous_roles = ["e2e"]
+
+[[acl.role]]
+name = "e2e"
+rules = [{{ allow = "readwrite", topic = "#" }}]
 
 [limits]
 max_connections = 200
 max_connections_per_ip = 100
+max_connection_rate_per_ip = "1000/1s"
 max_packet_size = "64KiB"
 max_keep_alive = "2m"
 max_subscriptions_per_client = 20
@@ -75,6 +97,37 @@ shutdown_grace = "3s"
 """
 
 
+# The secure setup a user follows for a real deployment (docs/04-security.md):
+# TLS only (no plain listener), no anonymous access, a password file made
+# with `kestrel admin passwd`, and least-privilege ACL roles. TLS uses the
+# broker's development certificate (ADR-058) so the tests need no CA tooling;
+# smoke.sh also runs the variant with an OpenSSL-made CA.
+SECURE_CONFIG = """\
+state_dir = "{state_dir}"
+
+[listener]
+bind = "{host}:{tls_port}"
+
+[auth]
+password_file = "{password_file}"
+
+[limits]
+max_connections = 200
+max_connections_per_ip = 100
+max_connection_rate_per_ip = "1000/1s"
+max_packet_size = "64KiB"
+
+[log]
+level = "{log_level}"
+format = "json"
+
+[runtime]
+shutdown_grace = "3s"
+
+{acl}
+"""
+
+
 class Broker:
     """A `kestrel broker` process with its own config file and log.
 
@@ -84,15 +137,22 @@ class Broker:
 
     def __init__(self, config: str | None = None, log_level: str = "info", **fmt):
         self.port = free_port()
+        self.tls_port = free_port()
         self.dir = Path(tempfile.mkdtemp(prefix="kestrel-e2e-"))
         self.config_path = self.dir / "kestrel.toml"
         text = config if config is not None else SAFE_CONFIG
         self.config_path.write_text(
-            text.format(host=HOST, port=self.port, log_level=log_level, **fmt)
+            text.format(host=HOST, port=self.port, tls_port=self.tls_port,
+                        state_dir=self.dir / "state", log_level=log_level, **fmt)
         )
         self.log_path = self.dir / "broker.log"
         self.proc: subprocess.Popen | None = None
         self.exit_code: int | None = None
+
+    def _ready(self) -> bool:
+        return subprocess.run(
+            [str(KESTREL), "health", "--no-tls", "-a", f"{HOST}:{self.port}",
+             "--timeout", "1s", "-q"], check=False).returncode == 0
 
     def start(self) -> "Broker":
         log = open(self.log_path, "wb")
@@ -107,11 +167,7 @@ class Broker:
         while time.monotonic() < deadline:
             if self.proc.poll() is not None:
                 raise RuntimeError(f"broker exited early:\n{self.log()}")
-            ok = subprocess.run(
-                [str(KESTREL), "health", "-a", f"{HOST}:{self.port}", "--timeout", "1s", "-q"],
-                check=False,
-            )
-            if ok.returncode == 0:
+            if self._ready():
                 return self
             time.sleep(0.1)
         raise RuntimeError(f"broker not healthy after 10 s:\n{self.log()}")
@@ -164,12 +220,16 @@ class Client:
     def __init__(self, port: int, client_id: str = "", *, clean_start: bool = True,
                  session_expiry: int = 0, will: tuple | None = None,
                  username: str | None = None, password: str | None = None,
-                 keepalive: int = 30):
+                 keepalive: int = 30, ca_file: Path | str | None = None):
         self.port = port
         self.c = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=client_id,
                              protocol=mqtt.MQTTv5)
         if username is not None:
             self.c.username_pw_set(username, password)
+        if ca_file is not None:
+            # TLS, verifying the broker's certificate against this CA (the
+            # standard library's `ssl`, which Paho uses underneath).
+            self.c.tls_set(ca_certs=str(ca_file))
         if will is not None:
             topic, payload, qos, retain = will
             self.c.will_set(topic, payload, qos=qos, retain=retain)
@@ -331,3 +391,38 @@ def raw_publish(s: socket.socket, topic: str, payload: bytes) -> None:
     """QoS 0 PUBLISH, no properties."""
     body = _utf8(topic) + b"\x00" + payload
     s.sendall(b"\x30" + _varint(len(body)) + body)
+
+
+class SecureBroker(Broker):
+    """A broker set up the secure way: TLS only, users with passwords, ACLs.
+
+    `users` maps username -> password; each is added with
+    `kestrel admin passwd add --password-stdin`, as an operator would.
+    `acl` is the `[acl]` TOML. Clients connect to `.tls_port` and verify the
+    broker with `.ca_file` (the development CA, created on first start).
+    """
+
+    def __init__(self, users: dict[str, str], acl: str, log_level: str = "info"):
+        self.users = users
+        self.acl = acl
+        super().__init__(config=SECURE_CONFIG, log_level=log_level,
+                         password_file="{password_file}", acl="{acl}")
+        self.password_file = self.dir / "passwd"
+        # Fill in the two secure-only placeholders now that `dir` exists.
+        text = self.config_path.read_text()
+        text = text.replace("{password_file}", str(self.password_file)).replace("{acl}", acl)
+        self.config_path.write_text(text)
+        for name, password in users.items():
+            subprocess.run([str(KESTREL), "admin", "passwd", "add", name, "--password-stdin",
+                            "-f", str(self.password_file)],
+                           input=password + "\n", text=True, check=True,
+                           capture_output=True)
+        self.ca_file = self.dir / "state" / "dev-ca.pem"
+        self.port = self.tls_port  # there is no plain listener
+
+    def _ready(self) -> bool:
+        if not self.ca_file.exists():
+            return False
+        return subprocess.run(
+            [str(KESTREL), "health", "-a", f"{HOST}:{self.tls_port}", "--cafile",
+             str(self.ca_file), "--timeout", "1s", "-q"], check=False).returncode == 0

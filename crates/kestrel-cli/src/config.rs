@@ -21,6 +21,13 @@
 //! 3. **Build** the library types: `kestrel_broker::BrokerConfig` (which
 //!    holds the connection and router settings) plus logging and runtime
 //!    settings that only the binary uses.
+//!
+//! The security sections (`state_dir`, `[listener.plain]`, `[tls]`,
+//! `[auth]`, `[acl]`) are in the child module [`security`].
+
+mod security;
+
+pub use security::{SecuritySettings, render_rate};
 
 use std::fmt;
 use std::ops::Range;
@@ -39,7 +46,16 @@ const PER_CONNECTION_ESTIMATE: u64 = 40 * 1024;
 
 /// Default `memory.memory_target`: a 256 MB device less room for the OS
 /// (ADR-054). The defaults stay under it; raising budgets past it warns.
-const DEFAULT_MEMORY_TARGET: u64 = 192 * 1024 * 1024;
+/// 208 MiB since Phase 6: the ~183 MiB of ADR-054 plus one 19 MiB Argon2
+/// password check (ADR-065).
+const DEFAULT_MEMORY_TARGET: u64 = 208 * 1024 * 1024;
+
+/// Longest `sessions.max_session_expiry`: one year. The MQTT value
+/// 0xFFFFFFFF means "never expires", which would make stored sessions an
+/// unbounded commitment (Phase 5 review, minor 6).
+const MAX_SESSION_EXPIRY: Duration = Duration::from_secs(365 * 86_400);
+/// Longest `wills.max_delay`: 30 days.
+const MAX_WILL_DELAY: Duration = Duration::from_secs(30 * 86_400);
 
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * 1024;
@@ -306,6 +322,8 @@ type V<T> = Option<Spanned<T>>;
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 struct File {
+    /// Top-level key: where development credentials live (ADR-058).
+    state_dir: V<String>,
     listener: ListenerSection,
     limits: LimitsSection,
     memory: MemorySection,
@@ -315,12 +333,17 @@ struct File {
     wills: WillsSection,
     log: LogSection,
     runtime: RuntimeSection,
+    tls: security::TlsSection,
+    auth: security::AuthSection,
+    acl: security::AclSection,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 struct ListenerSection {
     bind: V<String>,
+    /// `[listener.plain]`: a sub-table, so a nested `Option`.
+    plain: Option<Spanned<security::PlainSection>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -348,6 +371,7 @@ struct LimitsSection {
     write_timeout: V<Dur>,
     slow_client_timeout: V<Dur>,
     inflight_stall_timeout: V<Dur>,
+    max_connection_rate_per_ip: V<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -527,6 +551,8 @@ pub struct Settings {
     pub memory_target: Option<u64>,
     /// Where the settings came from, for the startup log.
     pub source: String,
+    /// TLS, authentication, ACL, development credentials (Phase 6).
+    pub security: SecuritySettings,
 }
 
 impl Default for Settings {
@@ -540,6 +566,7 @@ impl Default for Settings {
             runtime: RuntimeSettings { worker_threads: 0 },
             memory_target: Some(DEFAULT_MEMORY_TARGET),
             source: "built-in defaults".to_owned(),
+            security: SecuritySettings::default(),
         }
     }
 }
@@ -874,7 +901,7 @@ fn validate(ctx: &Ctx<'_>, file: &File) -> Result<Settings, ConfigError> {
         &s.max_session_expiry,
         Dur(Duration::from_secs(u64::from(r.max_session_expiry_secs))),
         Dur(Duration::ZERO),
-        Dur(Duration::from_secs(u64::from(u32::MAX))),
+        Dur(MAX_SESSION_EXPIRY),
     )?;
     let expiry_secs = u32_of(expiry.0.as_secs());
     r.max_session_expiry_secs = expiry_secs;
@@ -937,7 +964,7 @@ fn validate(ctx: &Ctx<'_>, file: &File) -> Result<Settings, ConfigError> {
             &file.wills.max_delay,
             Dur(Duration::from_secs(u64::from(r.max_will_delay_secs))),
             Dur(Duration::ZERO),
-            Dur(Duration::from_secs(u64::from(u32::MAX))),
+            Dur(MAX_WILL_DELAY),
         )?
         .0
         .as_secs(),
@@ -978,12 +1005,27 @@ fn validate(ctx: &Ctx<'_>, file: &File) -> Result<Settings, ConfigError> {
             .map_or(defaults.log.format, |f| *f.get_ref()),
     };
 
+    // state_dir, [listener.plain], [tls], [auth], [acl], connection rate.
+    let (security, rate) = security::validate(
+        ctx,
+        &security::Sections {
+            state_dir: &file.state_dir,
+            plain: &file.listener.plain,
+            tls: &file.tls,
+            auth: &file.auth,
+            acl: &file.acl,
+            rate: &file.limits.max_connection_rate_per_ip,
+        },
+    )?;
+    broker.max_connection_rate_per_ip = Some(rate);
+
     Ok(Settings {
         broker,
         log,
         runtime: RuntimeSettings { worker_threads },
         memory_target,
         source: ctx.source.to_owned(),
+        security,
     })
 }
 
@@ -1033,7 +1075,11 @@ pub fn load(
 /// quick changes.
 pub const ENV_VARS: &[(&str, &str)] = &[
     ("KESTREL_CONFIG", "path of the config file"),
-    ("KESTREL_BIND", "listener.bind, e.g. 0.0.0.0:1884"),
+    ("KESTREL_BIND", "listener.bind (TLS), e.g. 0.0.0.0:8883"),
+    (
+        "KESTREL_STATE_DIR",
+        "state_dir: development credentials (if state_dir isn't set)",
+    ),
     ("KESTREL_LOG", "log.level: error|warn|info|debug|trace"),
     ("KESTREL_LOG_FORMAT", "log.format: text|json"),
     (
@@ -1062,7 +1108,7 @@ pub fn apply_env(
         settings.broker.bind = v.trim().parse().map_err(|_| {
             err(
                 "KESTREL_BIND",
-                format!("{v:?} is not an address like \"0.0.0.0:1884\""),
+                format!("{v:?} is not an address like \"0.0.0.0:8883\""),
             )
         })?;
     }
@@ -1159,6 +1205,12 @@ impl Settings {
                 "connections (estimate)",
                 size_u64(b.max_connections).saturating_mul(PER_CONNECTION_ESTIMATE),
             ),
+            (
+                // Argon2id needs its memory while a check runs (ADR-065).
+                "password checks (max)",
+                size_u64(self.security.max_concurrent_hashes)
+                    .saturating_mul(kestrel_broker::password::HASH_MEMORY_BYTES),
+            ),
         ];
         let total = parts.iter().fold(0u64, |t, (_, v)| t.saturating_add(*v));
         MemorySummary { parts, total }
@@ -1182,9 +1234,16 @@ impl Settings {
             out.push_str(&text);
             out.push('\n');
         };
+        if let Some(top) = self.security.render_top() {
+            line(top);
+            line(String::new());
+        }
         line("[listener]".into());
         line(format!("bind = \"{}\"", b.bind));
         line(String::new());
+        if let Some(plain) = self.security.render_plain() {
+            line(plain);
+        }
         line("[limits]".into());
         line(format!("max_connections = {}", b.max_connections));
         line(format!(
@@ -1240,6 +1299,13 @@ impl Settings {
         line(format!(
             "inflight_stall_timeout = \"{}\"",
             Dur(c.inflight_stall_timeout)
+        ));
+        line(format!(
+            "max_connection_rate_per_ip = \"{}\"",
+            render_rate(
+                b.max_connection_rate_per_ip
+                    .unwrap_or(security::DEFAULT_CONNECTION_RATE)
+            )
         ));
         line(String::new());
         line("[memory]".into());
@@ -1308,6 +1374,8 @@ impl Settings {
         line(format!("worker_threads = {}", self.runtime.worker_threads));
         line(format!("shutdown_grace = \"{}\"", Dur(b.shutdown_grace)));
         line(format!("command_capacity = {}", r.command_capacity));
+        line(String::new());
+        line(self.security.render_sections());
         out
     }
 }
@@ -1503,11 +1571,12 @@ mod tests {
         // Defaults (ADR-054): large packets 32 MiB, four 12 MiB budgets,
         // subscriptions 44, in-flight publishes 8, retained 8, 256 pending
         // Wills × 16 KiB, 1000 connections × 40 KiB.
+        // Plus one 19 MiB Argon2 check (ADR-065).
         assert_eq!(
             m.total,
-            (32 + 4 * 12 + 44 + 8 + 8) * MIB + 256 * 16 * KIB + 1000 * 40 * KIB
+            (32 + 4 * 12 + 44 + 8 + 8 + 19) * MIB + 256 * 16 * KIB + 1000 * 40 * KIB
         );
-        assert!(m.total <= 184 * MIB, "{}", human(m.total));
+        assert!(m.total <= 203 * MIB, "{}", human(m.total));
         assert!(m.total < DEFAULT_MEMORY_TARGET, "the defaults don't warn");
     }
 

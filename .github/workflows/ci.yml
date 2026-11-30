@@ -42,6 +42,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build -p kestrel-codec -p kestrel-topic -p kestrel-client --target thumbv7em-none-eabihf
 
+  # The minimum supported Rust version (ADR-056: 1.88, for the `time`
+  # security fix). `cargo +1.88` overrides rust-toolchain.toml's "stable".
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo +1.88 check --workspace --all-targets --locked
+
   deny:
     runs-on: ubuntu-latest
     steps:
@@ -89,12 +99,21 @@ jobs:
           load: true
           tags: kestrel:ci
           build-args: KESTREL_GIT_HASH=${{ github.sha }}
-      - name: Smoke-test the image (health check + graceful stop)
+      - name: Smoke-test the image (TLS health check, Docker HEALTHCHECK, graceful stop)
         run: |
-          docker run -d --name kestrel -p 127.0.0.1:1884:1884 kestrel:ci
+          # TLS on 8883 with development credentials in the state volume
+          # (ADR-058). `health --insecure`: liveness only, any CONNACK counts.
+          docker run -d --name kestrel -p 127.0.0.1:8883:8883 kestrel:ci
           BIN="target/$TARGET/release/kestrel"
-          for _ in $(seq 1 20); do "$BIN" health -q -a 127.0.0.1:1884 && break; sleep 1; done
-          "$BIN" health -a 127.0.0.1:1884
+          for _ in $(seq 1 20); do "$BIN" health -q --insecure -a 127.0.0.1:8883 && break; sleep 1; done
+          "$BIN" health --insecure -a 127.0.0.1:8883
+          # The image's own HEALTHCHECK must turn "healthy" too.
+          for _ in $(seq 1 30); do
+            status="$(docker inspect -f '{{.State.Health.Status}}' kestrel)"
+            [ "$status" = healthy ] && break
+            sleep 1
+          done
+          test "$(docker inspect -f '{{.State.Health.Status}}' kestrel)" = healthy
           docker stop kestrel
           docker logs kestrel
           test "$(docker inspect -f '{{.State.ExitCode}}' kestrel)" = 0

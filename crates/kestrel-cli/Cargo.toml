@@ -42,7 +42,14 @@ kestrel-client = { workspace = true, features = ["tokio"] }
 anyhow = { workspace = true, features = ["std"] }
 # --- end Writer A ---
 
+# --- Writer B (Phase 6): dev credentials, admin passwd ---
+getrandom = { workspace = true, features = ["std"] }
+time = { workspace = true }
+zeroize = { workspace = true }
+# --- end Writer B ---
+
 [dev-dependencies]
 # --- Writer B ---
+kestrel-topic.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "time", "macros"] }
 # --- end Writer B ---
