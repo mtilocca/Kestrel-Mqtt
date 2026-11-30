@@ -16,8 +16,8 @@ kestrel-core.workspace = true
 kestrel-mqtt.workspace = true
 tokio = { workspace = true, features = ["net", "rt", "rt-multi-thread", "time", "macros", "sync"] }
 tracing = { workspace = true, features = ["std", "attributes"] }
-# Only the binary (src/main.rs) prints logs; the library just emits events.
-tracing-subscriber = { workspace = true, features = ["fmt", "ansi", "std"] }
+# `CancellationToken` for graceful shutdown (ADR-052).
+tokio-util = { workspace = true }
 
 [dev-dependencies]
 # `test-util`: pausable clock for the backoff test.

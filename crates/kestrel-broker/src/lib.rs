@@ -3,25 +3,30 @@
 //! ```text
 //!   spawn_router ──► one router task (kestrel-core), shared by all connections
 //!
-//!   TcpListener::accept ──► at max_connections? ──yes──► drop the socket
-//!          ▲                       │ no
+//!   TcpListener::accept ──► at max_connections, or the peer's IP at
+//!          ▲                max_connections_per_ip? ──yes──► drop the socket
+//!          │                       │ no
 //!          │                       ▼
 //!          │        tokio::spawn(handle_connection(stream, router))   one task per client
 //!          └──────────── loop ◄────┘                                  (≈ `go handleConn(c)`)
+//!
+//!   shutdown token cancelled ──► stop accepting ──► every client: DISCONNECT 0x8B
+//!                           ──► wait up to shutdown_grace for the tasks ──► return
 //! ```
 //!
-//! Phase 4: sessions and QoS 1/2 delivery (the router keeps sessions; each
-//! connection runs the QoS handshakes). Not yet: TLS (Phase 6), config file
-//! or graceful shutdown (Phase 5).
+//! The configuration file and the `kestrel` command live in `kestrel-cli`;
+//! this crate takes a ready [`BrokerConfig`]. Not yet: TLS (Phase 6).
 
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use kestrel_core::{RouterConfig, spawn_router};
 use kestrel_mqtt::{ConnectionConfig, HandshakeLimit, ReadBudget, handle_connection};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, info, info_span, warn};
 
 /// Default port. Not the standard 1883 during development, so the broker
@@ -36,6 +41,15 @@ pub struct BrokerConfig {
     /// Most simultaneous client connections (docs/01 §6). Beyond that, new
     /// TCP connections are closed right after accept.
     pub max_connections: usize,
+    /// Most simultaneous connections from one IP address. Without it, one
+    /// host can take every slot (Phase 4 audit). 32 leaves room for a
+    /// gateway's local services and NAT'd device groups; set it to
+    /// `max_connections` to effectively turn it off.
+    pub max_connections_per_ip: usize,
+    /// On shutdown, how long to wait for connections to say goodbye
+    /// (DISCONNECT 0x8B, hand state back to the router) before returning
+    /// anyway (ADR-052).
+    pub shutdown_grace: Duration,
     /// Bytes all connections together may hold in partially received *large*
     /// packets (bigger than `connection.small_packet_limit`). With the
     /// defaults the paper worst case is ~65 MB for 1,000 clients (47 MB
@@ -70,9 +84,12 @@ impl Default for BrokerConfig {
             // broker to the network (secure by default, docs/04-security.md).
             bind: SocketAddr::from(([127, 0, 0, 1], DEFAULT_PORT)),
             max_connections: 1000,
+            max_connections_per_ip: 32,
+            shutdown_grace: Duration::from_secs(5),
             large_packet_budget: 32 * 1024 * 1024,
-            large_write_budget: 32 * 1024 * 1024,
-            inflight_budget: 32 * 1024 * 1024,
+            // ADR-054: sized so the defaults add up to ~183 MiB.
+            large_write_budget: 12 * 1024 * 1024,
+            inflight_budget: 12 * 1024 * 1024,
             max_handshaking: 100,
             connection: ConnectionConfig::default(),
             router: RouterConfig::default(),
@@ -80,11 +97,30 @@ impl Default for BrokerConfig {
     }
 }
 
-/// Accepts connections on `listener` forever.
+/// Accepts connections on `listener` forever (no shutdown).
 ///
 /// Takes an already-bound listener (rather than an address) so callers and
 /// tests can bind port 0, ask the OS which port it picked, then serve.
 pub async fn serve(listener: TcpListener, config: BrokerConfig) {
+    // A token nobody cancels: `serve_until` then never returns.
+    serve_until(listener, config, CancellationToken::new()).await;
+}
+
+/// Accepts connections on `listener` until `shutdown` is cancelled, then
+/// shuts down gracefully (ADR-052) and returns:
+///
+/// 1. stop accepting (the listener is dropped, the port is free again);
+/// 2. every connected client gets DISCONNECT `0x8B` Server shutting down,
+///    and clients still connecting are closed (the same token reaches every
+///    connection through `ConnectionConfig::shutdown`);
+/// 3. wait up to `config.shutdown_grace` for the connection tasks to finish.
+///
+/// Returns `true` if every connection finished within the grace period.
+pub async fn serve_until(
+    listener: TcpListener,
+    config: BrokerConfig,
+    shutdown: CancellationToken,
+) -> bool {
     // `Arc`: every connection task gets its own cheap handle to the same
     // config. A plain `&config` couldn't be moved into a spawned task,
     // because the task may outlive this function (`'static` requirement).
@@ -102,10 +138,16 @@ pub async fn serve(listener: TcpListener, config: BrokerConfig) {
     connection
         .handshakes
         .get_or_insert_with(|| HandshakeLimit::new(config.max_handshaking));
+    // Every connection watches a child of our token: cancelling ours cancels
+    // theirs. (A child token, so a caller who set its own token keeps it.)
+    connection
+        .shutdown
+        .get_or_insert_with(|| shutdown.child_token());
     let connection_config = Arc::new(connection);
     // A semaphore with N permits = "at most N at once". Each connection task
     // holds one permit; dropping it (when the task ends) frees the slot.
     let slots = Arc::new(Semaphore::new(config.max_connections));
+    let per_ip = Arc::new(IpSlots::new(config.max_connections_per_ip));
     // One pool for all connections (ADR-020).
     let budget = ReadBudget::new(config.large_packet_budget);
     // The router task owns all routing state; every connection gets a cheap
@@ -115,7 +157,13 @@ pub async fn serve(listener: TcpListener, config: BrokerConfig) {
     let mut accept_errors = AcceptBackoff::default();
 
     loop {
-        let (stream, peer) = match listener.accept().await {
+        // `select!` between the next connection and the shutdown signal.
+        // `accept()` is cancel-safe: dropping it loses no connection.
+        let accepted = tokio::select! {
+            accepted = listener.accept() => accepted,
+            () = shutdown.cancelled() => break,
+        };
+        let (stream, peer) = match accepted {
             Ok(accepted) => {
                 accept_errors.reset();
                 accepted
@@ -131,6 +179,12 @@ pub async fn serve(listener: TcpListener, config: BrokerConfig) {
         // `try_acquire_owned`: take a permit now or fail; never wait.
         let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
             warn!(%peer, limit = config.max_connections, "connection limit reached, closing");
+            drop(stream);
+            continue;
+        };
+
+        let Some(ip_slot) = per_ip.try_acquire(peer.ip()) else {
+            warn!(%peer, limit = config.max_connections_per_ip, "per-IP connection limit reached, closing");
             drop(stream);
             continue;
         };
@@ -155,10 +209,92 @@ pub async fn serve(listener: TcpListener, config: BrokerConfig) {
             async move {
                 let closed = handle_connection(stream, connection_config, budget, router).await;
                 info!(?closed, "connection closed");
+                drop(ip_slot);
                 drop(permit); // free the slot (would happen anyway; explicit for clarity)
             }
             .instrument(span),
         );
+    }
+
+    // Shutting down. Dropping the listener frees the port at once.
+    drop(listener);
+    let open = config.max_connections - slots.available_permits();
+    info!(open, grace = ?config.shutdown_grace, "shutting down: closing client connections");
+    // Every task holds one connection permit until it ends, so getting *all*
+    // permits back means every connection has finished.
+    let all = u32::try_from(config.max_connections).unwrap_or(u32::MAX);
+    let done = tokio::time::timeout(config.shutdown_grace, slots.acquire_many(all))
+        .await
+        .is_ok();
+    if done {
+        info!("all connections closed");
+    } else {
+        let left = config.max_connections - slots.available_permits();
+        warn!(
+            left,
+            "shutdown grace period over; closing remaining connections"
+        );
+    }
+    done
+}
+
+/// Connection counts per IP address, for `max_connections_per_ip`.
+///
+/// A plain `Mutex<HashMap>`: it's touched twice per connection (accept and
+/// close), never on the message path, so contention doesn't matter. The map
+/// only holds addresses with at least one open connection, so its size is
+/// bounded by `max_connections`.
+#[derive(Debug)]
+struct IpSlots {
+    max: usize,
+    counts: Mutex<HashMap<IpAddr, usize>>,
+}
+
+/// One connection's claim on its IP's count; gives it back when dropped.
+#[derive(Debug)]
+struct IpSlot {
+    slots: Arc<IpSlots>,
+    ip: IpAddr,
+}
+
+impl IpSlots {
+    fn new(max: usize) -> Self {
+        Self {
+            max,
+            counts: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// `lock()` fails only if another thread panicked while holding the
+    /// lock ("poisoned"). The counts stay consistent either way, so we take
+    /// the data back instead of propagating the panic.
+    fn counts(&self) -> std::sync::MutexGuard<'_, HashMap<IpAddr, usize>> {
+        self.counts.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<IpSlot> {
+        let mut counts = self.counts();
+        let count = counts.entry(ip).or_insert(0);
+        if *count >= self.max {
+            return None;
+        }
+        *count += 1;
+        Some(IpSlot {
+            slots: Arc::clone(self),
+            ip,
+        })
+    }
+}
+
+impl Drop for IpSlot {
+    fn drop(&mut self) {
+        let mut counts = self.slots.counts();
+        if let Some(count) = counts.get_mut(&self.ip) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counts.remove(&self.ip);
+            }
+        }
     }
 }
 
@@ -211,6 +347,36 @@ impl AcceptBackoff {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ip_slots_count_and_release() {
+        let slots = Arc::new(IpSlots::new(2));
+        let a: IpAddr = [10, 0, 0, 1].into();
+        let b: IpAddr = [10, 0, 0, 2].into();
+        let first = slots.try_acquire(a).unwrap();
+        let _second = slots.try_acquire(a).unwrap();
+        assert!(
+            slots.try_acquire(a).is_none(),
+            "third from the same IP refused"
+        );
+        assert!(slots.try_acquire(b).is_some(), "other IPs unaffected");
+        drop(first);
+        assert!(
+            slots.try_acquire(a).is_some(),
+            "a closed connection frees its slot"
+        );
+    }
+
+    #[test]
+    fn ip_slots_map_shrinks_back() {
+        let slots = Arc::new(IpSlots::new(1));
+        let ip: IpAddr = [192, 168, 1, 9].into();
+        drop(slots.try_acquire(ip).unwrap());
+        assert!(
+            slots.counts().is_empty(),
+            "no entry left for an IP with no connections"
+        );
+    }
 
     #[tokio::test(start_paused = true)]
     async fn accept_backoff_doubles_up_to_a_second() {

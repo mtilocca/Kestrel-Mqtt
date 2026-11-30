@@ -4,14 +4,8 @@
 
 pub mod broker;
 pub mod completions;
+/// Connection flags and helpers shared by `pub` and `sub` (Writer A).
+pub mod conn;
 pub mod health;
 pub mod pub_cmd;
 pub mod sub;
-
-use std::process::ExitCode;
-
-/// Exit code for a subcommand that the skeleton doesn't implement yet.
-fn not_implemented(name: &str) -> ExitCode {
-    eprintln!("kestrel {name}: not implemented yet (Phase 5 in progress)");
-    ExitCode::from(2)
-}

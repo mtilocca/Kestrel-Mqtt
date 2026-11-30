@@ -11,6 +11,8 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 
 mod cmd;
+mod config;
+mod logging;
 
 /// A lightweight, secure-by-default MQTT 5 broker and its tools.
 #[derive(Debug, Parser)]

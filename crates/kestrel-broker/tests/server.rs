@@ -39,6 +39,15 @@ async fn start(config: BrokerConfig) -> SocketAddr {
     addr
 }
 
+/// Every test client connects from 127.0.0.1, so tests with more clients
+/// than `max_connections_per_ip` (32) lift that limit.
+fn all_from_localhost() -> BrokerConfig {
+    BrokerConfig {
+        max_connections_per_ip: 1000,
+        ..BrokerConfig::default()
+    }
+}
+
 /// TCP connect + MQTT CONNECT; returns the client after a successful CONNACK.
 async fn connect(addr: SocketAddr, client_id: &str) -> Client {
     let stream = TcpStream::connect(addr).await.expect("tcp connect");
@@ -78,7 +87,7 @@ async fn connect_ping_disconnect_over_tcp() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hundred_concurrent_clients() {
-    let addr = start(BrokerConfig::default()).await;
+    let addr = start(all_from_localhost()).await;
     // `JoinSet` runs many tasks concurrently and collects their results,
     // like Go's `errgroup`.
     let mut clients = JoinSet::new();
@@ -230,7 +239,7 @@ async fn takeover_over_tcp() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e1_hundred_clients_pub_sub() {
     const N: usize = 100;
-    let addr = start(BrokerConfig::default()).await;
+    let addr = start(all_from_localhost()).await;
     let ready = Arc::new(Barrier::new(N));
     let mut clients = JoinSet::new();
     for i in 0..N {

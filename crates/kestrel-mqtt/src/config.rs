@@ -3,6 +3,8 @@
 use core::num::{NonZeroU16, NonZeroU32};
 use core::time::Duration;
 
+use tokio_util::sync::CancellationToken;
+
 use crate::budget::{HandshakeLimit, ReadBudget};
 
 // Compile-time constants: `NonZeroU32::new` returns an Option, and in a
@@ -139,6 +141,13 @@ pub struct ConnectionConfig {
     /// Cap on concurrent handshakes (see [`HandshakeLimit`]). `None` (the
     /// default, used by tests) = no cap; the broker sets one.
     pub handshakes: Option<HandshakeLimit>,
+    /// Graceful shutdown (ADR-052). When this token is cancelled, a connected
+    /// client gets DISCONNECT `0x8B` Server shutting down and the connection
+    /// ends; one still waiting for its CONNECT is simply closed. A
+    /// `CancellationToken` is a cheap, cloneable "stop" flag: every clone sees
+    /// the cancellation, and `cancelled().await` waits for it. `None` (tests)
+    /// = never shut down.
+    pub shutdown: Option<CancellationToken>,
 }
 
 impl Default for ConnectionConfig {
@@ -167,6 +176,7 @@ impl Default for ConnectionConfig {
             slow_client_timeout: Duration::from_secs(5),
             inflight_stall_timeout: Duration::from_secs(60),
             handshakes: None,
+            shutdown: None,
         }
     }
 }

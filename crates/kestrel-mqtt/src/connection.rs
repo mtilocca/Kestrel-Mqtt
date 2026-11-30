@@ -105,6 +105,10 @@ pub enum Closed {
     Read(ReadError),
     /// Writing failed, or a packet didn't fit the client's Maximum Packet Size.
     Write(WriteError),
+    /// The broker shut down before this client finished connecting (it is
+    /// closed without a CONNACK; a connected client gets
+    /// `ServerDisconnect(ServerShuttingDown)` instead).
+    ServerShutdown,
 }
 
 /// Runs one client connection to completion.
@@ -210,8 +214,23 @@ fn unsent(parked: Option<Delivery>, outbox: &mut OutboxReceiver) -> Vec<Delivery
 /// (ADR-022), so it lives in one place.
 fn will_on_close(closed: &Closed, will: Option<kestrel_core::Will>) -> Option<kestrel_core::Will> {
     match closed {
-        Closed::ClientDisconnect(ReasonCode::Success) => None,
+        // Broker shutdown (ADR-052): the client did nothing wrong, every
+        // subscriber is being disconnected at the same moment, and sessions
+        // live in memory until Phase 9, so a Will would reach nobody and
+        // would wrongly signal a device failure. Not published.
+        Closed::ClientDisconnect(ReasonCode::Success)
+        | Closed::ServerDisconnect(ReasonCode::ServerShuttingDown)
+        | Closed::ServerShutdown => None,
         _ => will,
+    }
+}
+
+/// Waits until the broker shuts down, or forever without a shutdown token.
+/// Cancel-safe (it only waits), so it can sit in a `select!`.
+async fn shutdown_requested(config: &ConnectionConfig) {
+    match &config.shutdown {
+        Some(token) => token.cancelled().await,
+        None => core::future::pending().await,
     }
 }
 
@@ -389,6 +408,24 @@ where
 /// Re-sends a resumed session's in-flight packets (spec 4.4), in order. A
 /// PUBLISH now over the client's Maximum Packet Size (it may have changed)
 /// is dropped, as for a new delivery [MQTT-3.1.2-25].
+/// A resumed session may hold more in flight than the client's (new, lower)
+/// Receive Maximum allows: those re-sends wait in the session and go out here
+/// as acknowledgements make room (spec 4.9, Phase 4 audit §5).
+async fn send_deferred<S>(
+    framed: &mut Framed<S, MqttCodec>,
+    session: &mut Session,
+    config: &ConnectionConfig,
+) -> Result<(), Closed>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let packets: Vec<Packet> = std::iter::from_fn(|| session.next_deferred_resend()).collect();
+    if packets.is_empty() {
+        return Ok(());
+    }
+    resend_in_flight(framed, session, packets, config).await
+}
+
 async fn resend_in_flight<S>(
     framed: &mut Framed<S, MqttCodec>,
     session: &mut Session,
@@ -426,7 +463,13 @@ where
 {
     // `timeout` wraps the future `framed.next()`. If the deadline passes
     // first, the inner future is dropped (cancelled) and we get `Err(Elapsed)`.
-    let first = match tokio::time::timeout(config.connect_timeout, framed.next()).await {
+    // Raced against shutdown: an unauthenticated socket must not keep a
+    // shutting-down broker waiting for its connect timeout (ADR-052).
+    let next = tokio::select! {
+        next = tokio::time::timeout(config.connect_timeout, framed.next()) => next,
+        () = shutdown_requested(config) => return Err(Closed::ServerShutdown),
+    };
+    let first = match next {
         Err(_elapsed) => return Err(Closed::ConnectTimeout),
         Ok(None) => return Err(Closed::ConnectionLost),
         Ok(Some(result)) => result,
@@ -697,6 +740,9 @@ where
     let mut park_retry = None;
 
     loop {
+        if let Err(closed) = send_deferred(framed, session, config).await {
+            return closed;
+        }
         let in_flight = session.outbound_in_flight();
         let stall_deadline = stall.deadline(in_flight, config.inflight_stall_timeout);
         let retry_deadline = park_retry.filter(|_| pending.is_some() && in_flight == 0);
@@ -732,6 +778,8 @@ where
                 debug!(in_flight = session.outbound_in_flight(), "client stopped acknowledging");
                 return disconnect(framed, ReasonCode::QuotaExceeded, config).await;
             }
+            // Broker shutting down (ADR-052): DISCONNECT 0x8B, then return.
+            () = shutdown_requested(config) => return disconnect(framed, ReasonCode::ServerShuttingDown, config).await,
             () = tokio::time::sleep_until(idle_deadline.unwrap_or(large_check)), if idle_deadline.is_some() => {
                 debug!("keep-alive expired");
                 return disconnect(framed, ReasonCode::KeepAliveTimeout, config).await;
