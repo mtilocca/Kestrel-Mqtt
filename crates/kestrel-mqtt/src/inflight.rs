@@ -149,6 +149,16 @@ impl Outflight {
         self.entries.len()
     }
 
+    /// The window: most unacknowledged QoS 1/2 messages at once.
+    pub(crate) fn window(&self) -> usize {
+        self.window
+    }
+
+    /// Is this packet id still in flight?
+    pub(crate) fn contains(&self, id: PacketId) -> bool {
+        self.entries.contains_key(&id)
+    }
+
     /// Restores the state saved when the session's previous connection
     /// ended, and returns what must be re-sent first, in the original order
     /// (spec 4.4): the PUBLISH again with DUP = 1 and the *same* packet id

@@ -1,0 +1,31 @@
+[package]
+name = "kestrel-client"
+description = "MQTT 5 client: a no_std sans-I/O core (for microcontrollers) plus an optional tokio adapter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# The core is `no_std + alloc` (ADR-015, ADR-046). `tokio` adds the async
+# adapter used by `kestrel pub` / `kestrel sub` and the tests; it needs `std`.
+default = []
+tokio = ["std", "dep:tokio"]
+std = []
+
+[dependencies]
+kestrel-codec.workspace = true
+kestrel-topic.workspace = true
+bytes.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, optional = true, features = ["net", "io-util", "time", "sync", "rt", "macros"] }
+
+[dev-dependencies]
+proptest.workspace = true
+kestrel-broker.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "time", "sync", "rt", "rt-multi-thread", "macros", "test-util"] }

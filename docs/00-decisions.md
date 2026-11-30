@@ -871,6 +871,276 @@ mark as *Superseded* instead.
 
 ---
 
+### ADR-045 — First public release after Phase 6
+- **Context:** the broker has no TLS or authentication until Phase 6. A
+  public preview after Phase 5 was considered (docs/12-release-plan.md §7).
+- **Decision:** no public release before Phase 6. Phases 5–6 build the
+  artifacts (tarballs, Docker image) in CI without publishing them; **0.1.0**
+  is the first public release, after Phase 6, with tarballs, Docker image,
+  `.deb`, and the getting-started, configuration and security guides.
+- **Consequences:** the first thing users can download is safe to expose on
+  a network. The release plan's timeline follows this (§7).
+
+### ADR-046 — SDK: a client SDK for embedded systems only
+- **Context:** an SDK "for other languages" could mean bindings for PC
+  languages (Python, Node, Go), an embeddable broker, or a client for
+  microcontrollers. PC languages already have good MQTT 5 clients that work
+  with Kestrel.
+- **Decision:** the Kestrel SDK is a **client SDK for embedded systems**
+  (ESP32, STM32): the `no_std` client core (ADR-015) with Rust adapters
+  (`embassy-net`, `esp-idf`) and a C API (static library + `cbindgen`
+  header). No bindings for PC languages, no embeddable broker.
+- **Consequences:** the SDK reuses the fuzzed codec; TLS comes from the
+  platform (mbedTLS, `embedded-tls`). Order: Rust core (Phase 5) → ESP32
+  example → C API → STM32 example (docs/12-release-plan.md §5).
+
+---
+
+### ADR-047 — Client core API: sans-I/O, poll style, time as `u64` ms
+- **Context:** the client core (ADR-015) must run on tokio, `embassy-net`,
+  `esp-idf` and behind a C API (ADR-046). Each has its own sockets, timers
+  and threading; a core that owns any of them fits only one.
+- **Decision:** `kestrel_client::Client` owns no socket and no clock.
+  Input: `handle_bytes(&[u8], now)`, `handle_timeout(now)`, and calls
+  (`connect`, `publish`, `subscribe`, …). Output: `poll_transmit()` (bytes
+  to write) and `poll_event()` (`Connected`, `Message`, `Published`,
+  `Subscribed`, …), plus `next_deadline()` for the timer. Time is a
+  monotonic `u64` in milliseconds that the caller passes in (no
+  `Instant` in `no_std`). Errors are one `thiserror` enum (`ClientError`)
+  that works without `std`. The crate is `no_std + alloc` unless the `std`
+  or `tokio` feature is on, and CI builds it for `thumbv7em-none-eabihf`.
+- **Consequences:** every flow is unit-tested by feeding bytes and times,
+  with no sockets or sleeps; adapters are thin loops (read → feed, poll →
+  write, sleep until the deadline). Callers must drain `poll_transmit` /
+  `poll_event` after each input; forgetting is back-pressure, not loss
+  (ADR-048). The same shape as the broker's sans-I/O connection core.
+
+### ADR-048 — Client bounds, back-pressure and protocol choices
+- **Context:** a microcontroller has kilobytes, so every queue in the core
+  needs a limit, and the core must stay correct when one is hit.
+- **Decision:** limits in `ClientOptions`: `receive_maximum` (32, inbound
+  QoS 1/2 window, which also bounds the QoS 2 "awaiting PUBREL" set),
+  `max_inflight` (32, further capped by the server's Receive Maximum),
+  `max_pending_acks` (16 SUBSCRIBE/UNSUBSCRIBE), `max_events` (256) and
+  `max_transmit_buffer` (512 KiB). When the event queue or transmit buffer
+  is full, the core **stops decoding** (bytes stay buffered, and
+  `receive_capacity()` tells the adapter how much more it may feed) rather
+  than dropping anything; a full in-flight window returns `InflightFull`.
+  Inbound QoS 1/2 is acked automatically once the message is queued as an
+  event; QoS 2 is reported exactly once (duplicates are re-acked, not
+  re-delivered). On resume (Session Present 1) unacknowledged messages are
+  resent in their original order (PUBLISH with DUP, or PUBREL), but only
+  as many as the server's *new* Receive Maximum allows; the rest go out as
+  acks free slots, and new publishes wait behind them. Session Present 0
+  reports every in-flight message as `PublishFailed`. Topic aliases are
+  not used in either direction (we announce no Topic Alias Maximum; an
+  alias from the server is a protocol error, `0x94`).
+- **Consequences:** memory is bounded by configuration, a slow application
+  slows the TCP reader instead of growing a queue, and a server that
+  shrank its window after a restart is never overrun. Skipping aliases
+  costs a few bytes per message on the wire for much simpler state.
+
+### ADR-049 — Tokio adapter and `kestrel pub` / `kestrel sub`
+- **Context:** the CLI (docs/06-cli.md) and PC applications need an async
+  client; the core is sans-I/O.
+- **Decision:** feature `tokio` adds `AsyncClient`: one driver task owns the
+  `TcpStream` and the core (the actor pattern) and `select!`s over socket
+  reads, a bounded command channel (64) and the core's deadline. Methods
+  send a command with a `oneshot` reply: `publish` resolves on PUBACK /
+  PUBCOMP (QoS 0: once written) and waits for room when the window is
+  full; messages arrive on a bounded channel (1024), so a slow reader
+  back-pressures the socket. No automatic reconnect: the caller decides.
+  `kestrel pub` / `kestrel sub` use it on a single-threaded runtime.
+  Phase 5 defaults: host `localhost`, port 1884, plain TCP (TLS in
+  Phase 6). `pub` sends QoS 1/2 messages one at a time and fails if the
+  broker refuses one; `sub` prints the payload (`-v`: `topic payload`,
+  `--json`: one object per line, non-UTF-8 payloads as base64). `-c`
+  (persistent session) requires `-i` and, without `--session-expiry`, asks
+  for a session that never expires. Exit codes: 0 success (including
+  Ctrl-C, `-C` reached, a closed stdout pipe), 1 connection or protocol
+  failure (refused, unreachable, dropped, message/subscription refused,
+  `-W` before `-C` was reached), 2 usage.
+- **Consequences:** scripts can rely on exit codes; the actor keeps the
+  core single-owner with no locks. Not in Phase 5: `--wait-response`,
+  `--topic-alias`, `--format raw|verbose` and profiles from docs/06-cli.md,
+  and TLS flags (Phase 6).
+
+---
+
+### ADR-050 — Configuration: one TOML file, few env overrides, bounded values only
+- **Context:** Phases 2–4 added ~50 limits and memory budgets, all fixed in
+  code. Operators need to tune them per device without rebuilding, and a
+  bad value must not silently become "unlimited" on a 256 MB gateway.
+- **Decision:** `kestrel broker` reads one TOML file: `--config`, else
+  `$KESTREL_CONFIG`, else `/etc/kestrel/kestrel.toml` if it exists, else
+  built-in defaults (a file named explicitly must exist).
+  - Tables `[listener] [limits] [memory] [outbox] [sessions] [retained]
+    [wills] [log] [runtime]`; every key optional; `deny_unknown_fields`, so
+    a typo is an error, not an ignored setting.
+  - Human units: sizes `"256KiB"` (binary units only: `KB` is refused as
+    ambiguous), durations `"10s"`, `"5m"`, `"1d"`; plain integers mean
+    bytes / seconds.
+  - Every value has a range. Values that would make memory unbounded are
+    refused: a 0 budget, `max_keep_alive = 0` (no cap), a packet size above
+    MQTT's 268,435,455. Cross-checks: `small_packet_limit ≤
+    max_packet_size`, `max_connections_per_ip ≤ max_connections`,
+    `min_keep_alive ≤ max_keep_alive`.
+  - Errors name the file, line and column (toml spans) and exit with code
+    **2** (1 = runtime failure), so systemd's `RestartPreventExitStatus=2`
+    and scripts can tell "fix the config" from "crashed".
+  - Environment overrides, deliberately few (containers, quick changes):
+    `KESTREL_CONFIG`, `KESTREL_BIND`, `KESTREL_LOG`, `KESTREL_LOG_FORMAT`,
+    `KESTREL_WORKER_THREADS`, `KESTREL_MAX_CONNECTIONS`. Precedence: flags >
+    env > file > defaults.
+  - `sessions.max_session_expiry` sets both the connection's and the
+    router's cap (one value, two places that enforce it).
+  - At startup the broker logs the sum of the memory budgets (+ retained
+    bytes + `max_connections` × ~40 KiB) and warns if it exceeds the
+    optional `memory.memory_target`. `kestrel broker check-config` prints
+    the same sum and the effective config as a valid TOML file.
+  - `dist/kestrel.toml` lists every key with its default; a unit test keeps
+    it in sync with the code.
+- **Consequences:** no hot reload yet (restart to apply; Phase 7 admin
+  API). The config schema is part of the public interface from 0.1.0:
+  renaming a key needs a deprecation period.
+
+### ADR-051 — Logging: stderr only, text or JSON (answers Q11)
+- **Context:** Q11 asked journald, syslog, files with rotation, or stdout.
+  Kestrel runs under systemd, in Docker/Kubernetes, and on Yocto images.
+- **Decision:** logs go to **stderr** only, never to a file, as **text**
+  (default; ANSI colours only when stderr is a terminal) or **JSON**, one
+  object per line (`log.format`, `--log-format`, `KESTREL_LOG_FORMAT`).
+  Level from `log.level`, `KESTREL_LOG`, `--log-level` or `-v`/`-vv`.
+  stdout is reserved for command output (`check-config`).
+  Never logged, at any level: message payloads, passwords, auth data.
+- **Consequences:** journald, Docker and Kubernetes already collect stderr,
+  rotate and ship it: no rotation code, no file permissions, no disk
+  filling up on a device. Syslog users go through journald. Per-module
+  filters (`EnvFilter`) are left out for now (fewer dependencies); add
+  them if `debug` proves too noisy.
+
+### ADR-052 — Graceful shutdown; no Wills on shutdown
+- **Context:** systemd and `docker stop` send SIGTERM, then SIGKILL after a
+  timeout. Killing the broker outright leaves clients guessing (TCP reset)
+  and, with Wills, would tell every subscriber that every device failed.
+- **Decision:**
+  - SIGTERM or SIGINT cancels a `CancellationToken`. The accept loop stops
+    and drops the listener; every connection (through a child token in
+    `ConnectionConfig::shutdown`) sends **DISCONNECT 0x8B Server shutting
+    down** and closes; sockets that haven't finished CONNECT are just
+    closed (no DISCONNECT before CONNACK). The broker waits up to
+    `runtime.shutdown_grace` (default 5 s) for all connection tasks
+    (detected by getting every connection permit back), then exits **0**.
+  - A **second signal exits immediately** (code 130).
+  - **Wills are not published** when the broker shuts down (a deliberate
+    deviation from spec 3.1.2.5, which publishes a Will whenever the
+    server closes the connection without a client DISCONNECT 0x00): the
+    client did nothing wrong, every subscriber is disconnected at the same
+    moment so nobody would receive it, and sessions are in memory until
+    Phase 9, so a delayed Will could not survive the restart anyway.
+- **Consequences:** a clean, quick stop (measured: ~1 ms with clients
+  connected). Revisit the Will rule with persistence (Phase 9): a stored
+  delayed Will could then be published after a restart if the client
+  doesn't come back.
+
+### ADR-053 — Per-IP connection limit; packaging built in CI, not published
+- **Context:** the Phase 4 audit found one host could take every
+  connection slot, and that a resumed session could re-send more QoS 1/2
+  messages than the client's new Receive Maximum. Phase 5 also prepares
+  packaging (ADR-045: build, don't publish).
+- **Decision:**
+  - `limits.max_connections_per_ip` (default **32**): a connection from an
+    IP already at the limit is closed right after accept, like the global
+    limit. The count map only holds IPs with open connections (bounded by
+    `max_connections`). 32 leaves room for NAT'd device groups; behind a
+    proxy that hides client IPs, set it to `max_connections`.
+  - On resume, re-sends beyond the client's current Receive Maximum wait in
+    the session and go out, in order, as acknowledgements free the window
+    (spec 4.9).
+  - `dist/`: a hardened systemd unit (`DynamicUser`, `ProtectSystem=strict`,
+    syscall filter, no capabilities, `RestartPreventExitStatus=2`); an
+    example `kestrel.toml`; a multi-stage Dockerfile building a static musl
+    binary on Alpine into a `scratch` image (~1.6 MB), non-root (UID
+    10001), `HEALTHCHECK` with `kestrel health` (a real CONNECT/CONNACK).
+  - CI job `package`: static x86_64 musl binary (kept 7 days as a workflow
+    artifact) and the Docker image, built and smoke-tested, **not pushed**.
+- **Consequences:** a test or tool opening many connections from
+  127.0.0.1 must raise the per-IP limit. Image publishing (GHCR, Q15),
+  tarballs and `.deb` come with 0.1.0 after Phase 6.
+- **Phase 5 review:** behind Docker port publishing (the userland proxy,
+  some NAT setups) all clients can reach the broker from one address, the
+  bridge gateway, so the per-IP limit would cap the whole broker at 32.
+  `KESTREL_MAX_CONNECTIONS_PER_IP` overrides it without a config file (at
+  most `max_connections`), and the Dockerfile says so; host networking
+  avoids the issue. A refused connection logs one WARN per IP per minute,
+  the rest at debug (at most 1,024 addresses remembered), so a client
+  retrying in a loop can't flood the log.
+
+### ADR-054 — Default budgets fit a 256 MB device (Phase 5 review)
+- **Context:** the default memory budgets added up to **287 MiB** (six
+  32 MiB budgets, subscriptions 48, in-flight publishes 8, retained 32,
+  1,000 connections × ~40 KiB), more than the 256 MB device Kestrel is
+  built for, and pending Wills weren't counted at all.
+- **Decision:** smaller defaults, totalling **~183 MiB**:
+
+  | Budget | Before | Now | Why this much |
+  | --- | --- | --- | --- |
+  | `large_packet_budget` | 32 MiB | 32 MiB | unchanged: honest large publishes must not be refused (ADR-020) |
+  | `large_write_budget` | 32 MiB | 12 MiB | 48 concurrent 256 KiB writes; past it only slow subscribers' QoS 0 copies drop (ADR-029) |
+  | `inflight_budget` | 32 MiB | 12 MiB | 12 clients with a full 1 MiB window; past it deliveries park (ADR-041) |
+  | `outbox_budget` | 32 MiB | 12 MiB | overload protection: past it QoS 0 drops, QoS 1/2 back-pressure (ADR-021) |
+  | `session_queue_budget` | 32 MiB | 12 MiB | offline queues; past it messages are dropped and counted (ADR-031) |
+  | `subscription_budget` | 48 MiB | **44 MiB** | see below |
+  | `in_flight_publish_budget` | 8 MiB | 8 MiB | unchanged |
+  | `retained.max_bytes` | 32 MiB | 8 MiB | 10,000 retained messages of ~700 bytes; typical retained state is far smaller |
+  | `wills.max_pending` | 1,000 | 256 | × 16 KiB (`small_packet_limit`) = 4 MiB, now counted |
+  | connections (estimate) | 39 MiB | 39 MiB | 1,000 × 40 KiB, unchanged |
+  | **Total** | **287 MiB** (Wills not counted) | **~183 MiB** | |
+
+  - **Subscriptions:** ADR-028's normal load (1,000 clients × 100 filters
+    unique per client, ~400 bytes each) is charged ~38 MiB. 16 MiB would
+    refuse more than half of it, so the budget stays large enough to keep
+    it: 44 MiB leaves ~15% headroom (48 MiB had ~25%). The trade-off is
+    that the queue budgets above went to 12 MiB rather than 16: under
+    overload they drop or slow down sooner, while a subscription refused
+    in normal operation would be a functional failure.
+  - **Pending Wills** are counted in the memory summary as
+    `wills.max_pending × limits.small_packet_limit` (a Will comes from a
+    CONNECT, which is never larger than the pre-CONNACK limit). No separate
+    Will byte budget: the count limit already bounds it. Past
+    `max_pending`, a Will is published at once instead of waiting.
+  - `memory.memory_target` now defaults to **192 MiB**: the defaults stay
+    under it, and raising budgets or `max_connections` past it logs a
+    warning at startup (and in `check-config`).
+  - systemd `MemoryMax=200M`: just above the total, so a bug can't take the
+    whole device; raise it with the budgets.
+- **Consequences:** on bigger devices raise the budgets and
+  `memory_target` together. `README.md` and docs/01 §6 still mention the
+  old retained default (32 MiB); updated with the next docs pass.
+
+### ADR-055 — Client: nothing decoded is lost; unanswered requests fail (Phase 5 review)
+- **Context:** the review found three client-side failures: a server
+  DISCONNECT in the same read as earlier packets made the tokio adapter
+  drop the messages and acks before it (`kestrel pub -q 1` failed although
+  its PUBACK had arrived); SUBSCRIBE / UNSUBSCRIBE packet ids waiting for
+  an ack were never freed across reconnects, so after 16 lost connections
+  `subscribe` failed with `TooManyPending`; and a resumed session whose
+  server lowered its Maximum Packet Size failed the whole resume.
+- **Decision:**
+  - The adapter, on an error from `handle_bytes` / `handle_timeout`, first
+    hands over every event already decoded (messages, publish outcomes,
+    SUBACKs) and flushes queued acks (best effort), then returns the error.
+    `kestrel pub` treats a server DISCONNECT *after* all its messages were
+    sent and acknowledged as success (exit 0, with a note on stderr).
+  - On `connect` and `connection_lost`, every pending SUBSCRIBE /
+    UNSUBSCRIBE is reported as the new event `Event::RequestFailed` and its
+    packet id freed (MQTT 5 never answers them on a new connection).
+  - On resume, a held PUBLISH larger than the server's new Maximum Packet
+    Size is dropped with `PublishFailed { reason_code: Some(PacketTooLarge) }`;
+    the client stays connected and sends the remaining held messages.
+
+---
+
 ## Open questions (to answer when we reach the phase)
 
 These are **deliberately not assumed**. I'll ask you about each when we get there.
@@ -887,4 +1157,8 @@ These are **deliberately not assumed**. I'll ask you about each when we get ther
 | ~~Q8~~ | ~~AMQP version~~ | — | **Closed:** AMQP dropped (ADR-027). |
 | Q9 | Is there a **real product / device** this will ship in (affects CRA classification, support period)? | Phase 8 | |
 | Q10 | Should the broker support **bridging** to an upstream cloud broker (edge → cloud)? | Phase 7+ | Very common on gateways. |
-| Q11 | Logging target on device: journald, syslog, file with rotation, or stdout only? | Phase 5 | |
+| ~~Q11~~ | ~~Logging target on device~~ | — | **Closed:** stderr only, text or JSON (ADR-051). |
+| Q12 | **Project name**: is "Kestrel" free on crates.io, Docker Hub, trademarks? (Repository URL decided: `github.com/mtilocca/kestrel-mqtt`.) | before Phase 6 | Check before the first release. |
+| Q15 | **Registries**: GitHub Container Registry only, or also Docker Hub? APT repository self-hosted or a service? | Phase 6 / 1.0 | GHCR first; APT repo at 1.0 (docs/12 §8). |
+| Q16 | **Minimum supported Rust version** for building from source and for the SDK crates | Phase 6 | Latest stable − 2. |
+| Q17 | **First SDK boards**: which ESP32 variant (S3? RISC-V C3?) and which STM32 family? | Phase 5 (core) / after 0.1.0 (examples) | The boards you actually ship. |

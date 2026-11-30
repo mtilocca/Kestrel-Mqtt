@@ -1,0 +1,44 @@
+[package]
+name = "kestrel-cli"
+description = "The `kestrel` command: broker, pub, sub, health, completions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "kestrel"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true, features = ["std", "derive", "help", "usage", "error-context"] }
+# --- Writer B: `kestrel broker`, config, logging, health, completions ---
+kestrel-broker.workspace = true
+kestrel-codec = { workspace = true }
+kestrel-core.workspace = true
+kestrel-mqtt.workspace = true
+bytes = { workspace = true, features = ["std"] }
+clap_complete.workspace = true
+serde = { workspace = true, features = ["derive", "std"] }
+# `parse` + `serde`: read the config file; errors carry line/column spans.
+toml = { workspace = true, features = ["std", "parse", "serde"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "time", "macros", "signal", "io-util", "io-std"] }
+tokio-util = { workspace = true }
+tracing = { workspace = true, features = ["std"] }
+tracing-subscriber = { workspace = true, features = ["fmt", "ansi", "std", "json"] }
+# --- end Writer B ---
+# --- Writer A (pub/sub): the client library with its tokio adapter and
+# anyhow for errors in the binary (`bytes` and `tokio` are shared above).
+kestrel-client = { workspace = true, features = ["tokio"] }
+anyhow = { workspace = true, features = ["std"] }
+# --- end Writer A ---
+
+[dev-dependencies]
+# --- Writer B ---
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "time", "macros"] }
+# --- end Writer B ---

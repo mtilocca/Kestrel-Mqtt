@@ -35,7 +35,7 @@ as ADRs after the Phase 4 merge. Remaining open questions in §8.
 | --- | --- |
 | `kestrel-X.Y.Z-<target>.tar.gz` (binary, licenses, example config) | `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `armv7-unknown-linux-musleabihf` |
 | `kestrel_X.Y.Z_<arch>.deb` | `amd64`, `arm64`, `armhf` |
-| Docker image `ghcr.io/OWNER/kestrel:X.Y.Z` | `linux/amd64`, `linux/arm64`, `linux/arm/v7` |
+| Docker image `ghcr.io/mtilocca/kestrel-mqtt:X.Y.Z` | `linux/amd64`, `linux/arm64`, `linux/arm/v7` |
 | `SHA256SUMS`, signatures (cosign or minisign), SBOM (CycloneDX) | all of the above |
 
 * **Static musl binaries** for the tarballs and Docker (open question Q1:
@@ -170,7 +170,7 @@ site.
 
 | ID | Question | Needed by | Recommendation |
 | --- | --- | --- | --- |
-| Q12 | Final **project name and repository URL** (`OWNER/kestrel` is a placeholder in Cargo.toml, README, SECURITY.md)? Is "Kestrel" free (crates.io, Docker Hub, trademarks)? | before Phase 6 | check names now; it's cheap to change today |
+| Q12 | ~~Repository URL~~ **decided:** `github.com/mtilocca/kestrel-mqtt` (2026-11-30). Still open: is the name "Kestrel" free on crates.io, Docker Hub, trademarks? | before Phase 6 | check before the first release |
 | ~~Q13~~ | ~~SDK scope~~ | — | **Decided:** client SDK for embedded systems only (§5) |
 | ~~Q14~~ | ~~First public release~~ | — | **Decided:** after Phase 6 (§7) |
 | Q15 | **Registries:** GitHub Container Registry only, or also Docker Hub? APT repo self-hosted or a service (e.g. Cloudsmith, packagecloud)? | Phase 6 / 1.0 | GHCR first; APT repo at 1.0 |

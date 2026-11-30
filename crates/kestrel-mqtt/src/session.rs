@@ -33,7 +33,7 @@
 //! and hands all of it back as a [`ConnectionState`] when the connection
 //! ends, so a resumed session continues where it stopped.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use bytes::Bytes;
 use kestrel_codec::{
@@ -115,6 +115,10 @@ pub(crate) struct Session {
     /// Session Expiry Interval from the client's DISCONNECT, if it set one
     /// (spec 3.14.2.2.2): handed to the router, which applies it (C9).
     disconnect_expiry: Option<u32>,
+    /// Re-sends of a resumed session that don't fit the client's current
+    /// Receive Maximum (it may have lowered it since). Sent one by one as
+    /// acknowledgements make room ([`Session::next_deferred_resend`]).
+    deferred_resend: VecDeque<(PacketId, Packet)>,
 }
 
 /// An outbound window of `window` messages with the configured byte limits.
@@ -152,6 +156,7 @@ impl Session {
             alias_max: config.topic_alias_maximum,
             granted_expiry: 0,
             disconnect_expiry: None,
+            deferred_resend: VecDeque::new(),
         }
     }
 
@@ -181,17 +186,48 @@ impl Session {
     pub(crate) fn resume(&mut self, state: ConnectionState, now: Instant) -> Vec<Packet> {
         self.awaiting_pubrel
             .extend(state.inbound_awaiting_pubrel.iter().copied());
-        self.outflight
+        let mut packets: Vec<(PacketId, Packet)> = self
+            .outflight
             .resume(state.outbound)
             .into_iter()
             .map(|resend| match resend {
                 Resend::Publish {
                     delivery,
                     packet_id,
-                } => publish_packet(&delivery, Some(packet_id), true, now, true),
-                Resend::PubRel(id) => Packet::PubRel(PublishAck::new(id)),
+                } => (
+                    packet_id,
+                    publish_packet(&delivery, Some(packet_id), true, now, true),
+                ),
+                Resend::PubRel(id) => (id, Packet::PubRel(PublishAck::new(id))),
             })
-            .collect()
+            .collect();
+        // Spec 4.9: never more than the client's Receive Maximum unacknowledged
+        // at once, re-sends included. The client may have lowered it since the
+        // state was saved: the excess waits (in order) until acks make room.
+        let window = self.outflight.window();
+        if packets.len() > window {
+            self.deferred_resend.extend(packets.drain(window..));
+        }
+        packets.into_iter().map(|(_, packet)| packet).collect()
+    }
+
+    /// The next deferred re-send, if the window has room for it now. Entries
+    /// the client acknowledged in the meantime (it knew their ids from its
+    /// previous connection) are skipped.
+    pub(crate) fn next_deferred_resend(&mut self) -> Option<Packet> {
+        while let Some((id, _)) = self.deferred_resend.front() {
+            if self.outflight.contains(*id) {
+                break;
+            }
+            self.deferred_resend.pop_front();
+        }
+        let waiting = self.deferred_resend.len();
+        let sent = self.outflight.len().saturating_sub(waiting);
+        if waiting > 0 && sent < self.outflight.window() {
+            self.deferred_resend.pop_front().map(|(_, packet)| packet)
+        } else {
+            None
+        }
     }
 
     /// Room in the outbound QoS 1/2 window?
@@ -1220,6 +1256,52 @@ mod tests {
             s.handle(Packet::Disconnect(Disconnect::new(ReasonCode::Success))),
             Action::ClientDisconnected(ReasonCode::Success)
         );
+    }
+
+    /// A session resumed with a lower client Receive Maximum re-sends only
+    /// what fits; the rest follows as acknowledgements make room (spec 4.9).
+    #[test]
+    fn resume_respects_a_lowered_receive_maximum() {
+        let config = ConnectionConfig::default();
+        let now = Instant::now();
+        let delivery = |n: u8| Delivery {
+            message: Arc::new(message_from_publish(
+                TopicName::parse("t").unwrap(),
+                Publish::new(TopicName::parse("t").unwrap(), Bytes::from(vec![n])),
+                &client(),
+            )),
+            qos: QoS::AtLeastOnce,
+            retain: false,
+            subscription_identifiers: vec![],
+        };
+        // First connection: window 4, three QoS 1 messages sent, none acked.
+        let mut first = session().with_client_receive_maximum(&config, Some(4));
+        let mut ids = Vec::new();
+        for n in 0..3 {
+            let Delivered::Send(_, Some(id)) = first.deliver(&delivery(n), now) else {
+                panic!("not sent")
+            };
+            ids.push(id);
+        }
+        let state = first.into_state();
+
+        // Reconnect with Receive Maximum 1: one re-send now, two deferred.
+        let mut second = session().with_client_receive_maximum(&config, Some(1));
+        let resent = second.resume(state, now);
+        assert_eq!(resent.len(), 1);
+        assert!(matches!(&resent[0], Packet::Publish(p) if p.packet_id == Some(ids[0]) && p.dup));
+        assert!(second.next_deferred_resend().is_none(), "window full");
+
+        // Each PUBACK frees the window for the next one, in order.
+        for pair in ids.windows(2) {
+            second.handle(Packet::PubAck(PublishAck::new(pair[0])));
+            let next = second.next_deferred_resend().expect("room after the ack");
+            assert!(matches!(&next, Packet::Publish(p) if p.packet_id == Some(pair[1]) && p.dup));
+            assert!(second.next_deferred_resend().is_none(), "window full again");
+        }
+        second.handle(Packet::PubAck(PublishAck::new(ids[2])));
+        assert!(second.next_deferred_resend().is_none(), "nothing left");
+        assert_eq!(second.outbound_in_flight(), 0);
     }
 }
 

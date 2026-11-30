@@ -24,8 +24,8 @@ HOST=127.0.0.1
 LOG="$(mktemp "${TMPDIR:-/tmp}/kestrel-interop.XXXXXX")"
 FAILED=0
 
-cargo build -q -p kestrel-broker || exit 1
-KESTREL_LOG=debug target/debug/kestrel-broker "$HOST:$PORT" >"$LOG" 2>&1 &
+cargo build -q -p kestrel-cli || exit 1
+KESTREL_CONFIG=/dev/null KESTREL_LOG=debug target/debug/kestrel broker --bind "$HOST:$PORT" >"$LOG" 2>&1 &
 BROKER=$!
 trap 'kill $BROKER 2>/dev/null; wait $BROKER 2>/dev/null' EXIT
 
