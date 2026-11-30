@@ -282,6 +282,171 @@ mark as *Superseded* instead.
   payload `Bytes` keeps its whole receive allocation alive, and must count
   retained Wills and queued messages against a memory budget of their own.
 
+### ADR-021 — Router fan-out: try_send, three outbox limits, one budget
+- **Context:** Phase 3 fans each PUBLISH out to every matching subscriber
+  through one router task (actor, docs/01 §4). A subscriber that doesn't read
+  must not stall the router, and queued messages must not grow without bound
+  on a 256 MB device. A count limit alone isn't enough (1,000 × 256 KB).
+- **Decision:**
+  1. The router never awaits a connection: deliveries are `try_send` into a
+     per-connection outbox. If a limit is hit, the QoS 0 delivery is dropped
+     and counted (`RouterStats::dropped_deliveries`).
+  2. Each outbox is bounded by **messages** (default 1,000, docs/01 §6) and
+     **bytes** (default 1 MiB, by `Message::size`). One message larger than
+     the byte limit is still accepted into an *empty* outbox, so every
+     message can make progress.
+  3. A **broker-wide byte budget** for everything queued (default 32 MiB,
+     `RouterConfig::outbox_budget_bytes`). A message fanned out to N
+     subscribers is one `Arc` in memory, so it is charged **once** (an
+     `Arc<Charge>` shared by its queued copies) and released when the last
+     copy is received or its outbox is dropped. If it doesn't fit, nobody
+     gets it.
+  4. Disconnect orders (takeover) use a separate control lane that the
+     receiver checks first, so a full queue can't hold up `0x8E`.
+- **Why 32 MiB:** the same size as the retained store and Phase 2's
+  large-packet budget. Worst case for Phase 3's new state is then about
+  64 MiB on top of Phase 2's ~65 MB, ~130 MB in all, which leaves headroom
+  on a 256 MB gateway. Tunable down for smaller devices.
+- **Consequences:** under overload, QoS 0 subscribers lose messages instead
+  of the broker running out of memory or slowing every client down. QoS 1/2
+  (Phase 4) will need flow control instead of dropping (Receive Maximum,
+  offline queues).
+
+### ADR-022 — Takeover and Wills without sessions (Phase 3)
+- **Context:** Phase 3 has no session state (Phase 4). Spec 3.1.4: a CONNECT
+  with a client id already connected closes the old connection (`0x8E`).
+  Spec 3.1.2.5: the Will is published when the connection closes without a
+  normal DISCONNECT, after the Will Delay Interval, *unless* a new connection
+  for the same client id is opened before the delay elapses.
+- **Decision:**
+  - Takeover: the old connection gets `Outbound::Disconnect(SessionTakenOver)`
+    on its control lane; its subscriptions are removed (no sessions). Its
+    later `disconnect(old_connection, ..)` is ignored entirely, **including
+    its Will**: the client id is clearly alive, which is what a Will signals.
+    For a non-zero delay this is exactly the spec rule; for delay 0 the spec
+    is ambiguous and we choose not to publish.
+  - Delayed Wills wait in the router (timer inside the actor's `select!`),
+    one per client id; reconnecting cancels it. Delay capped at
+    `max_will_delay_secs` (default 1 day, docs/01 §6).
+  - At most `max_pending_wills` (default 1,000, the connection limit) wait at
+    once. Beyond that a Will is published immediately rather than lost
+    (counted in `RouterStats::wills_published_early`).
+- **Consequences:** bounded memory for wills. Phase 4 (sessions) must revisit:
+  publish at the earlier of Will Delay and Session Expiry, and decide
+  takeover with Clean Start = 1 vs 0. Until then the connection side should
+  pass `delay_secs = min(Will Delay, Session Expiry)` it grants.
+
+### ADR-023 — Subscription tree and retained store
+- **Context:** fan-out must find matching subscriptions without testing every
+  filter; retained messages must be found by filter on SUBSCRIBE; both must
+  stay bounded and must not crash on hostile input.
+- **Decision:**
+  - `kestrel_topic::SubscriptionTree<V>`: a trie over topic levels (literal
+    children in a `BTreeMap`, a `+` child, `#` values per node). `no_std`
+    (`BTreeMap` needs only `alloc`; it also can't be degraded by colliding
+    keys). Matching, removal **and dropping** are iterative: a recursive walk
+    or the default recursive `Drop` overflowed the stack on a 30,000-level
+    filter in testing, which would abort the broker. Property-tested against
+    brute-force `matches()`.
+  - One delivery per client per publish even when several of its filters
+    match, carrying all their Subscription Identifiers. Its RETAIN flag is
+    the published flag if any matching subscription has Retain As Published.
+  - `RetainedStore` trait (Phase 9 adds disk) with `MemoryRetainedStore`:
+    10,000 messages / 32 MiB. Over a limit the new message is refused *and*
+    the topic's previous value removed, so subscribers never get a stale
+    value. Lookups scan the store (≤ 10,000 entries); an index can follow if
+    Phase 7 benchmarks ask for it. No Local doesn't apply to retained
+    messages sent on SUBSCRIBE (stored state, not a forwarded publish).
+  - Every subscription is granted QoS 0 in Phase 3; `$share/` filters are
+    refused (`SharedNotSupported`) until Phase 4.
+- **Consequences:** fan-out cost depends on topic depth and matches, not on
+  the number of subscriptions. Retained expiry (Message Expiry Interval) is
+  not implemented yet (Phase 4).
+
+---
+
+### ADR-024 — The connection asks the router; the session stays synchronous
+- **Context:** Phase 3 routes SUBSCRIBE / UNSUBSCRIBE / PUBLISH through the
+  async `RouterHandle`, but `Session` is deliberately sync and I/O-free
+  (ADR-017), and the connection loop must also deliver what the router sends.
+- **Decision:** `Session::handle` returns *requests* (`Action::Subscribe`,
+  `Action::Unsubscribe`, `Action::Publish { message, ack }`); the connection
+  makes the router call and builds SUBACK / UNSUBACK from the answer with pure
+  functions (`suback`, `unsuback`). The loop's `select!` has three branches:
+  socket (`framed.next()`), outbox (`outbox.recv()`), timers. Branches only
+  report an `Event`; every send happens after `select!`, never inside it (a
+  cancelled half-write would corrupt the stream). PUBLISH payloads and
+  Correlation Data are copied once into their own `Bytes`
+  (`message_from_publish`) so queued or retained messages don't pin the
+  publisher's read buffer (ADR-020). PUBACK / PUBREC now answer Success; a QoS 2
+  retransmission (same id before PUBREL) is acknowledged again but not
+  forwarded twice. A client PUBLISH carrying Subscription Identifiers is a
+  protocol error ([MQTT-3.3.4-6]).
+- **Consequences:** the protocol rules stay unit-testable without sockets.
+  The connection waits on the router for SUBSCRIBE / UNSUBSCRIBE replies and
+  when the router's command channel is full (back-pressure on publishers); the
+  router never waits on a connection. If the router stops, clients get
+  DISCONNECT `0x8B` Server shutting down.
+
+### ADR-025 — Wills: published unless DISCONNECT 0x00; no sessions, so no delay
+- **Context:** spec 3.1.2.5 / 3.14.4: the Will is published when the
+  connection closes, except after the client's DISCONNECT with reason `0x00`.
+  Spec 3.1.3.2.2: it is published when the Will Delay Interval ends *or* the
+  session ends, whichever comes first.
+- **Decision:** on every exit path the connection calls
+  `router.disconnect(connection, will)` with the Will for any close except
+  `Closed::ClientDisconnect(Success)`: lost connection, keep-alive timeout,
+  protocol errors, write failures, DISCONNECT `0x04` (what `mosquitto_sub`
+  sends on Ctrl-C) or any other client reason. On a takeover the Will is
+  passed too; the router discards it (ADR-022), so that rule lives in one
+  place. Phase 3 keeps no sessions: CONNACK answers a client asking for a
+  non-zero Session Expiry with Session Expiry Interval 0 (the value the server
+  uses, spec 3.2.2.3.2), Session Present is always 0, and so the Will's
+  effective delay is min(Will Delay, 0) = 0: `Will::delay_secs` is always 0
+  for now.
+- **Consequences:** Wills go out immediately in Phase 3; the router's delay
+  machinery (router ADRs 021–023) is exercised by its unit tests until Phase 4
+  sessions grant a real Session Expiry, at which point `delay_secs` becomes
+  `min(Will Delay Interval, granted Session Expiry)`.
+
+### ADR-026 — CONNACK in Phase 3, and what deliveries look like
+- **Context:** CONNACK must only advertise what the broker does (ADR-018).
+- **Decision:** Retain Available, Wildcard Subscription Available and
+  Subscription Identifiers Available are left **absent**, which means
+  "supported" (spec defaults); Shared Subscription Available stays 0
+  (Phase 4); Topic Alias Maximum stays absent (= 0, no aliases). The Phase 2
+  refusals of retained PUBLISH (`0x9A`), retained Wills (`0x9A`) and
+  Subscription Identifiers (`0xA1`) are removed. Deliveries are always sent at
+  **QoS 0** without a packet id (QoS 1/2 delivery needs per-subscriber retry
+  state, Phase 4), with the RETAIN flag and Subscription Identifiers the
+  router put in the `Delivery`. A delivery bigger than the client's Maximum
+  Packet Size is discarded silently ([MQTT-3.1.2-25]; the connection
+  continues), whereas a too-big *reply* still ends the connection with
+  DISCONNECT `0x95`.
+- **Consequences:** `mosquitto_pub -r` keeps RETAIN set and late subscribers
+  get retained messages. SUBACK grants QoS 0 whatever was asked (the router
+  decides), so a client asking for QoS 1 sees "Granted QoS 0".
+
+---
+
+### ADR-027 — Protocols: MQTT 5 and DDS only (AMQP dropped)
+- **Context:** Phase 10 planned "DDS and AMQP lite". The product targets
+  embedded systems: MQTT for devices, gateways and the cloud; DDS for robots,
+  vehicles and ROS 2. AMQP is a data-centre / enterprise protocol with little
+  use on embedded devices.
+- **Decision:** Kestrel supports **MQTT 5 and DDS only**. DDS support is an
+  **MQTT ↔ DDS bridge** (Kestrel joins a DDS domain as one participant), not
+  an own RTPS implementation. Candidate library: `hdds` (pure Rust,
+  Apache-2.0 OR MIT), to be confirmed by the Phase 10.1 spike against
+  `rustdds` and `dust_dds` (open question Q7).
+- **Consequences:** about 10 weeks of AMQP work removed from Phase 10. The
+  bridge is a router client behind a `dds` Cargo feature, so MQTT-only
+  builds don't grow. The library sits behind a `DdsBackend` trait, so it can
+  be replaced. `kestrel-core` needs only small changes for the bridge
+  (content type, bridge identity, loop prevention). The full
+  "protocol-neutral core" refactor planned for AMQP is no longer needed.
+  Plan: [docs/08](08-future-protocols.md).
+
 ---
 
 ## Open questions (to answer when we reach the phase)
@@ -296,8 +461,8 @@ These are **deliberately not assumed**. I'll ask you about each when we get ther
 | Q4 | **Certificate revocation**: CRL files, OCSP, or short-lived certs only? | Phase 6 | Embedded fleets often have no OCSP reachability; CRL file reload is the pragmatic default. |
 | Q5 | Do you need **MQTT over WebSockets** (browser dashboards)? | Phase 7+ | Adds `tokio-tungstenite`. |
 | Q6 | **Persistence backend**: `redb`, `fjall`, or a custom append-only log? Flash type (eMMC, SD, raw NAND/UBIFS)? | Phase 9 | Drives write-amplification strategy. |
-| Q7 | **DDS scope**: MQTT↔DDS bridge, or a native minimal DDS participant? Interop with ROS 2 needed? | Phase 10 | DDS is brokerless — see [08](08-future-protocols.md). |
-| Q8 | **AMQP version**: 1.0 (ISO standard, peer-to-peer capable) or 0-9-1 (RabbitMQ classic)? | Phase 10 | Recommendation: 1.0. |
+| Q7 | **DDS library**: `hdds`, `rustdds` or `dust_dds`? Does it support dynamic types in Rust, armv7, our `cargo deny` policy? Interop with ROS 2? | Phase 10.1 spike (can run earlier) | Scope decided in ADR-027 (MQTT ↔ DDS bridge); candidate `hdds`. See [08](08-future-protocols.md) §3. |
+| ~~Q8~~ | ~~AMQP version~~ | — | **Closed:** AMQP dropped (ADR-027). |
 | Q9 | Is there a **real product / device** this will ship in (affects CRA classification, support period)? | Phase 8 | |
 | Q10 | Should the broker support **bridging** to an upstream cloud broker (edge → cloud)? | Phase 7+ | Very common on gateways. |
 | Q11 | Logging target on device: journald, syslog, file with rotation, or stdout only? | Phase 5 | |

@@ -1,20 +1,23 @@
 //! The Kestrel broker: listens for TCP connections and runs one task per client.
 //!
 //! ```text
+//!   spawn_router ──► one router task (kestrel-core), shared by all connections
+//!
 //!   TcpListener::accept ──► at max_connections? ──yes──► drop the socket
 //!          ▲                       │ no
 //!          │                       ▼
-//!          │        tokio::spawn(handle_connection(stream))   one task per client
-//!          └──────────── loop ◄────┘                          (≈ `go handleConn(c)`)
+//!          │        tokio::spawn(handle_connection(stream, router))   one task per client
+//!          └──────────── loop ◄────┘                                  (≈ `go handleConn(c)`)
 //! ```
 //!
-//! Phase 2: no routing between clients yet (Phase 3), no TLS (Phase 6), no
-//! config file or graceful shutdown (Phase 5).
+//! Phase 3: messages are routed between clients at QoS 0. Not yet: TLS
+//! (Phase 6), config file or graceful shutdown (Phase 5).
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use kestrel_core::{RouterConfig, spawn_router};
 use kestrel_mqtt::{ConnectionConfig, ReadBudget, handle_connection};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
@@ -40,6 +43,9 @@ pub struct BrokerConfig {
     pub large_packet_budget: usize,
     /// Per-connection limits and timeouts.
     pub connection: ConnectionConfig,
+    /// Router limits: outbox sizes, subscriptions per client, retained
+    /// messages (docs/10-phase-3-plan.md §5).
+    pub router: RouterConfig,
 }
 
 impl Default for BrokerConfig {
@@ -51,6 +57,7 @@ impl Default for BrokerConfig {
             max_connections: 1000,
             large_packet_budget: 32 * 1024 * 1024,
             connection: ConnectionConfig::default(),
+            router: RouterConfig::default(),
         }
     }
 }
@@ -69,6 +76,10 @@ pub async fn serve(listener: TcpListener, config: BrokerConfig) {
     let slots = Arc::new(Semaphore::new(config.max_connections));
     // One pool for all connections (ADR-020).
     let budget = ReadBudget::new(config.large_packet_budget);
+    // The router task owns all routing state; every connection gets a cheap
+    // clone of the handle. It runs as long as any handle exists, i.e. as long
+    // as this loop does. (If it ever stops, connections get DISCONNECT 0x8B.)
+    let (router, _router_task) = spawn_router(config.router);
     let mut accept_errors = AcceptBackoff::default();
 
     loop {
@@ -102,14 +113,15 @@ pub async fn serve(listener: TcpListener, config: BrokerConfig) {
         let span = info_span!("conn", %peer, client_id = tracing::field::Empty);
         let connection_config = Arc::clone(&connection_config);
         let budget = budget.clone();
+        let router = router.clone();
 
         // `tokio::spawn` ≈ `go func() {...}()`: the task runs concurrently
         // and this loop goes straight back to accepting. `async move` moves
-        // `stream`, `permit` and the config into the task, which then owns
-        // them (that's what `'static` asks for).
+        // `stream`, `permit`, the config and the router handle into the task,
+        // which then owns them (that's what `'static` asks for).
         tokio::spawn(
             async move {
-                let closed = handle_connection(stream, connection_config, budget).await;
+                let closed = handle_connection(stream, connection_config, budget, router).await;
                 info!(?closed, "connection closed");
                 drop(permit); // free the slot (would happen anyway; explicit for clarity)
             }

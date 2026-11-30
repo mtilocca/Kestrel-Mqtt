@@ -1,11 +1,13 @@
 //! The connection task: one per client, from TCP accept to close.
 //!
 //! ```text
-//!   accept ─► wait for CONNECT (≤ connect_timeout, ≤ small_packet_limit) ─► CONNACK ─► loop:
-//!                 │                                              ├─ packet  → Session::handle → reply
-//!                 ├─ timeout / not CONNECT → close               ├─ silence > 1.5 × keep-alive → DISCONNECT 0x8D
-//!                 ├─ MQTT 3.x → 3.1.1 CONNACK "refused"          ├─ bad packet → DISCONNECT (reason code)
-//!                 └─ bad CONNECT → CONNACK (reason code)         └─ client DISCONNECT / EOF → close
+//!   accept ─► wait for CONNECT ─► CONNACK ─► router.connect ─► loop (select!):
+//!                 │                                   ├─ packet   → Session::handle → reply / ask the router
+//!                 ├─ timeout / not CONNECT → close    ├─ outbox   → PUBLISH to the client (Phase 3: QoS 0)
+//!                 ├─ MQTT 3.x → 3.1.1 refusal         │             or DISCONNECT 0x8E (session taken over)
+//!                 └─ bad CONNECT → CONNACK (reason)   ├─ silence > 1.5 × keep-alive → DISCONNECT 0x8D
+//!                                                     └─ DISCONNECT / EOF / error → close
+//!                                     then: router.disconnect(connection, Will if it must be published)
 //! ```
 //!
 //! # Async in one paragraph (for Go / C++ / Python readers)
@@ -24,11 +26,13 @@ use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::{Bytes, BytesMut};
+use bytes::BytesMut;
 use futures_util::{SinkExt, StreamExt};
 use kestrel_codec::{
     ConnAck, ConnAckProperties, Connect, DecodeError, Disconnect, Packet, PacketType, ReasonCode,
-    Will, WillProperties,
+};
+use kestrel_core::{
+    ClientId, ConnectionId, Delivery, DisconnectReason, Outbound, OutboxReceiver, RouterHandle,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::Instant;
@@ -39,7 +43,7 @@ use crate::budget::ReadBudget;
 use crate::client_id;
 use crate::codec::{MqttCodec, ReadError, WriteError};
 use crate::config::ConnectionConfig;
-use crate::session::{Action, Session};
+use crate::session::{self, Action, Session};
 
 /// Initial read buffer per connection (docs/01 §6). It grows to the size of
 /// a packet while that packet arrives (never beyond the current max packet
@@ -113,11 +117,13 @@ pub enum Closed {
 /// (it may move between threads) and `'static` (it can't borrow anything
 /// from the caller, who moves on immediately). That's why `config` comes in
 /// an `Arc`: a shared, reference-counted pointer every task can own a copy of.
-/// `budget` is the broker-wide pool for buffering large packets (ADR-020).
+/// `budget` is the broker-wide pool for buffering large packets (ADR-020), and
+/// `router` is this connection's handle to the router task (Phase 3).
 pub async fn handle_connection<S>(
     stream: S,
     config: Arc<ConnectionConfig>,
     budget: ReadBudget,
+    router: RouterHandle,
 ) -> Closed
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -129,13 +135,76 @@ where
     let mut framed = Framed::with_capacity(stream, codec, READ_BUFFER_INITIAL);
     *framed.write_buffer_mut() = BytesMut::with_capacity(WRITE_BUFFER_INITIAL);
 
-    match establish(&mut framed, &config).await {
-        Ok((session, keep_alive)) => run_session(&mut framed, session, keep_alive, &config).await,
-        Err(closed) => closed,
+    let Established {
+        session,
+        keep_alive,
+        client_id,
+        will,
+    } = match establish(&mut framed, &config).await {
+        Ok(established) => established,
+        Err(closed) => return closed,
+    };
+
+    // Register with the router. It hands back this connection's outbox, and
+    // if another connection already uses `client_id`, tells that one to close
+    // (session takeover, `0x8E`).
+    let connection = ConnectionId::new();
+    let Ok(mut outbox) = router.connect(client_id, connection).await else {
+        return disconnect(&mut framed, ReasonCode::ServerShuttingDown, &config).await;
+    };
+
+    let link = RouterLink {
+        router: &router,
+        connection,
+    };
+    let closed = run_session(
+        &mut framed,
+        session,
+        keep_alive,
+        &config,
+        &link,
+        &mut outbox,
+    )
+    .await;
+
+    // Tell the router we're gone, with the Will if it must be published. If
+    // the router has stopped there's nobody left to tell: ignore the error.
+    let _ = router
+        .disconnect(connection, will_on_close(&closed, will))
+        .await;
+    closed
+}
+
+/// Whether the Will is published when the connection ends with `closed`
+/// (spec 3.1.2.5): always, except after the client's DISCONNECT with reason
+/// `0x00` Normal disconnection, which deletes it [MQTT-3.14.4-3]. DISCONNECT
+/// `0x04` "Disconnect with Will Message" (what `mosquitto_sub` sends on
+/// Ctrl-C) and any other reason keep it. On a session takeover we still hand
+/// the Will over; the router discards it there (ADR-022: the client is
+/// evidently still alive), so that rule lives in one place.
+fn will_on_close(closed: &Closed, will: Option<kestrel_core::Will>) -> Option<kestrel_core::Will> {
+    match closed {
+        Closed::ClientDisconnect(ReasonCode::Success) => None,
+        _ => will,
     }
 }
 
-/// CONNECT → CONNACK. Returns the new session and the keep-alive.
+/// What a successful CONNECT leaves us with.
+struct Established {
+    session: Session,
+    keep_alive: u16,
+    client_id: ClientId,
+    will: Option<kestrel_core::Will>,
+}
+
+/// The router handle plus our identity in its eyes. Bundled because every
+/// router call needs both.
+struct RouterLink<'a> {
+    router: &'a RouterHandle,
+    connection: ConnectionId,
+}
+
+/// CONNECT → CONNACK. Returns the new session, keep-alive, client id and Will.
 ///
 /// The decoded `Connect` lives only inside this function: everything the
 /// session needs is copied out, and the rest is dropped before the session
@@ -145,7 +214,7 @@ where
 async fn establish<S>(
     framed: &mut Framed<S, MqttCodec>,
     config: &ConnectionConfig,
-) -> Result<(Session, u16), Closed>
+) -> Result<Established, Closed>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -161,16 +230,28 @@ where
     }
 
     let (connack, keep_alive) = accept(&connect, config);
-    let client_id = connack
+    // `ClientId` is an `Arc<str>`: one allocation, shared by the session, the
+    // router and the Will without copying the string again.
+    let client_id: ClientId = connack
         .properties
         .assigned_client_identifier
-        .clone()
-        .unwrap_or_else(|| connect.client_id.clone());
+        .as_deref()
+        .unwrap_or(&connect.client_id)
+        .into();
     let clean_start = connect.clean_start;
     // `*connect` moves the struct out of its `Box`; the pattern keeps only the
     // Will, and every other field is dropped at the end of this statement.
     let Connect { will, .. } = *connect;
-    let session = Session::new(config, will.map(detach_will));
+    // Spec 3.1.3.2.2: the Will goes out when its delay ends *or* when the
+    // session ends, whichever is first: min(Will Delay, granted Session
+    // Expiry). Phase 3 keeps no sessions (CONNACK grants Session Expiry 0,
+    // see `accept`), so the session ends with the connection and that minimum
+    // is always 0 (ADR-025). Phase 4 (sessions) turns this into a real `min`.
+    let will = will.map(|will| kestrel_core::Will {
+        delay_secs: 0,
+        ..session::will_from_connect(will, &client_id)
+    });
+    let session = Session::new(config, client_id.clone());
 
     send(framed, Packet::ConnAck(Box::new(connack)), config).await?;
 
@@ -183,24 +264,12 @@ where
     framed
         .codec_mut()
         .set_max_packet_size(config.max_packet_size.get());
-    Ok((session, keep_alive))
-}
-
-/// The Will in a form that doesn't pin the CONNECT's receive buffer: its
-/// `Bytes` fields are slices of that buffer, so they're copied into their own
-/// small allocations. (Phase 3 publishes it; Phase 2 only keeps it.)
-fn detach_will(will: Will) -> Will {
-    Will {
-        payload: Bytes::copy_from_slice(&will.payload),
-        properties: WillProperties {
-            correlation_data: will
-                .properties
-                .correlation_data
-                .map(|data| Bytes::copy_from_slice(&data)),
-            ..will.properties
-        },
-        ..will
-    }
+    Ok(Established {
+        session,
+        keep_alive,
+        client_id,
+        will,
+    })
 }
 
 /// Waits for the first packet, which must be a valid CONNECT.
@@ -250,11 +319,8 @@ fn refusal_reason(connect: &Connect, config: &ConnectionConfig) -> Option<Reason
     if connect.properties.authentication_method.is_some() {
         return Some(ReasonCode::BadAuthenticationMethod);
     }
-    // [MQTT-3.2.2-13]: we announce Retain Available = 0, so a Will that asks
-    // to be retained must be refused with 0x9A.
-    if connect.will.as_ref().is_some_and(|will| will.retain) {
-        return Some(ReasonCode::RetainNotSupported);
-    }
+    // (Phase 2 refused a Will with Retain = 1 here, because it announced
+    // Retain Available = 0. Retained messages are supported since Phase 3.)
     // Client ids are chosen by the client; cap them (ADR-020).
     if connect.client_id.len() > config.max_client_id_len {
         return Some(ReasonCode::ClientIdentifierNotValid);
@@ -341,18 +407,31 @@ fn accept(connect: &Connect, config: &ConnectionConfig) -> (ConnAck, u16) {
     connack.properties = ConnAckProperties {
         receive_maximum: Some(config.receive_maximum.get()),
         maximum_packet_size: Some(config.max_packet_size.get()),
-        // Honest about what Phase 2 can do (ADR-018). Absent properties keep
-        // their spec defaults: Topic Alias Maximum absent = 0 (no aliases),
-        // Wildcard Subscription absent = available (Phase 3 delivers them).
-        retain_available: Some(false),
+        // Honest about what the broker does (ADR-018, ADR-026). Absent
+        // properties keep their spec defaults: Retain Available, Wildcard
+        // Subscription Available and Subscription Identifiers Available are
+        // all "supported" when absent (true since Phase 3); Topic Alias
+        // Maximum absent = 0 (no aliases). Shared subscriptions: Phase 4.
         shared_subscription_available: Some(false),
-        subscription_identifiers_available: Some(false),
+        // No sessions are kept yet (Phase 4): the session ends with the
+        // connection. A client asking for a longer Session Expiry is told 0,
+        // the value the server actually uses (spec 3.2.2.3.2); without this
+        // the client's request would silently count as granted.
+        session_expiry_interval: connect
+            .properties
+            .session_expiry_interval
+            .filter(|requested| *requested > GRANTED_SESSION_EXPIRY)
+            .map(|_| GRANTED_SESSION_EXPIRY),
         assigned_client_identifier,
         server_keep_alive,
         ..ConnAckProperties::default()
     };
     (connack, keep_alive)
 }
+
+/// Session Expiry Interval the broker grants, in seconds: 0, the session ends
+/// when the connection does. Phase 4 (sessions) makes this configurable.
+const GRANTED_SESSION_EXPIRY: u32 = 0;
 
 /// Returns `(effective keep-alive, Server Keep Alive property to send)`.
 ///
@@ -365,18 +444,31 @@ fn negotiate_keep_alive(requested: u16, max: Option<u16>) -> (u16, Option<u16>) 
     }
 }
 
-/// The connected phase: read packets, answer them, watch the timers.
+/// What woke the connection loop up.
+enum Event {
+    /// A packet (or read error / EOF) from the client.
+    Packet(Option<Result<Packet, ReadError>>),
+    /// Something from the router (or `None`: the router is gone).
+    Outbound(Option<Outbound>),
+}
+
+/// The connected phase: read packets, answer them, deliver what the router
+/// sends, watch the timers.
 async fn run_session<S>(
     framed: &mut Framed<S, MqttCodec>,
     mut session: Session,
     keep_alive: u16,
     config: &ConnectionConfig,
+    link: &RouterLink<'_>,
+    outbox: &mut OutboxReceiver,
 ) -> Closed
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     // Spec 3.1.2.10: close if no packet arrives within 1.5 × Keep Alive.
     // An absolute deadline, moved forward each time a packet arrives.
+    // (Deliveries *to* the client don't count: keep-alive is about hearing
+    // from the client.)
     let idle_limit = (keep_alive > 0).then(|| Duration::from_millis(u64::from(keep_alive) * 1500));
     let mut idle_deadline = idle_limit.map(|limit| Instant::now() + limit);
 
@@ -390,12 +482,24 @@ where
         );
 
         // `select!` waits on several futures and runs the branch of whichever
-        // finishes first, like Go's `select`. The losing futures are dropped.
-        // That's safe here: `framed.next()` keeps partially received bytes in
-        // `framed`'s buffer, so cancelling it loses nothing ("cancel safe").
+        // finishes first, like Go's `select`. The losing futures are dropped,
+        // so every future in here must be "cancel safe" (lose nothing when
+        // dropped half-way):
+        // * `framed.next()` keeps partially received bytes in `framed`'s
+        //   buffer, so a packet half-read when another branch wins is simply
+        //   finished on the next round.
+        // * `outbox.recv()` (a tokio channel receive) either takes a delivery
+        //   or doesn't; a dropped call never loses one.
+        // * `sleep_until` just waits.
+        // Sending is deliberately NOT done in here: a write cancelled half-way
+        // would leave half a packet in the socket. So these branches only say
+        // *what happened* (an `Event`), and the sends happen below, after
+        // `select!` has finished, where only the write timeout can interrupt
+        // them (and that ends the connection anyway).
         // The `if` guard disables the keep-alive branch when keep-alive is off.
-        let next = tokio::select! {
-            next = framed.next() => next,
+        let event = tokio::select! {
+            next = framed.next() => Event::Packet(next),
+            outbound = outbox.recv() => Event::Outbound(outbound),
             () = tokio::time::sleep_until(idle_deadline.unwrap_or(large_check)), if idle_deadline.is_some() => {
                 debug!("keep-alive expired");
                 return disconnect(framed, ReasonCode::KeepAliveTimeout, config).await;
@@ -412,6 +516,16 @@ where
                 }
                 continue; // nothing due yet: recompute the deadlines and wait again
             }
+        };
+
+        let next = match event {
+            Event::Outbound(outbound) => {
+                if let Err(closed) = handle_outbound(framed, outbound, config).await {
+                    return closed;
+                }
+                continue;
+            }
+            Event::Packet(next) => next,
         };
 
         let packet = match next {
@@ -432,22 +546,140 @@ where
         }
         shrink_read_buffer(framed);
 
-        match session.handle(packet) {
-            Action::None => {}
-            Action::Reply(reply) => match send(framed, reply, config).await {
-                Ok(()) => {}
-                // A reply over the client's Maximum Packet Size isn't sent;
-                // say why with a 3-byte DISCONNECT (if even that doesn't fit,
-                // `disconnect` ends with a plain close).
-                Err(Closed::Write(WriteError::TooLargeForPeer { .. })) => {
-                    return disconnect(framed, ReasonCode::PacketTooLarge, config).await;
-                }
-                Err(closed) => return closed,
-            },
-            Action::Disconnect(reason) => return disconnect(framed, reason, config).await,
-            Action::ClientDisconnected(reason) => return Closed::ClientDisconnect(reason),
+        if let Err(closed) = act(framed, session.handle(packet), link, config).await {
+            return closed;
         }
     }
+}
+
+/// Carries out what the session decided. `Err` = the connection ends.
+async fn act<S>(
+    framed: &mut Framed<S, MqttCodec>,
+    action: Action,
+    link: &RouterLink<'_>,
+    config: &ConnectionConfig,
+) -> Result<(), Closed>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    match action {
+        Action::None => Ok(()),
+        Action::Reply(packet) => reply(framed, packet, config).await,
+        Action::Disconnect(reason) => Err(disconnect(framed, reason, config).await),
+        Action::ClientDisconnected(reason) => Err(Closed::ClientDisconnect(reason)),
+        // Router round trips. `RouterClosed` only happens when the broker is
+        // going down: tell the client with 0x8B and close.
+        Action::Subscribe {
+            packet_id,
+            requests,
+        } => match link.router.subscribe(link.connection, requests).await {
+            // SUBACK goes out now. Retained messages the router queued for
+            // these subscriptions wait in the outbox until the loop next reads
+            // it, so the client sees SUBACK first.
+            Ok(outcomes) => reply(framed, session::suback(packet_id, &outcomes), config).await,
+            Err(_closed) => Err(router_gone(framed, config).await),
+        },
+        Action::Unsubscribe { packet_id, filters } => {
+            match link.router.unsubscribe(link.connection, filters).await {
+                Ok(existed) => reply(framed, session::unsuback(packet_id, &existed), config).await,
+                Err(_closed) => Err(router_gone(framed, config).await),
+            }
+        }
+        Action::Publish { message, ack } => {
+            // Waits only if the router's command channel is full: that's
+            // back-pressure on a fast publisher, by design.
+            if link.router.publish(message).await.is_err() {
+                return Err(router_gone(framed, config).await);
+            }
+            match ack {
+                Some(ack) => reply(framed, ack, config).await,
+                None => Ok(()),
+            }
+        }
+    }
+}
+
+/// Sends a reply. A reply over the client's Maximum Packet Size isn't sent;
+/// say why with a 3-byte DISCONNECT (if even that doesn't fit, `disconnect`
+/// ends with a plain close).
+async fn reply<S>(
+    framed: &mut Framed<S, MqttCodec>,
+    packet: Packet,
+    config: &ConnectionConfig,
+) -> Result<(), Closed>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    match send(framed, packet, config).await {
+        Ok(()) => Ok(()),
+        Err(Closed::Write(WriteError::TooLargeForPeer { .. })) => {
+            Err(disconnect(framed, ReasonCode::PacketTooLarge, config).await)
+        }
+        Err(closed) => Err(closed),
+    }
+}
+
+/// Handles one item from the outbox. `Err` = the connection ends.
+async fn handle_outbound<S>(
+    framed: &mut Framed<S, MqttCodec>,
+    outbound: Option<Outbound>,
+    config: &ConnectionConfig,
+) -> Result<(), Closed>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    match outbound {
+        Some(Outbound::Deliver(delivery)) => deliver(framed, delivery, config).await,
+        Some(Outbound::Disconnect(DisconnectReason::SessionTakenOver)) => {
+            debug!("session taken over by a new connection");
+            Err(disconnect(framed, ReasonCode::SessionTakenOver, config).await)
+        }
+        // `DisconnectReason` is `#[non_exhaustive]`: reasons added later.
+        Some(Outbound::Disconnect(other)) => {
+            debug!(?other, "router closed the connection");
+            Err(disconnect(framed, ReasonCode::UnspecifiedError, config).await)
+        }
+        // The router dropped our outbox: it has stopped.
+        None => Err(router_gone(framed, config).await),
+    }
+}
+
+/// Sends one delivery as a PUBLISH.
+///
+/// A PUBLISH bigger than the client's Maximum Packet Size must not be sent
+/// [MQTT-3.1.2-25]; the spec lets the server discard it as if it had been
+/// sent, so the connection carries on (unlike a too-big *reply*, which ends
+/// it). A client that doesn't read makes the send hit `write_timeout`, which
+/// ends the connection: a slow subscriber costs at most that wait, and its
+/// bounded outbox fills up meanwhile, so the router drops instead of queuing.
+async fn deliver<S>(
+    framed: &mut Framed<S, MqttCodec>,
+    delivery: Delivery,
+    config: &ConnectionConfig,
+) -> Result<(), Closed>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    match send(framed, session::publish_for(delivery), config).await {
+        Ok(()) => Ok(()),
+        Err(Closed::Write(WriteError::TooLargeForPeer { size, max })) => {
+            debug!(
+                size,
+                max, "delivery larger than the client accepts: discarded"
+            );
+            Ok(())
+        }
+        Err(closed) => Err(closed),
+    }
+}
+
+/// The router has stopped (broker shutting down): DISCONNECT `0x8B`.
+async fn router_gone<S>(framed: &mut Framed<S, MqttCodec>, config: &ConnectionConfig) -> Closed
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    debug!("router gone");
+    disconnect(framed, ReasonCode::ServerShuttingDown, config).await
 }
 
 /// After a big packet, give its memory back: swap the read buffer for a
@@ -676,6 +908,104 @@ mod tests {
             before,
             "no reallocation per packet"
         );
+    }
+
+    fn will() -> kestrel_core::Will {
+        let publish = kestrel_codec::Publish::new(
+            kestrel_topic::TopicName::parse("status/c").unwrap(),
+            bytes::Bytes::from_static(b"gone"),
+        );
+        kestrel_core::Will {
+            message: session::message_from_publish(
+                kestrel_topic::TopicName::parse("status/c").unwrap(),
+                publish,
+                &ClientId::from("c"),
+            ),
+            delay_secs: 0,
+        }
+    }
+
+    #[test]
+    fn will_is_published_unless_the_client_disconnects_normally() {
+        // Deleted only by DISCONNECT 0x00 [MQTT-3.14.4-3].
+        assert_eq!(
+            will_on_close(&Closed::ClientDisconnect(ReasonCode::Success), Some(will())),
+            None
+        );
+        // Kept for 0x04 (mosquitto_sub's Ctrl-C), any other client reason,
+        // a lost connection, our own DISCONNECTs (including takeover 0x8E).
+        let keep = [
+            Closed::ClientDisconnect(ReasonCode::DisconnectWithWillMessage),
+            Closed::ClientDisconnect(ReasonCode::UnspecifiedError),
+            Closed::ConnectionLost,
+            Closed::WriteTimeout,
+            Closed::ServerDisconnect(ReasonCode::KeepAliveTimeout),
+            Closed::ServerDisconnect(ReasonCode::ProtocolError),
+            Closed::ServerDisconnect(ReasonCode::SessionTakenOver),
+        ];
+        for closed in keep {
+            assert_eq!(
+                will_on_close(&closed, Some(will())),
+                Some(will()),
+                "{closed:?}"
+            );
+        }
+        assert_eq!(will_on_close(&Closed::ConnectionLost, None), None);
+    }
+
+    fn delivery(payload_len: usize) -> Delivery {
+        let publish = kestrel_codec::Publish::new(
+            kestrel_topic::TopicName::parse("a/b").unwrap(),
+            bytes::Bytes::from(vec![b'x'; payload_len]),
+        );
+        Delivery {
+            message: Arc::new(session::message_from_publish(
+                kestrel_topic::TopicName::parse("a/b").unwrap(),
+                publish,
+                &ClientId::from("pub"),
+            )),
+            qos: kestrel_codec::QoS::AtMostOnce,
+            retain: false,
+            subscription_identifiers: vec![4],
+        }
+    }
+
+    #[tokio::test]
+    async fn delivery_is_sent_as_a_publish() {
+        let (client, server) = tokio::io::duplex(4096);
+        let mut server = Framed::new(server, MqttCodec::new(1 << 20));
+        let mut client = Framed::new(client, MqttCodec::new(1 << 20));
+
+        deliver(&mut server, delivery(5), &ConnectionConfig::default())
+            .await
+            .unwrap();
+        let Some(Ok(Packet::Publish(p))) = client.next().await else {
+            panic!("expected a PUBLISH");
+        };
+        assert_eq!(p.topic.unwrap().as_str(), "a/b");
+        assert_eq!(&p.payload[..], b"xxxxx");
+        assert_eq!(p.properties.subscription_identifiers, [4]);
+    }
+
+    /// [MQTT-3.1.2-25]: never send more than the client's Maximum Packet
+    /// Size. A too-big delivery is discarded; the connection carries on.
+    #[tokio::test]
+    async fn too_big_delivery_is_discarded_not_fatal() {
+        let (client, server) = tokio::io::duplex(4096);
+        let mut server = Framed::new(server, MqttCodec::new(1 << 20));
+        server.codec_mut().set_peer_max_packet_size(Some(64));
+        let mut client = Framed::new(client, MqttCodec::new(1 << 20));
+        let config = ConnectionConfig::default();
+
+        // Too big for the client: skipped, Ok(()).
+        deliver(&mut server, delivery(100), &config).await.unwrap();
+        // The next, small one still goes out, and it's the first thing the
+        // client receives (nothing of the big one leaked onto the wire).
+        deliver(&mut server, delivery(3), &config).await.unwrap();
+        let Some(Ok(Packet::Publish(p))) = client.next().await else {
+            panic!("expected a PUBLISH");
+        };
+        assert_eq!(&p.payload[..], b"xxx");
     }
 
     #[test]
