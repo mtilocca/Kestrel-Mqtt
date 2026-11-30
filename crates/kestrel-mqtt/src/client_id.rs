@@ -3,47 +3,62 @@
 //! MQTT 5 lets a client send a zero-length Client Identifier; the server then
 //! picks a unique one and returns it as Assigned Client Identifier.
 //!
-//! Format: `kestrel-{pid}-{start}-{n}` (hex), where `start` is the process
-//! start time and `n` a counter. Unique within one broker process, and very
-//! unlikely to repeat across restarts. Not secret and not unguessable: it is
-//! an identifier, not a credential. (Phase 4 persistent sessions may want a
-//! random component; revisit then.)
+//! **Unguessable, on purpose (ADR-039).** A client id is also the key to its
+//! persistent session: whoever connects with it (Clean Start 0) resumes that
+//! session, its subscriptions and its queued messages. The first version
+//! used `kestrel-{pid}-{start}-{counter}`: an attacker who got one assigned id
+//! could compute the previous and the next one, read another client's queued
+//! messages, or plant a session for the next client (Phase 4 security audit,
+//! finding C1, reproduced). Now the id carries 128 bits from the operating
+//! system's random number generator, so it can't be guessed.
+//!
+//! Format: `kestrel-` + 32 hex digits (40 characters). Until Phase 6 binds
+//! sessions to an authenticated identity, the id itself is the only secret
+//! protecting a persistent session; after that it's just an identifier.
 
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
-
-/// Counter shared by all connection tasks. Atomic, so tasks running on
-/// different threads can increment it without a lock.
-static NEXT: AtomicU64 = AtomicU64::new(0);
-
-/// Computed once, the first time an id is needed.
-static PREFIX: OnceLock<String> = OnceLock::new();
-
-/// Returns a new, unique client identifier.
-pub(crate) fn assign() -> String {
-    let prefix = PREFIX.get_or_init(|| {
-        let start = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        format!("kestrel-{:x}-{start:x}", std::process::id())
-    });
-    // `Relaxed`: we only need each call to get a different number, not any
-    // ordering with other memory operations.
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    format!("{prefix}-{n:x}")
+/// Returns a new, unguessable client identifier, or `None` if the operating
+/// system can't provide randomness (then the CONNECT is refused rather than
+/// handing out a predictable id).
+pub(crate) fn assign() -> Option<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).ok()?;
+    let mut id = String::with_capacity(8 + 32);
+    id.push_str("kestrel-");
+    for byte in bytes {
+        // `write!` to a String can't fail; format each byte as two hex digits.
+        use std::fmt::Write as _;
+        let _ = write!(id, "{byte:02x}");
+    }
+    Some(id)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
-    fn ids_are_unique_and_short() {
-        let a = assign();
-        let b = assign();
-        assert_ne!(a, b);
-        assert!(a.starts_with("kestrel-"));
-        assert!(a.len() <= 64, "{a} is short enough for any client");
+    fn ids_are_unique_random_and_short() {
+        let ids: HashSet<String> = (0..1000).map(|_| assign().unwrap()).collect();
+        assert_eq!(ids.len(), 1000, "no repeats");
+        for id in &ids {
+            assert!(id.starts_with("kestrel-"));
+            assert_eq!(id.len(), 40, "{id}: prefix + 128 bits in hex");
+            assert!(id[8..].chars().all(|c| c.is_ascii_hexdigit()));
+        }
+    }
+
+    /// The old ids were `prefix-counter`: knowing one gave the next. Now two
+    /// consecutive ids share nothing beyond the fixed prefix.
+    #[test]
+    fn consecutive_ids_are_unrelated() {
+        let a = assign().unwrap();
+        let b = assign().unwrap();
+        let common = a[8..]
+            .chars()
+            .zip(b[8..].chars())
+            .take_while(|(x, y)| x == y)
+            .count();
+        assert!(common < 8, "{a} vs {b}");
     }
 }

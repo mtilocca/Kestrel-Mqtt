@@ -247,6 +247,30 @@ impl OutboxReceiver {
         }
     }
 
+    /// Only the control lane: the next disconnect order, waiting without
+    /// taking any delivery. A connection uses this while it can't take
+    /// deliveries (its QoS 1/2 window is full), so a takeover order (`0x8E`)
+    /// still arrives at once instead of after the stall timeout (audit
+    /// finding C5). `None` when the router dropped this outbox.
+    ///
+    /// **Cancel-safe**, like `recv`.
+    pub async fn recv_control(&mut self) -> Option<DisconnectReason> {
+        self.control.recv().await
+    }
+
+    /// Takes every delivery still queued, oldest first, without waiting, and
+    /// closes the outbox to new ones. A connection that is ending calls this
+    /// so its QoS 1/2 deliveries go back to the session instead of being
+    /// discarded with the outbox (audit finding C3).
+    pub fn drain(&mut self) -> Vec<Delivery> {
+        self.data.close();
+        let mut drained = Vec::new();
+        while let Ok(queued) = self.data.try_recv() {
+            drained.push(self.take(queued));
+        }
+        drained
+    }
+
     /// Like `recv`, without waiting (for tests and the router's own checks).
     #[cfg(test)]
     pub(crate) fn try_recv(&mut self) -> Option<Outbound> {

@@ -154,7 +154,9 @@ pub enum SubscribeOutcome {
     Granted(QoS),
     /// Per-client subscription limit reached (SUBACK `0x97` Quota exceeded).
     QuotaExceeded,
-    /// `$share/...` filter, not supported until Phase 4 (SUBACK `0x9E`).
+    /// `$share/...` filter not supported (SUBACK `0x9E`). Since Phase 4 the
+    /// router supports shared subscriptions and no longer returns this; the
+    /// variant stays for compatibility.
     SharedNotSupported,
 }
 
@@ -164,7 +166,8 @@ pub struct Delivery {
     /// The shared message.
     pub message: Arc<Message>,
     /// QoS to deliver with: the minimum of the published QoS and the
-    /// subscription's granted QoS (always QoS 0 in Phase 3).
+    /// subscription's granted QoS (the highest granted QoS when several of
+    /// the client's subscriptions match, spec 3.3.4).
     pub qos: QoS,
     /// RETAIN flag as delivered: the published flag if Retain As Published,
     /// `true` for retained messages sent because of a new subscription,
@@ -218,6 +221,13 @@ pub struct Connected {
     /// (empty for a new session). The connection resends these first
     /// (spec 4.4): PUBLISH with DUP = 1, or PUBREL.
     pub resumed: ConnectionState,
+    /// Session Expiry Interval the router actually granted (seconds). It can
+    /// be lower than requested: capped by `RouterConfig::max_session_expiry_secs`,
+    /// or 0 when the broker already holds `max_persistent_sessions` and this
+    /// client had none (ADR-031). The connection must announce this value in
+    /// CONNACK (Session Expiry Interval property) when it differs from the
+    /// client's request.
+    pub granted_expiry_secs: u32,
 }
 
 /// Per-session QoS 1/2 state that must survive a reconnect (spec 4.1). The
@@ -233,6 +243,17 @@ pub struct ConnectionState {
     /// re-sent PUBLISH with one of these ids must not be routed again
     /// (exactly once).
     pub inbound_awaiting_pubrel: Vec<PacketId>,
+    /// QoS 1/2 deliveries the connection took from its outbox but never
+    /// sent (a delivery parked while the window was full, and whatever was
+    /// still queued in the outbox when the connection ended), oldest first.
+    /// They have no packet id yet: the router puts them back at the *front*
+    /// of the session queue, so nothing is lost and the order is kept
+    /// (audit findings C3, C8).
+    pub unsent: Vec<Delivery>,
+    /// Session Expiry Interval the client set in its DISCONNECT, if any
+    /// (spec 3.14.2.2.2). It replaces the one from CONNECT; 0 ends the
+    /// session now (audit finding C9).
+    pub session_expiry: Option<u32>,
 }
 
 /// One outbound QoS 1/2 delivery in flight.
@@ -262,6 +283,9 @@ pub enum InflightStage {
 pub enum DisconnectReason {
     /// Another connection connected with the same client id (`0x8E`).
     SessionTakenOver,
+    /// The client doesn't read fast enough: its QoS 1/2 messages filled its
+    /// outbox and its session queue (`0x97` Quota exceeded, ADR-032).
+    QuotaExceeded,
 }
 
 #[cfg(test)]

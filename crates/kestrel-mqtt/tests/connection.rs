@@ -146,13 +146,15 @@ async fn connect_ping_disconnect() {
     let p = &connack.properties;
     assert_eq!(p.receive_maximum, Some(32));
     assert_eq!(p.maximum_packet_size, Some(256 * 1024));
-    // Phase 3: retain and subscription identifiers are supported, which is
-    // what an *absent* property means (spec defaults); shared subs aren't yet.
+    // Retain, wildcards, subscription identifiers and (Phase 4) shared
+    // subscriptions are supported, which is what an *absent* property means
+    // (spec defaults). Maximum QoS absent = 2. Topic aliases: 16 (Phase 4).
     assert_eq!(p.retain_available, None);
     assert_eq!(p.subscription_identifiers_available, None);
     assert_eq!(p.wildcard_subscription_available, None);
-    assert_eq!(p.shared_subscription_available, Some(false));
-    assert_eq!(p.topic_alias_maximum, None, "absent = 0: no topic aliases");
+    assert_eq!(p.shared_subscription_available, None);
+    assert_eq!(p.maximum_qos, None);
+    assert_eq!(p.topic_alias_maximum, Some(16));
     assert_eq!(
         p.assigned_client_identifier, None,
         "client chose its own id"
@@ -405,14 +407,12 @@ async fn client_flows_go_through_the_router() {
         }),
     )
     .await;
+    // Phase 4: the router grants shared subscriptions too (QoS 0 asked).
     assert_eq!(
         recv(&mut client).await,
         Packet::SubAck(SubscribeAck::new(
             pid(1),
-            vec![
-                ReasonCode::Success,
-                ReasonCode::SharedSubscriptionsNotSupported
-            ]
+            vec![ReasonCode::Success, ReasonCode::Success]
         ))
     );
 
@@ -686,22 +686,80 @@ fn will(retain: bool) -> kestrel_codec::Will {
     }
 }
 
-/// No sessions are kept in Phase 3: a requested Session Expiry > 0 is
-/// answered with 0 (the value the server uses), and Session Present is 0.
+/// Session Expiry (Phase 4): granted as asked up to the maximum (1 day); a
+/// different grant is announced in CONNACK.
 #[tokio::test(start_paused = true)]
-async fn session_expiry_is_granted_as_zero() {
+async fn session_expiry_is_granted_up_to_the_maximum() {
+    // Within the maximum: granted as is, nothing to announce.
     let (mut client, _task) = start(ConnectionConfig::default());
     let mut c = Connect::new("s", 60);
     c.clean_start = false;
     c.properties.session_expiry_interval = Some(3600);
     let connack = connect(&mut client, c).await;
-    assert!(!connack.session_present);
-    assert_eq!(connack.properties.session_expiry_interval, Some(0));
-
-    // Asking for 0 (or nothing) needs no override.
-    let (mut client, _task) = start(ConnectionConfig::default());
-    let connack = connect(&mut client, Connect::new("s2", 60)).await;
     assert_eq!(connack.properties.session_expiry_interval, None);
+
+    // "Never expire" (u32::MAX) is capped to the maximum, and said so.
+    let (mut client, _task) = start(ConnectionConfig::default());
+    let mut c = Connect::new("s2", 60);
+    c.properties.session_expiry_interval = Some(u32::MAX);
+    let connack = connect(&mut client, c).await;
+    assert_eq!(connack.properties.session_expiry_interval, Some(86_400));
+
+    // Asking for nothing (= 0) needs no override.
+    let (mut client, _task) = start(ConnectionConfig::default());
+    let connack = connect(&mut client, Connect::new("s3", 60)).await;
+    assert_eq!(connack.properties.session_expiry_interval, None);
+}
+
+/// ADR-038: with every handshake slot taken, a CONNECT waits up to the
+/// connect timeout, then gets CONNACK 0x89 Server busy.
+#[tokio::test(start_paused = true)]
+async fn handshake_slots_are_bounded() {
+    let limit = kestrel_mqtt::HandshakeLimit::new(1);
+    let config = ConnectionConfig {
+        handshakes: Some(limit.clone()),
+        // Longer than the connect timeout, so the blocked CONNACK below keeps
+        // its slot for the whole test.
+        write_timeout: Duration::from_secs(60),
+        ..ConnectionConfig::default()
+    };
+
+    // Client A sends CONNECT but never reads: with a 4-byte pipe the server's
+    // CONNACK can't be written, so A's handshake (and its slot) stays open.
+    let (mut a, _a_task) = start_raw(config.clone(), 4);
+    let mut bytes = bytes::BytesMut::new();
+    kestrel_codec::encode(
+        &Packet::Connect(Box::new(Connect::new("a", 60))),
+        &mut bytes,
+    )
+    .unwrap();
+    for chunk in bytes.chunks(4) {
+        a.write_all(chunk).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(limit.available(), 0, "A holds the only slot");
+
+    // Client B: no slot within the connect timeout → CONNACK 0x89.
+    let (mut b, b_task) = start(config);
+    let connack = connect(&mut b, Connect::new("b", 60)).await;
+    assert_eq!(connack.reason_code, ReasonCode::ServerBusy);
+    assert!(matches!(
+        b_task.await.unwrap(),
+        Closed::Refused(ReasonCode::ServerBusy)
+    ));
+}
+
+/// The handshake slot is given back once CONNACK is out.
+#[tokio::test(start_paused = true)]
+async fn handshake_slot_is_released_after_connack() {
+    let limit = kestrel_mqtt::HandshakeLimit::new(1);
+    let (mut client, _task) = start(ConnectionConfig {
+        handshakes: Some(limit.clone()),
+        ..ConnectionConfig::default()
+    });
+    let connack = connect(&mut client, Connect::new("h", 60)).await;
+    assert_eq!(connack.reason_code, ReasonCode::Success);
+    assert_eq!(limit.available(), 1);
 }
 
 #[tokio::test(start_paused = true)]
