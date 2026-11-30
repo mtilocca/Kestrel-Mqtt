@@ -25,6 +25,8 @@ proptest = "1.11.0"
 # Features kept minimal (docs/05-libraries.md): every feature is code in the binary.
 kestrel-codec = { path = "crates/kestrel-codec", version = "0.0.0" }
 kestrel-core = { path = "crates/kestrel-core", version = "0.0.0" }
+# OS randomness for assigned client ids (C1); 0.3 is already in the tree.
+getrandom = { version = "0.3.4", default-features = false }
 kestrel-mqtt = { path = "crates/kestrel-mqtt", version = "0.0.0" }
 tokio = { version = "1.54.1", default-features = false }
 tokio-util = { version = "0.7.20", default-features = false }

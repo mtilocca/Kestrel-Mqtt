@@ -22,19 +22,32 @@
 //! **Per-packet limits** (ADR-020): more than `max_user_properties` User
 //! Properties, or more than `max_topic_filters` filters in one SUBSCRIBE /
 //! UNSUBSCRIBE, gets DISCONNECT `0x95` Packet too large.
+//!
+//! **Phase 4 (ADR-035, ADR-036).** The session also owns:
+//! * the outbound QoS 1/2 window ([`Outflight`]): [`Session::deliver`] turns
+//!   a router delivery into a PUBLISH (with a packet id for QoS 1/2), and the
+//!   client's PUBACK / PUBREC / PUBCOMP advance it;
+//! * the inbound QoS 2 ids waiting for PUBREL (exactly once);
+//! * inbound topic aliases (client → server);
+//!
+//! and hands all of it back as a [`ConnectionState`] when the connection
+//! ends, so a resumed session continues where it stopped.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use bytes::Bytes;
 use kestrel_codec::{
     Packet, PacketId, Publish, PublishAck, PublishProperties, QoS, ReasonCode, SubscribeAck,
 };
 use kestrel_core::{
-    ClientId, Delivery, Message, MessageProperties, SubscribeOutcome, SubscriptionRequest,
+    ClientId, ConnectionState, Delivery, Message, MessageProperties, SubscribeOutcome,
+    SubscriptionRequest,
 };
 use kestrel_topic::{TopicFilter, TopicName};
+use tokio::time::Instant;
 
 use crate::config::ConnectionConfig;
+use crate::inflight::{AckOutcome, NoRoom, Outflight, Resend};
 
 /// What the connection task should do after a packet.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,16 +65,20 @@ pub(crate) enum Action {
     /// The client said goodbye (DISCONNECT with this reason); close.
     ClientDisconnected(ReasonCode),
     /// Ask the router for these subscriptions, then reply with
-    /// [`suback`]`(packet_id, outcomes)`.
+    /// [`suback`]`(packet_id, &refused, outcomes)`. `requests` holds only the
+    /// filters within the topic limits; `refused` has one entry per filter of
+    /// the packet, `true` for those refused here (SUBACK 0x8F).
     Subscribe {
         packet_id: PacketId,
         requests: Vec<SubscriptionRequest>,
+        refused: Vec<bool>,
     },
     /// Ask the router to remove these, then reply with
-    /// [`unsuback`]`(packet_id, existed)`.
+    /// [`unsuback`]`(packet_id, &refused, existed)`. Same split as `Subscribe`.
     Unsubscribe {
         packet_id: PacketId,
         filters: Vec<TopicFilter>,
+        refused: Vec<bool>,
     },
     /// Hand this message to the router, then send `ack` (PUBACK / PUBREC) if
     /// there is one.
@@ -81,9 +98,44 @@ pub(crate) struct Session {
     /// Per-packet limits (ADR-020).
     max_user_properties: usize,
     max_topic_filters: usize,
+    /// Topic length / depth limits (ADR-028).
+    limits: TopicLimits,
     /// QoS 2 messages we answered with PUBREC, waiting for the client's
     /// PUBREL. Bounded by `receive_maximum`: a client can't make it grow.
     awaiting_pubrel: HashSet<PacketId>,
+    /// Outbound QoS 1/2 messages waiting for the client's acknowledgement.
+    outflight: Outflight,
+    /// Inbound topic aliases: alias → topic. At most `alias_max` entries.
+    aliases: BTreeMap<u16, TopicName>,
+    /// Topic Alias Maximum we announced in CONNACK (0 = none allowed).
+    alias_max: u16,
+    /// Session Expiry Interval granted in CONNACK. If 0, a DISCONNECT may not
+    /// raise it [MQTT-3.14.2-2].
+    granted_expiry: u32,
+    /// Session Expiry Interval from the client's DISCONNECT, if it set one
+    /// (spec 3.14.2.2.2): handed to the router, which applies it (C9).
+    disconnect_expiry: Option<u32>,
+}
+
+/// An outbound window of `window` messages with the configured byte limits.
+fn outflight(config: &ConnectionConfig, window: usize) -> Outflight {
+    Outflight::new(window)
+        .with_byte_limits(config.max_inflight_bytes, config.inflight_budget.clone())
+}
+
+/// What [`Session::deliver`] decided.
+#[derive(Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "short-lived return value; boxing would allocate on every delivery"
+)]
+pub(crate) enum Delivered {
+    /// Send this PUBLISH (with its packet id for QoS 1/2).
+    Send(Packet, Option<PacketId>),
+    /// The message expired while queued: don't send it.
+    Expired,
+    /// No room in the in-flight byte limits now: keep it and try later.
+    NoRoom,
 }
 
 impl Session {
@@ -93,7 +145,105 @@ impl Session {
             receive_maximum: usize::from(config.receive_maximum.get()),
             max_user_properties: config.max_user_properties,
             max_topic_filters: config.max_topic_filters,
+            limits: TopicLimits::from(config),
             awaiting_pubrel: HashSet::new(),
+            outflight: outflight(config, usize::from(config.max_outbound_inflight.get())),
+            aliases: BTreeMap::new(),
+            alias_max: config.topic_alias_maximum,
+            granted_expiry: 0,
+            disconnect_expiry: None,
+        }
+    }
+
+    /// Caps the outbound window by the client's Receive Maximum (CONNECT;
+    /// absent = 65,535): the smaller of ours and theirs applies.
+    pub(crate) fn with_client_receive_maximum(
+        mut self,
+        config: &ConnectionConfig,
+        client: Option<u16>,
+    ) -> Self {
+        let ours = config.max_outbound_inflight.get();
+        let window = client.map_or(ours, |theirs| theirs.min(ours));
+        self.outflight = outflight(config, usize::from(window));
+        self
+    }
+
+    /// Records the Session Expiry Interval granted in CONNACK.
+    pub(crate) fn with_session_expiry(mut self, granted: u32) -> Self {
+        self.granted_expiry = granted;
+        self
+    }
+
+    /// Restores a resumed session's QoS 1/2 state and returns the packets to
+    /// re-send first, in order (spec 4.4): PUBLISH with DUP = 1 and the same
+    /// packet id, or PUBREL. An expired message is still re-sent (its
+    /// delivery had started; spec 3.3.2.3.3), with the smallest expiry, 1 s.
+    pub(crate) fn resume(&mut self, state: ConnectionState, now: Instant) -> Vec<Packet> {
+        self.awaiting_pubrel
+            .extend(state.inbound_awaiting_pubrel.iter().copied());
+        self.outflight
+            .resume(state.outbound)
+            .into_iter()
+            .map(|resend| match resend {
+                Resend::Publish {
+                    delivery,
+                    packet_id,
+                } => publish_packet(&delivery, Some(packet_id), true, now, true),
+                Resend::PubRel(id) => Packet::PubRel(PublishAck::new(id)),
+            })
+            .collect()
+    }
+
+    /// Room in the outbound QoS 1/2 window?
+    pub(crate) fn outbound_has_room(&self) -> bool {
+        self.outflight.has_room()
+    }
+
+    /// Outbound QoS 1/2 messages in flight.
+    pub(crate) fn outbound_in_flight(&self) -> usize {
+        self.outflight.len()
+    }
+
+    /// Turns a router delivery into the PUBLISH to send. For QoS 1/2 it
+    /// starts tracking it (call only when [`outbound_has_room`]) and returns
+    /// its packet id too. Expired while queued (Message Expiry Interval,
+    /// spec 3.3.2.3.3): don't send it. Over the in-flight byte limits
+    /// (ADR-041): nothing started, try again later.
+    ///
+    /// [`outbound_has_room`]: Self::outbound_has_room
+    pub(crate) fn deliver(&mut self, delivery: &Delivery, now: Instant) -> Delivered {
+        if expired(&delivery.message, now) {
+            return Delivered::Expired;
+        }
+        match self.outflight.start(delivery) {
+            Ok(packet_id) => Delivered::Send(
+                publish_packet(delivery, packet_id, false, now, false),
+                packet_id,
+            ),
+            Err(NoRoom) => Delivered::NoRoom,
+        }
+    }
+
+    /// Stops tracking a QoS 1/2 delivery that was never sent: it was over the
+    /// client's Maximum Packet Size, which the spec says to treat as
+    /// delivered [MQTT-3.1.2-25].
+    pub(crate) fn forget(&mut self, packet_id: PacketId) {
+        self.outflight.forget(packet_id);
+    }
+
+    /// The QoS 1/2 state to hand the router when the connection ends:
+    /// exactly what is in flight (never more than the window), and the
+    /// DISCONNECT's Session Expiry if any. Deliveries not sent yet go back
+    /// separately, as `ConnectionState::unsent` (they get no packet id: the
+    /// old way grew the in-flight state on every reconnect, audit C8).
+    pub(crate) fn into_state(self) -> ConnectionState {
+        let mut inbound: Vec<PacketId> = self.awaiting_pubrel.into_iter().collect();
+        inbound.sort_unstable();
+        ConnectionState {
+            outbound: self.outflight.into_state(),
+            inbound_awaiting_pubrel: inbound,
+            unsent: Vec::new(),
+            session_expiry: self.disconnect_expiry,
         }
     }
 
@@ -121,37 +271,73 @@ impl Session {
                 };
                 Action::Reply(Packet::PubComp(ack_with(ack.packet_id, reason)))
             }
-            // We deliver at QoS 0 only (Phase 3), so a PUBREC from the client
-            // refers to nothing: answer "unknown id". PUBACK / PUBCOMP need no
-            // answer.
-            Packet::PubRec(ack) => Action::Reply(Packet::PubRel(ack_with(
-                ack.packet_id,
-                ReasonCode::PacketIdentifierNotFound,
-            ))),
-            Packet::PubAck(_) | Packet::PubComp(_) => Action::None,
+            // Acknowledgements of our QoS 1/2 deliveries (see `inflight`).
+            Packet::PubAck(ack) => {
+                self.outflight.on_puback(ack.packet_id);
+                Action::None
+            }
+            Packet::PubRec(ack) => match self.outflight.on_pubrec(ack.packet_id, ack.reason_code) {
+                AckOutcome::Done => Action::None,
+                AckOutcome::PubRel(pubrel) => Action::Reply(Packet::PubRel(pubrel)),
+            },
+            Packet::PubComp(ack) => {
+                self.outflight.on_pubcomp(ack.packet_id);
+                Action::None
+            }
             Packet::Subscribe(subscribe) => {
                 // One Subscription Identifier per SUBSCRIBE, shared by all its
                 // filters (spec 3.8.2.1.2); the router echoes it on deliveries.
                 let identifier = subscribe.properties.subscription_identifier;
-                let requests = subscribe
-                    .subscriptions
-                    .into_iter()
-                    .map(|s| SubscriptionRequest {
-                        filter: s.filter,
-                        options: s.options,
-                        identifier,
-                    })
-                    .collect();
+                let mut refused = Vec::with_capacity(subscribe.subscriptions.len());
+                let mut requests = Vec::with_capacity(subscribe.subscriptions.len());
+                for s in subscribe.subscriptions {
+                    let ok = self.limits.allow_filter(&s.filter);
+                    refused.push(!ok);
+                    if ok {
+                        requests.push(SubscriptionRequest {
+                            filter: s.filter,
+                            options: s.options,
+                            identifier,
+                        });
+                    }
+                }
                 Action::Subscribe {
                     packet_id: subscribe.packet_id,
                     requests,
+                    refused,
                 }
             }
-            Packet::Unsubscribe(unsubscribe) => Action::Unsubscribe {
-                packet_id: unsubscribe.packet_id,
-                filters: unsubscribe.filters,
-            },
-            Packet::Disconnect(disconnect) => Action::ClientDisconnected(disconnect.reason_code),
+            Packet::Unsubscribe(unsubscribe) => {
+                let refused: Vec<bool> = unsubscribe
+                    .filters
+                    .iter()
+                    .map(|f| !self.limits.allow_filter(f))
+                    .collect();
+                let filters = unsubscribe
+                    .filters
+                    .into_iter()
+                    .filter(|f| self.limits.allow_filter(f))
+                    .collect();
+                Action::Unsubscribe {
+                    packet_id: unsubscribe.packet_id,
+                    filters,
+                    refused,
+                }
+            }
+            Packet::Disconnect(disconnect) => {
+                // [MQTT-3.14.2-2]: if CONNECT's Session Expiry was 0, the
+                // client may not set a non-zero one on DISCONNECT.
+                if self.granted_expiry == 0
+                    && disconnect
+                        .properties
+                        .session_expiry_interval
+                        .is_some_and(|e| e > 0)
+                {
+                    return Action::Disconnect(ReasonCode::ProtocolError);
+                }
+                self.disconnect_expiry = disconnect.properties.session_expiry_interval;
+                Action::ClientDisconnected(disconnect.reason_code)
+            }
             // Packets only a server may send, a second CONNECT
             // [MQTT-3.1.0-2], or AUTH (only valid during an extended
             // authentication exchange, which we never start before v1.0):
@@ -172,21 +358,68 @@ impl Session {
     /// Takes the `Publish` by value: its topic, properties and payload move
     /// into the [`Message`] without cloning the strings.
     fn publish(&mut self, mut publish: Publish) -> Action {
-        // CONNACK said Topic Alias Maximum = 0 (absent): aliases not allowed
-        // (spec 3.2.2.3.8), so any alias is invalid.
-        if publish.properties.topic_alias.is_some() {
-            return Action::Disconnect(ReasonCode::TopicAliasInvalid);
-        }
         // [MQTT-3.3.4-6]: a PUBLISH from a client MUST NOT carry Subscription
         // Identifiers; only the server adds them, on delivery.
         if !publish.properties.subscription_identifiers.is_empty() {
             return Action::Disconnect(ReasonCode::ProtocolError);
         }
-        // Without aliases the codec guarantees a topic (an empty one needs an
-        // alias); `let ... else` handles the impossible case without unwrap.
-        let Some(topic) = publish.topic.take() else {
-            return Action::Disconnect(ReasonCode::ProtocolError);
+        // Topic aliases (spec 3.3.2.3.4): a number standing for a topic, per
+        // connection, to save bytes. A PUBLISH with topic + alias defines (or
+        // redefines) the alias; one with an empty topic + alias uses it.
+        let alias = publish.properties.topic_alias.take();
+        let topic = match (publish.topic.take(), alias) {
+            // 0 is never valid, and nothing above the Topic Alias Maximum we
+            // announced (0 = aliases not allowed) [MQTT-3.3.2-8, -9].
+            (_, Some(a)) if a == 0 || a > self.alias_max => {
+                return Action::Disconnect(ReasonCode::TopicAliasInvalid);
+            }
+            (Some(topic), _) => topic,
+            (None, Some(a)) => match self.aliases.get(&a) {
+                Some(topic) => topic.clone(),
+                // Using an alias that was never defined: Protocol Error
+                // (spec 3.3.2.3.4).
+                None => return Action::Disconnect(ReasonCode::ProtocolError),
+            },
+            // No topic and no alias: the codec already refuses this.
+            (None, None) => return Action::Disconnect(ReasonCode::ProtocolError),
         };
+        // Topic limits (ADR-028): the router may store this topic (retained)
+        // and walks it level by level. DISCONNECT rather than a 0x90 PUBACK:
+        // QoS 0 has no ack to carry the refusal, and a client sending
+        // kilobyte-long topics is misbehaving, not making a mistake.
+        let response_ok = publish
+            .properties
+            .response_topic
+            .as_ref()
+            .is_none_or(|t| self.limits.allow_name(t));
+        if !self.limits.allow_name(&topic) || !response_ok {
+            return Action::Disconnect(ReasonCode::TopicNameInvalid);
+        }
+        // Define the alias only now that the topic passed the limits. Aliases
+        // are 1..=alias_max, so the map holds at most `alias_max` topics.
+        if let Some(a) = alias {
+            self.aliases.insert(a, topic.clone());
+        }
+
+        // Payload Format Indicator = 1 promises UTF-8 text. We check it
+        // (spec 3.3.2.3.2 allows refusing): QoS 1/2 get a PUBACK / PUBREC with
+        // 0x99 Payload format invalid (the message is not routed); QoS 0 has
+        // no ack to carry the refusal, so DISCONNECT 0x99.
+        if publish.properties.payload_format_indicator == Some(true)
+            && core::str::from_utf8(&publish.payload).is_err()
+        {
+            return match (publish.qos, publish.packet_id) {
+                (QoS::AtLeastOnce, Some(id)) => Action::Reply(Packet::PubAck(ack_with(
+                    id,
+                    ReasonCode::PayloadFormatInvalid,
+                ))),
+                (QoS::ExactlyOnce, Some(id)) => Action::Reply(Packet::PubRec(ack_with(
+                    id,
+                    ReasonCode::PayloadFormatInvalid,
+                ))),
+                _ => Action::Disconnect(ReasonCode::PayloadFormatInvalid),
+            };
+        }
 
         let ack = match (publish.qos, publish.packet_id) {
             (QoS::AtMostOnce, _) => None,
@@ -249,6 +482,7 @@ pub(crate) fn message_from_publish(
             user_properties: props.user_properties,
         },
         origin: Some(origin.clone()),
+        published_at: tokio::time::Instant::now(),
     }
 }
 
@@ -280,60 +514,147 @@ pub(crate) fn will_from_connect(
                 user_properties: props.user_properties,
             },
             origin: Some(origin.clone()),
+            published_at: tokio::time::Instant::now(),
         },
     }
 }
 
+/// Whether a message's Message Expiry Interval has passed (spec 3.3.2.3.3).
+fn expired(message: &Message, now: Instant) -> bool {
+    message
+        .properties
+        .message_expiry_interval
+        .is_some_and(|secs| {
+            now.saturating_duration_since(message.published_at)
+                .as_secs()
+                >= u64::from(secs)
+        })
+}
+
 /// The PUBLISH to send a subscriber for one delivery.
 ///
-/// Phase 3 delivers at **QoS 0 only**: QoS 1/2 deliveries need packet ids and
-/// retry state per subscriber (Phase 4 sessions). The router grants QoS 0 for
-/// every subscription, so `delivery.qos` is always QoS 0; anything else is
-/// sent at QoS 0 too rather than with a missing packet id.
+/// * QoS: the delivery's (the router already took the minimum of the
+///   published QoS and the subscription's). QoS 1/2 need `packet_id`; a
+///   missing one falls back to QoS 0 rather than a malformed packet.
+/// * `dup`: set when re-sending after a reconnect (spec 4.4).
+/// * Message Expiry Interval: the *remaining* lifetime, i.e. the received
+///   value minus the time spent in the broker [MQTT-3.3.2-6]. `resend`: the
+///   delivery had already started, so it goes out even if expired, with 1 s.
 ///
 /// The payload `Bytes` is cloned: that's a reference-count increment, not a
 /// copy. The property strings are cloned, because the encoder needs a `Packet`
 /// that owns its fields.
-pub(crate) fn publish_for(delivery: Delivery) -> Packet {
+pub(crate) fn publish_packet(
+    delivery: &Delivery,
+    packet_id: Option<PacketId>,
+    dup: bool,
+    now: Instant,
+    resend: bool,
+) -> Packet {
     let message = &delivery.message;
     let props = &message.properties;
     let mut publish = Publish::new(message.topic.clone(), message.payload.clone());
     publish.retain = delivery.retain;
+    if delivery.qos != QoS::AtMostOnce
+        && let Some(id) = packet_id
+    {
+        publish.qos = delivery.qos;
+        publish.packet_id = Some(id);
+        publish.dup = dup;
+    }
+    let waited = now
+        .saturating_duration_since(message.published_at)
+        .as_secs();
+    let remaining = props.message_expiry_interval.map(|secs| {
+        // ≤ `secs`, so it always fits back into a u32.
+        let left = u32::try_from(u64::from(secs).saturating_sub(waited)).unwrap_or(secs);
+        if resend { left.max(1) } else { left }
+    });
     publish.properties = PublishProperties {
         payload_format_indicator: props.payload_format_utf8,
-        message_expiry_interval: props.message_expiry_interval,
+        message_expiry_interval: remaining,
         topic_alias: None,
         response_topic: props.response_topic.clone(),
         correlation_data: props.correlation_data.clone(),
         user_properties: props.user_properties.clone(),
-        subscription_identifiers: delivery.subscription_identifiers,
+        subscription_identifiers: delivery.subscription_identifiers.clone(),
         content_type: props.content_type.clone(),
     };
     Packet::Publish(publish)
 }
 
-/// SUBACK for the router's outcomes (one reason code per filter, in order).
-pub(crate) fn suback(packet_id: PacketId, outcomes: &[SubscribeOutcome]) -> Packet {
-    let codes = outcomes
+/// Topic length and depth limits (docs/01 §6, ADR-028).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TopicLimits {
+    max_len: usize,
+    max_levels: usize,
+}
+
+impl From<&ConnectionConfig> for TopicLimits {
+    fn from(config: &ConnectionConfig) -> Self {
+        Self {
+            max_len: config.max_topic_len,
+            max_levels: config.max_topic_levels,
+        }
+    }
+}
+
+impl TopicLimits {
+    /// A filter within the limits? Levels are counted after `$share/{group}/`.
+    pub(crate) fn allow_filter(self, filter: &TopicFilter) -> bool {
+        filter.as_str().len() <= self.max_len && filter.levels().count() <= self.max_levels
+    }
+
+    /// A topic name within the limits?
+    pub(crate) fn allow_name(self, topic: &TopicName) -> bool {
+        topic.as_str().len() <= self.max_len && topic.levels().count() <= self.max_levels
+    }
+}
+
+/// SUBACK: one reason code per filter of the SUBSCRIBE, in order. Filters
+/// refused by the session (`refused[i]`) get 0x8F; the others take the
+/// router's outcomes, in order.
+pub(crate) fn suback(
+    packet_id: PacketId,
+    refused: &[bool],
+    outcomes: &[SubscribeOutcome],
+) -> Packet {
+    let mut outcomes = outcomes.iter();
+    let codes = refused
         .iter()
-        .map(|outcome| match outcome {
-            SubscribeOutcome::Granted(QoS::AtMostOnce) => ReasonCode::Success, // = Granted QoS 0
-            SubscribeOutcome::Granted(QoS::AtLeastOnce) => ReasonCode::GrantedQos1,
-            SubscribeOutcome::Granted(QoS::ExactlyOnce) => ReasonCode::GrantedQos2,
-            SubscribeOutcome::QuotaExceeded => ReasonCode::QuotaExceeded,
-            SubscribeOutcome::SharedNotSupported => ReasonCode::SharedSubscriptionsNotSupported,
+        .map(|&refused| {
+            if refused {
+                return ReasonCode::TopicFilterInvalid;
+            }
+            match outcomes.next() {
+                Some(SubscribeOutcome::Granted(QoS::AtMostOnce)) => ReasonCode::Success, // = Granted QoS 0
+                Some(SubscribeOutcome::Granted(QoS::AtLeastOnce)) => ReasonCode::GrantedQos1,
+                Some(SubscribeOutcome::Granted(QoS::ExactlyOnce)) => ReasonCode::GrantedQos2,
+                Some(SubscribeOutcome::QuotaExceeded) => ReasonCode::QuotaExceeded,
+                Some(SubscribeOutcome::SharedNotSupported) => {
+                    ReasonCode::SharedSubscriptionsNotSupported
+                }
+                // The router answers once per request; a missing answer is a
+                // bug, and "unspecified error" is the honest code for it.
+                None => ReasonCode::UnspecifiedError,
+            }
         })
         .collect();
     Packet::SubAck(SubscribeAck::new(packet_id, codes))
 }
 
-/// UNSUBACK: `0x00` for filters that were subscribed, `0x11` "No subscription
-/// existed" for the others.
-pub(crate) fn unsuback(packet_id: PacketId, existed: &[bool]) -> Packet {
-    let codes = existed
+/// UNSUBACK: 0x8F for filters refused by the session, then `0x00` for
+/// filters that were subscribed and `0x11` "No subscription existed" for the
+/// others.
+pub(crate) fn unsuback(packet_id: PacketId, refused: &[bool], existed: &[bool]) -> Packet {
+    let mut existed = existed.iter();
+    let codes = refused
         .iter()
-        .map(|&existed| {
-            if existed {
+        .map(|&refused| {
+            if refused {
+                return ReasonCode::TopicFilterInvalid;
+            }
+            if existed.next().copied().unwrap_or(false) {
                 ReasonCode::Success
             } else {
                 ReasonCode::NoSubscriptionExisted
@@ -531,20 +852,120 @@ mod tests {
                         options: SubscriptionOptions::default(),
                         identifier: Some(9),
                     },
-                ]
+                ],
+                refused: vec![false, false],
             }
+        );
+    }
+
+    /// Inbound topic aliases (spec 3.3.2.3.4).
+    #[test]
+    fn topic_aliases() {
+        let mut s = session(); // Topic Alias Maximum 16 (default)
+        let aliased = |topic: Option<&str>, alias: u16| {
+            let mut p = Publish::new(TopicName::parse("x").unwrap(), Bytes::new());
+            p.topic = topic.map(|t| TopicName::parse(t).unwrap());
+            p.properties.topic_alias = Some(alias);
+            Packet::Publish(p)
+        };
+        // Using an alias before defining it: Protocol Error.
+        assert_eq!(
+            s.handle(aliased(None, 3)),
+            Action::Disconnect(ReasonCode::ProtocolError)
+        );
+        // Define 3 = sensors/a, then use it with an empty topic.
+        let (m, _) = published(s.handle(aliased(Some("sensors/a"), 3)));
+        assert_eq!(m.topic.as_str(), "sensors/a");
+        let (m, _) = published(s.handle(aliased(None, 3)));
+        assert_eq!(m.topic.as_str(), "sensors/a");
+        // Redefine it.
+        published(s.handle(aliased(Some("sensors/b"), 3)));
+        let (m, _) = published(s.handle(aliased(None, 3)));
+        assert_eq!(m.topic.as_str(), "sensors/b");
+        // 0 and above the maximum: Topic Alias invalid.
+        for bad in [0, 17] {
+            assert_eq!(
+                session().handle(aliased(Some("t"), bad)),
+                Action::Disconnect(ReasonCode::TopicAliasInvalid)
+            );
+        }
+        // With Topic Alias Maximum 0, any alias is invalid.
+        let mut none = Session::new(
+            &ConnectionConfig {
+                topic_alias_maximum: 0,
+                ..ConnectionConfig::default()
+            },
+            client(),
+        );
+        assert_eq!(
+            none.handle(aliased(Some("t"), 1)),
+            Action::Disconnect(ReasonCode::TopicAliasInvalid)
+        );
+    }
+
+    /// Payload Format Indicator = 1 with invalid UTF-8.
+    #[test]
+    fn invalid_utf8_payload_is_refused() {
+        let bad = |qos: QoS, id: Option<u16>| {
+            let mut p = Publish::new(
+                TopicName::parse("t").unwrap(),
+                Bytes::from_static(&[0xff, 0xfe]),
+            );
+            p.qos = qos;
+            p.packet_id = id.map(pid);
+            p.properties.payload_format_indicator = Some(true);
+            Packet::Publish(p)
+        };
+        assert_eq!(
+            session().handle(bad(QoS::AtMostOnce, None)),
+            Action::Disconnect(ReasonCode::PayloadFormatInvalid)
+        );
+        assert_eq!(
+            session().handle(bad(QoS::AtLeastOnce, Some(1))),
+            Action::Reply(Packet::PubAck(ack_with(
+                pid(1),
+                ReasonCode::PayloadFormatInvalid
+            )))
+        );
+        let mut s = session();
+        assert_eq!(
+            s.handle(bad(QoS::ExactlyOnce, Some(2))),
+            Action::Reply(Packet::PubRec(ack_with(
+                pid(2),
+                ReasonCode::PayloadFormatInvalid
+            )))
+        );
+        assert!(s.awaiting_pubrel.is_empty(), "the flow ends at PUBREC");
+        // Valid UTF-8 with the indicator is fine.
+        let mut good = Publish::new(TopicName::parse("t").unwrap(), Bytes::from("héllo"));
+        good.properties.payload_format_indicator = Some(true);
+        assert!(matches!(
+            session().handle(Packet::Publish(good)),
+            Action::Publish { .. }
+        ));
+    }
+
+    /// [MQTT-3.14.2-2]: Session Expiry 0 at CONNECT can't become non-zero at
+    /// DISCONNECT.
+    #[test]
+    fn disconnect_cannot_raise_a_zero_session_expiry() {
+        let mut d = Disconnect::new(ReasonCode::Success);
+        d.properties.session_expiry_interval = Some(60);
+        assert_eq!(
+            session().handle(Packet::Disconnect(d.clone())),
+            Action::Disconnect(ReasonCode::ProtocolError)
+        );
+        assert_eq!(
+            session()
+                .with_session_expiry(30)
+                .handle(Packet::Disconnect(d)),
+            Action::ClientDisconnected(ReasonCode::Success)
         );
     }
 
     #[test]
     fn still_refused() {
         let mut s = session();
-        let mut aliased = Publish::new(TopicName::parse("t").unwrap(), Bytes::new());
-        aliased.properties.topic_alias = Some(1);
-        assert_eq!(
-            s.handle(Packet::Publish(aliased)),
-            Action::Disconnect(ReasonCode::TopicAliasInvalid)
-        );
         // [MQTT-3.3.4-6]: Subscription Identifiers are server-to-client only.
         let mut with_sub_id = Publish::new(TopicName::parse("t").unwrap(), Bytes::new());
         with_sub_id.properties.subscription_identifiers = vec![1];
@@ -569,9 +990,71 @@ mod tests {
             session().handle(unsubscribe),
             Action::Unsubscribe {
                 packet_id: pid(6),
-                filters
+                filters,
+                refused: vec![false, false],
             }
         );
+    }
+
+    /// P1 (ADR-028): filters and topics over the length / depth limits.
+    #[test]
+    fn topic_limits_are_enforced() {
+        let deep = vec!["a"; 17].join("/"); // 17 levels: one too many
+        let long = "a".repeat(1025); // one byte too many
+        let ok = vec!["a"; 16].join("/");
+
+        // SUBSCRIBE: the offending filters are refused, the others go on.
+        match session().handle(subscribe(&[&deep, &ok, &long], None)) {
+            Action::Subscribe {
+                requests, refused, ..
+            } => {
+                assert_eq!(refused, [true, false, true]);
+                assert_eq!(requests.len(), 1);
+                assert_eq!(requests[0].filter.as_str(), ok);
+            }
+            other => panic!("expected Subscribe, got {other:?}"),
+        }
+        // `$share/{group}/` doesn't count as levels.
+        let shared = format!("$share/g/{ok}");
+        match session().handle(subscribe(&[&shared], None)) {
+            Action::Subscribe { refused, .. } => assert_eq!(refused, [false]),
+            other => panic!("expected Subscribe, got {other:?}"),
+        }
+        // UNSUBSCRIBE: same split.
+        let unsubscribe = Packet::Unsubscribe(Unsubscribe {
+            packet_id: pid(7),
+            user_properties: vec![],
+            filters: vec![
+                TopicFilter::parse(&deep).unwrap(),
+                TopicFilter::parse(&ok).unwrap(),
+            ],
+        });
+        match session().handle(unsubscribe) {
+            Action::Unsubscribe {
+                filters, refused, ..
+            } => {
+                assert_eq!(refused, [true, false]);
+                assert_eq!(filters.len(), 1);
+            }
+            other => panic!("expected Unsubscribe, got {other:?}"),
+        }
+        // PUBLISH: topic or Response Topic over a limit → DISCONNECT 0x90.
+        let too_deep = Publish::new(TopicName::parse(&deep).unwrap(), Bytes::new());
+        assert_eq!(
+            session().handle(Packet::Publish(too_deep)),
+            Action::Disconnect(ReasonCode::TopicNameInvalid)
+        );
+        let mut bad_response = Publish::new(TopicName::parse("t").unwrap(), Bytes::new());
+        bad_response.properties.response_topic = Some(TopicName::parse(&long).unwrap());
+        assert_eq!(
+            session().handle(Packet::Publish(bad_response)),
+            Action::Disconnect(ReasonCode::TopicNameInvalid)
+        );
+        let fine = Publish::new(TopicName::parse(&ok).unwrap(), Bytes::new());
+        assert!(matches!(
+            session().handle(Packet::Publish(fine)),
+            Action::Publish { .. }
+        ));
     }
 
     #[test]
@@ -584,12 +1067,17 @@ mod tests {
             SubscribeOutcome::SharedNotSupported,
         ];
         assert_eq!(
-            suback(pid(3), &outcomes),
+            suback(
+                pid(3),
+                &[false, false, true, false, false, false],
+                &outcomes
+            ),
             Packet::SubAck(SubscribeAck::new(
                 pid(3),
                 vec![
                     ReasonCode::Success,
                     ReasonCode::GrantedQos1,
+                    ReasonCode::TopicFilterInvalid,
                     ReasonCode::GrantedQos2,
                     ReasonCode::QuotaExceeded,
                     ReasonCode::SharedSubscriptionsNotSupported,
@@ -597,10 +1085,14 @@ mod tests {
             ))
         );
         assert_eq!(
-            unsuback(pid(4), &[true, false]),
+            unsuback(pid(4), &[false, true, false], &[true, false]),
             Packet::UnsubAck(SubscribeAck::new(
                 pid(4),
-                vec![ReasonCode::Success, ReasonCode::NoSubscriptionExisted]
+                vec![
+                    ReasonCode::Success,
+                    ReasonCode::TopicFilterInvalid,
+                    ReasonCode::NoSubscriptionExisted
+                ]
             ))
         );
     }
@@ -669,7 +1161,8 @@ mod tests {
             retain: true,
             subscription_identifiers: vec![3, 9],
         };
-        let Packet::Publish(p) = publish_for(delivery) else {
+        let Packet::Publish(p) = publish_packet(&delivery, None, false, Instant::now(), false)
+        else {
             panic!("not a PUBLISH")
         };
         assert_eq!(p.qos, QoS::AtMostOnce);

@@ -1,13 +1,14 @@
 //! The connection task: one per client, from TCP accept to close.
 //!
 //! ```text
-//!   accept ─► wait for CONNECT ─► CONNACK ─► router.connect ─► loop (select!):
+//!   accept ─► wait for CONNECT ─► router.connect_session ─► CONNACK ─► re-send in-flight ─► loop (select!):
 //!                 │                                   ├─ packet   → Session::handle → reply / ask the router
-//!                 ├─ timeout / not CONNECT → close    ├─ outbox   → PUBLISH to the client (Phase 3: QoS 0)
-//!                 ├─ MQTT 3.x → 3.1.1 refusal         │             or DISCONNECT 0x8E (session taken over)
-//!                 └─ bad CONNECT → CONNACK (reason)   ├─ silence > 1.5 × keep-alive → DISCONNECT 0x8D
+//!                 ├─ timeout / not CONNECT → close    ├─ outbox   → PUBLISH at its QoS (QoS 1/2: tracked until acked;
+//!                 ├─ MQTT 3.x → 3.1.1 refusal         │             paused while the window is full)
+//!                 └─ bad CONNECT → CONNACK (reason)   │             or DISCONNECT 0x8E (session taken over)
+//!                                                     ├─ silence > 1.5 × keep-alive → DISCONNECT 0x8D
 //!                                                     └─ DISCONNECT / EOF / error → close
-//!                                     then: router.disconnect(connection, Will if it must be published)
+//!                 then: router.disconnect_session(connection, Will if it must be published, QoS 1/2 state)
 //! ```
 //!
 //! # Async in one paragraph (for Go / C++ / Python readers)
@@ -29,10 +30,12 @@ use std::time::Duration;
 use bytes::BytesMut;
 use futures_util::{SinkExt, StreamExt};
 use kestrel_codec::{
-    ConnAck, ConnAckProperties, Connect, DecodeError, Disconnect, Packet, PacketType, ReasonCode,
+    ConnAck, ConnAckProperties, Connect, DecodeError, Disconnect, Packet, PacketType, QoS,
+    ReasonCode,
 };
 use kestrel_core::{
     ClientId, ConnectionId, Delivery, DisconnectReason, Outbound, OutboxReceiver, RouterHandle,
+    RouterStats, SessionRequest,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::Instant;
@@ -43,7 +46,7 @@ use crate::budget::ReadBudget;
 use crate::client_id;
 use crate::codec::{MqttCodec, ReadError, WriteError};
 use crate::config::ConnectionConfig;
-use crate::session::{self, Action, Session};
+use crate::session::{self, Action, Delivered, Session};
 
 /// Initial read buffer per connection (docs/01 §6). It grows to the size of
 /// a packet while that packet arrives (never beyond the current max packet
@@ -136,52 +139,75 @@ where
     *framed.write_buffer_mut() = BytesMut::with_capacity(WRITE_BUFFER_INITIAL);
 
     let Established {
-        session,
+        mut session,
         keep_alive,
-        client_id,
         will,
-    } = match establish(&mut framed, &config).await {
+        connection,
+        mut outbox,
+        resend,
+    } = match establish(&mut framed, &config, &router).await {
         Ok(established) => established,
         Err(closed) => return closed,
-    };
-
-    // Register with the router. It hands back this connection's outbox, and
-    // if another connection already uses `client_id`, tells that one to close
-    // (session takeover, `0x8E`).
-    let connection = ConnectionId::new();
-    let Ok(mut outbox) = router.connect(client_id, connection).await else {
-        return disconnect(&mut framed, ReasonCode::ServerShuttingDown, &config).await;
     };
 
     let link = RouterLink {
         router: &router,
         connection,
     };
-    let closed = run_session(
-        &mut framed,
-        session,
-        keep_alive,
-        &config,
-        &link,
-        &mut outbox,
-    )
-    .await;
+    // A delivery taken from the outbox but not sent yet, because the
+    // outbound QoS 1/2 window was full. It lives out here so that, whatever
+    // ends the connection, it goes back to the router with the session state.
+    let mut pending = None;
+    // A resumed session first re-sends what was in flight (spec 4.4).
+    let closed = match resend_in_flight(&mut framed, &mut session, resend, &config).await {
+        Err(closed) => closed,
+        Ok(()) => {
+            run_session(
+                &mut framed,
+                &mut session,
+                keep_alive,
+                &config,
+                &link,
+                &mut outbox,
+                &mut pending,
+            )
+            .await
+        }
+    };
 
-    // Tell the router we're gone, with the Will if it must be published. If
-    // the router has stopped there's nobody left to tell: ignore the error.
+    // Tell the router we're gone: the Will if it must be published, and the
+    // QoS 1/2 state, which it keeps if the session outlives the connection.
+    // Deliveries taken but not sent (the parked one, then whatever is still
+    // in the outbox) go back too, so the session queue gets them first next
+    // time; before, they were dropped with the outbox (audit finding C3).
+    // If the router has stopped there's nobody left to tell: ignore the error.
+    let mut state = session.into_state();
+    state.unsent = unsent(pending, &mut outbox);
     let _ = router
-        .disconnect(connection, will_on_close(&closed, will))
+        .disconnect_session(connection, will_on_close(&closed, will), state)
         .await;
     closed
 }
 
-/// Whether the Will is published when the connection ends with `closed`
-/// (spec 3.1.2.5): always, except after the client's DISCONNECT with reason
-/// `0x00` Normal disconnection, which deletes it [MQTT-3.14.4-3]. DISCONNECT
-/// `0x04` "Disconnect with Will Message" (what `mosquitto_sub` sends on
-/// Ctrl-C) and any other reason keep it. On a session takeover we still hand
-/// the Will over; the router discards it there (ADR-022: the client is
-/// evidently still alive), so that rule lives in one place.
+/// The QoS 1/2 deliveries this connection took from the router but never
+/// sent, oldest first: `parked`, then the rest of the outbox. QoS 0 ones
+/// are simply dropped (at most once).
+fn unsent(parked: Option<Delivery>, outbox: &mut OutboxReceiver) -> Vec<Delivery> {
+    parked
+        .into_iter()
+        .chain(outbox.drain())
+        .filter(|d| d.qos != QoS::AtMostOnce)
+        .collect()
+}
+
+/// Whether the Will is handed to the router when the connection ends with
+/// `closed` (spec 3.1.2.5): always, except after the client's DISCONNECT with
+/// reason `0x00` Normal disconnection, which deletes it [MQTT-3.14.4-3].
+/// DISCONNECT `0x04` "Disconnect with Will Message" (what `mosquitto_sub`
+/// sends on Ctrl-C) and any other reason keep it. On a session takeover the
+/// Will is handed over too; whether and when it is published then (Will Delay,
+/// [MQTT-3.1.3-9] cancellation when the client is back) is the router's rule
+/// (ADR-022), so it lives in one place.
 fn will_on_close(closed: &Closed, will: Option<kestrel_core::Will>) -> Option<kestrel_core::Will> {
     match closed {
         Closed::ClientDisconnect(ReasonCode::Success) => None,
@@ -193,8 +219,13 @@ fn will_on_close(closed: &Closed, will: Option<kestrel_core::Will>) -> Option<ke
 struct Established {
     session: Session,
     keep_alive: u16,
-    client_id: ClientId,
     will: Option<kestrel_core::Will>,
+    /// Our identity in the router's eyes.
+    connection: ConnectionId,
+    /// Deliveries from the router.
+    outbox: OutboxReceiver,
+    /// Packets to re-send first (a resumed session's QoS 1/2 in flight).
+    resend: Vec<Packet>,
 }
 
 /// The router handle plus our identity in its eyes. Bundled because every
@@ -204,7 +235,12 @@ struct RouterLink<'a> {
     connection: ConnectionId,
 }
 
-/// CONNECT → CONNACK. Returns the new session, keep-alive, client id and Will.
+/// CONNECT → (router) → CONNACK. Returns the session, keep-alive, Will and
+/// the router link (outbox, packets to re-send).
+///
+/// The router is asked *before* CONNACK goes out, because CONNACK must say
+/// whether a stored session was resumed (Session Present). Registering also
+/// performs a takeover if another connection has this client id (`0x8E`).
 ///
 /// The decoded `Connect` lives only inside this function: everything the
 /// session needs is copied out, and the rest is dropped before the session
@@ -214,6 +250,7 @@ struct RouterLink<'a> {
 async fn establish<S>(
     framed: &mut Framed<S, MqttCodec>,
     config: &ConnectionConfig,
+    router: &RouterHandle,
 ) -> Result<Established, Closed>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -224,12 +261,41 @@ where
         .codec_mut()
         .set_peer_max_packet_size(connect.properties.maximum_packet_size);
 
+    // A handshake slot (ADR-038), held until CONNACK is out. Taken only now
+    // that a complete CONNECT arrived, so silent sockets can't hold slots.
+    // `_slot` (not `_`): a binding starting with `_` still lives to the end
+    // of the scope, while `let _ = ...` would drop the permit immediately.
+    let _slot = if let Some(limit) = &config.handshakes {
+        let Some(permit) = limit.acquire_within(config.connect_timeout).await else {
+            debug!("no handshake slot in time");
+            return Err(refuse(framed, ReasonCode::ServerBusy, config).await);
+        };
+        Some(permit)
+    } else {
+        None
+    };
+
     if let Some(reason) = refusal_reason(&connect, config) {
         debug!(?reason, "CONNECT refused");
         return Err(refuse(framed, reason, config).await);
     }
 
-    let (connack, keep_alive) = accept(&connect, config);
+    // An empty client id gets a fresh, random one (ADR-039). If the OS
+    // can't provide randomness, refuse rather than hand out a guessable id.
+    let assigned = if connect.client_id.is_empty() {
+        let Some(id) = client_id::assign() else {
+            debug!("no randomness for an assigned client id");
+            return Err(refuse(framed, ReasonCode::ImplementationSpecificError, config).await);
+        };
+        Some(id)
+    } else {
+        None
+    };
+    let Accepted {
+        mut connack,
+        keep_alive,
+        session_expiry,
+    } = accept(&connect, config, assigned);
     // `ClientId` is an `Arc<str>`: one allocation, shared by the session, the
     // router and the Will without copying the string again.
     let client_id: ClientId = connack
@@ -238,28 +304,74 @@ where
         .as_deref()
         .unwrap_or(&connect.client_id)
         .into();
-    let clean_start = connect.clean_start;
+    // A freshly assigned id never resumes anything: no session can exist for
+    // an id nobody has seen yet, and treating it as Clean Start makes sure a
+    // session planted under it (by guessing) can't be inherited (C1).
+    let clean_start =
+        connect.clean_start || connack.properties.assigned_client_identifier.is_some();
+    let requested_expiry = connect.properties.session_expiry_interval.unwrap_or(0);
+    let client_receive_maximum = connect.properties.receive_maximum;
     // `*connect` moves the struct out of its `Box`; the pattern keeps only the
     // Will, and every other field is dropped at the end of this statement.
     let Connect { will, .. } = *connect;
     // Spec 3.1.3.2.2: the Will goes out when its delay ends *or* when the
     // session ends, whichever is first: min(Will Delay, granted Session
-    // Expiry). Phase 3 keeps no sessions (CONNACK grants Session Expiry 0,
-    // see `accept`), so the session ends with the connection and that minimum
-    // is always 0 (ADR-025). Phase 4 (sessions) turns this into a real `min`.
-    let will = will.map(|will| kestrel_core::Will {
-        delay_secs: 0,
-        ..session::will_from_connect(will, &client_id)
+    // Expiry). With Session Expiry 0 the session ends with the connection,
+    // so the Will goes out at once.
+    let mut will = will.map(|will| {
+        let mut will = session::will_from_connect(will, &client_id);
+        will.delay_secs = will.delay_secs.min(session_expiry);
+        will
     });
-    let session = Session::new(config, client_id.clone());
 
-    send(framed, Packet::ConnAck(Box::new(connack)), config).await?;
+    let connection = ConnectionId::new();
+    let request = SessionRequest {
+        clean_start,
+        expiry_secs: session_expiry,
+    };
+    let Ok(connected) = router
+        .connect_session(client_id.clone(), connection, request)
+        .await
+    else {
+        // The router has stopped: the broker is going down.
+        return Err(refuse(framed, ReasonCode::ServerUnavailable, config).await);
+    };
+    connack.session_present = connected.session_present;
+    // The router has the last word on the session expiry (e.g. 0 past its
+    // cap on persistent sessions): CONNACK, the session and the Will delay
+    // all use what it actually granted.
+    let session_expiry = connected.granted_expiry_secs;
+    connack.properties.session_expiry_interval = announced_expiry(requested_expiry, session_expiry);
+    if let Some(will) = &mut will {
+        will.delay_secs = will.delay_secs.min(session_expiry);
+    }
+    let mut session = Session::new(config, client_id.clone())
+        .with_client_receive_maximum(config, client_receive_maximum)
+        .with_session_expiry(session_expiry);
+    let resend = session.resume(connected.resumed, Instant::now());
+
+    if let Err(closed) = send(framed, Packet::ConnAck(Box::new(connack)), config).await {
+        // The router already counts us as connected: give everything back.
+        let mut outbox = connected.outbox;
+        let mut state = session.into_state();
+        state.unsent = unsent(None, &mut outbox);
+        let _ = router
+            .disconnect_session(connection, will_on_close(&closed, will), state)
+            .await;
+        return Err(closed);
+    }
 
     // Connected (logged only now that CONNACK really went out). Fill in the
     // `client_id` field of the span the broker created for this connection,
     // so every later log line carries it (truncated: the client chose it).
     tracing::Span::current().record("client_id", for_log(&client_id).as_ref());
-    info!(keep_alive, clean_start, "client connected");
+    info!(
+        keep_alive,
+        clean_start,
+        session_expiry,
+        session_present = connected.session_present,
+        "client connected"
+    );
     // From now on the full packet size applies (large ones use the budget).
     framed
         .codec_mut()
@@ -267,9 +379,41 @@ where
     Ok(Established {
         session,
         keep_alive,
-        client_id,
         will,
+        connection,
+        outbox: connected.outbox,
+        resend,
     })
+}
+
+/// Re-sends a resumed session's in-flight packets (spec 4.4), in order. A
+/// PUBLISH now over the client's Maximum Packet Size (it may have changed)
+/// is dropped, as for a new delivery [MQTT-3.1.2-25].
+async fn resend_in_flight<S>(
+    framed: &mut Framed<S, MqttCodec>,
+    session: &mut Session,
+    packets: Vec<Packet>,
+    config: &ConnectionConfig,
+) -> Result<(), Closed>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    for packet in packets {
+        let packet_id = match &packet {
+            Packet::Publish(publish) => publish.packet_id,
+            _ => None,
+        };
+        match send(framed, packet, config).await {
+            Ok(()) => {}
+            Err(Closed::Write(WriteError::TooLargeForPeer { .. })) => {
+                if let Some(id) = packet_id {
+                    session.forget(id);
+                }
+            }
+            Err(closed) => return Err(closed),
+        }
+    }
+    Ok(())
 }
 
 /// Waits for the first packet, which must be a valid CONNECT.
@@ -334,6 +478,18 @@ fn refusal_reason(connect: &Connect, config: &ConnectionConfig) -> Option<Reason
     if user_properties > config.max_user_properties {
         return Some(ReasonCode::PacketTooLarge);
     }
+    // Topic limits (ADR-028) for the Will topic and its Response Topic.
+    let limits = session::TopicLimits::from(config);
+    if let Some(will) = &connect.will {
+        let response_ok = will
+            .properties
+            .response_topic
+            .as_ref()
+            .is_none_or(|t| limits.allow_name(t));
+        if !limits.allow_name(&will.topic) || !response_ok {
+            return Some(ReasonCode::TopicNameInvalid);
+        }
+    }
     None
 }
 
@@ -390,58 +546,100 @@ where
     }
 }
 
-/// Builds the success CONNACK and decides the keep-alive (in seconds, 0 = off).
-fn accept(connect: &Connect, config: &ConnectionConfig) -> (ConnAck, u16) {
+/// The success CONNACK (Session Present still to be filled in from the
+/// router) and what was negotiated.
+struct Accepted {
+    connack: ConnAck,
+    /// Effective keep-alive in seconds (0 = off).
+    keep_alive: u16,
+    /// Granted Session Expiry Interval in seconds (0 = ends with the
+    /// connection).
+    session_expiry: u32,
+}
+
+/// Builds the success CONNACK and decides keep-alive and session expiry.
+fn accept(connect: &Connect, config: &ConnectionConfig, assigned: Option<String>) -> Accepted {
     let (keep_alive, server_keep_alive) = negotiate_keep_alive(
         connect.keep_alive,
-        config.max_keep_alive.map(NonZeroU16::get),
+        &KeepAliveRules {
+            min: config.min_keep_alive,
+            max: config.max_keep_alive.map(NonZeroU16::get),
+            allow_zero: config.allow_zero_keep_alive,
+        },
     );
 
-    let assigned_client_identifier = if connect.client_id.is_empty() {
-        Some(client_id::assign())
-    } else {
-        None
-    };
+    // An empty client id gets one assigned [MQTT-3.1.3-6] (`assigned`,
+    // drawn by the caller), also with Clean Start 0: the client learns the
+    // id from CONNACK and can resume that session later (ADR-035, ADR-039).
+    let assigned_client_identifier = assigned;
+
+    // Session Expiry (spec 3.1.2.11.2): absent = 0. We grant at most our
+    // maximum, and say so in CONNACK whenever we grant something different
+    // from what was asked (spec 3.2.2.3.2), so the client knows the real value.
+    let requested = connect.properties.session_expiry_interval.unwrap_or(0);
+    let session_expiry = requested.min(config.max_session_expiry_secs);
+    let announced = announced_expiry(requested, session_expiry);
 
     let mut connack = ConnAck::new(ReasonCode::Success);
     connack.properties = ConnAckProperties {
         receive_maximum: Some(config.receive_maximum.get()),
         maximum_packet_size: Some(config.max_packet_size.get()),
-        // Honest about what the broker does (ADR-018, ADR-026). Absent
-        // properties keep their spec defaults: Retain Available, Wildcard
-        // Subscription Available and Subscription Identifiers Available are
-        // all "supported" when absent (true since Phase 3); Topic Alias
-        // Maximum absent = 0 (no aliases). Shared subscriptions: Phase 4.
-        shared_subscription_available: Some(false),
-        // No sessions are kept yet (Phase 4): the session ends with the
-        // connection. A client asking for a longer Session Expiry is told 0,
-        // the value the server actually uses (spec 3.2.2.3.2); without this
-        // the client's request would silently count as granted.
-        session_expiry_interval: connect
-            .properties
-            .session_expiry_interval
-            .filter(|requested| *requested > GRANTED_SESSION_EXPIRY)
-            .map(|_| GRANTED_SESSION_EXPIRY),
+        // Honest about what the broker does (ADR-018, ADR-026, ADR-037).
+        // Absent properties keep their spec defaults, all "supported": Retain
+        // Available, Wildcard / Shared Subscription Available, Subscription
+        // Identifiers Available; Maximum QoS absent = 2.
+        topic_alias_maximum: (config.topic_alias_maximum > 0).then_some(config.topic_alias_maximum),
+        session_expiry_interval: announced,
         assigned_client_identifier,
         server_keep_alive,
         ..ConnAckProperties::default()
     };
-    (connack, keep_alive)
+    Accepted {
+        connack,
+        keep_alive,
+        session_expiry,
+    }
 }
 
-/// Session Expiry Interval the broker grants, in seconds: 0, the session ends
-/// when the connection does. Phase 4 (sessions) makes this configurable.
-const GRANTED_SESSION_EXPIRY: u32 = 0;
+/// The Session Expiry Interval to announce in CONNACK: the granted value
+/// whenever it differs from what the client asked for (spec 3.2.2.3.2), so
+/// the client learns the real one; nothing when they agree.
+fn announced_expiry(requested: u32, granted: u32) -> Option<u32> {
+    (granted != requested).then_some(granted)
+}
+
+/// The broker's keep-alive policy (see `ConnectionConfig`).
+struct KeepAliveRules {
+    min: u16,
+    max: Option<u16>,
+    allow_zero: bool,
+}
 
 /// Returns `(effective keep-alive, Server Keep Alive property to send)`.
 ///
-/// With a configured maximum, a client asking for more, or for 0 (= never
-/// time out), is told to use the maximum instead (spec 3.2.2.3.14).
-fn negotiate_keep_alive(requested: u16, max: Option<u16>) -> (u16, Option<u16>) {
-    match max {
-        Some(max) if requested == 0 || requested > max => (max, Some(max)),
-        _ => (requested, None),
+/// Instead of refusing a client whose keep-alive we don't like, we tell it
+/// the value to use with Server Keep Alive (spec 3.2.2.3.14; the client must
+/// then use it):
+/// * above the maximum, or 0 (= never time out) while a maximum is set → the
+///   maximum;
+/// * 0 when zero isn't allowed (and there's no maximum) → the minimum, or
+///   60 s if there's none;
+/// * below the minimum (but not 0) → the minimum.
+fn negotiate_keep_alive(requested: u16, rules: &KeepAliveRules) -> (u16, Option<u16>) {
+    let mut keep_alive = requested;
+    if keep_alive == 0 {
+        if let Some(max) = rules.max {
+            keep_alive = max;
+        } else if !rules.allow_zero {
+            keep_alive = if rules.min > 0 { rules.min } else { 60 };
+        }
+    } else {
+        keep_alive = keep_alive.max(rules.min);
+        if let Some(max) = rules.max {
+            keep_alive = keep_alive.min(max);
+        }
     }
+    (keep_alive, (keep_alive != requested).then_some(keep_alive))
 }
 
 /// What woke the connection loop up.
@@ -450,17 +648,39 @@ enum Event {
     Packet(Option<Result<Packet, ReadError>>),
     /// Something from the router (or `None`: the router is gone).
     Outbound(Option<Outbound>),
+    /// Time to try a delivery parked for lack of in-flight bytes again.
+    RetryParked,
+}
+
+/// The next thing from the router. While a delivery is parked only the
+/// control lane (disconnect orders) is read, so the deliveries wait in the
+/// outbox (flow control) but a takeover is still seen at once (C5). Cancel
+/// safe: both receives are channel receives.
+async fn next_outbound(outbox: &mut OutboxReceiver, parked: bool) -> Option<Outbound> {
+    if parked {
+        outbox.recv_control().await.map(Outbound::Disconnect)
+    } else {
+        outbox.recv().await
+    }
 }
 
 /// The connected phase: read packets, answer them, deliver what the router
 /// sends, watch the timers.
+///
+/// **Flow control (ADR-036).** While the outbound QoS 1/2 window is full, a
+/// QoS 1/2 delivery taken from the outbox is parked in `pending` and the
+/// outbox isn't read again until an acknowledgement frees a slot. The router
+/// then sees this connection's outbox fill up (its back-pressure signal). A
+/// client that stops acknowledging altogether is disconnected after
+/// `inflight_stall_timeout` (0x97); the session keeps its messages.
 async fn run_session<S>(
     framed: &mut Framed<S, MqttCodec>,
-    mut session: Session,
+    session: &mut Session,
     keep_alive: u16,
     config: &ConnectionConfig,
     link: &RouterLink<'_>,
     outbox: &mut OutboxReceiver,
+    pending: &mut Option<Delivery>,
 ) -> Closed
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -471,15 +691,16 @@ where
     // from the client.)
     let idle_limit = (keep_alive > 0).then(|| Duration::from_millis(u64::from(keep_alive) * 1500));
     let mut idle_deadline = idle_limit.map(|limit| Instant::now() + limit);
+    let mut stall = Stall::new(session.outbound_in_flight());
+    // When to retry a delivery parked for lack of in-flight *bytes* while the
+    // window is empty (no acknowledgement will come to wake it up).
+    let mut park_retry = None;
 
     loop {
-        // When to check the large-packet deadline next: its real deadline if a
-        // large packet is arriving, otherwise one period from now (one may
-        // start while we wait, so it's noticed within 2 × large_packet_timeout).
-        let large_check = framed.codec().large_packet_started().map_or_else(
-            || Instant::now() + config.large_packet_timeout,
-            |started| started + config.large_packet_timeout,
-        );
+        let in_flight = session.outbound_in_flight();
+        let stall_deadline = stall.deadline(in_flight, config.inflight_stall_timeout);
+        let retry_deadline = park_retry.filter(|_| pending.is_some() && in_flight == 0);
+        let large_check = next_large_check(framed, config);
 
         // `select!` waits on several futures and runs the branch of whichever
         // finishes first, like Go's `select`. The losing futures are dropped,
@@ -496,10 +717,21 @@ where
         // *what happened* (an `Event`), and the sends happen below, after
         // `select!` has finished, where only the write timeout can interrupt
         // them (and that ends the connection anyway).
-        // The `if` guard disables the keep-alive branch when keep-alive is off.
+        // An `if` guard disables a branch: the keep-alive one when keep-alive
+        // is off, the outbox one while a delivery is parked (flow control),
+        // the stall one while nothing is in flight. While a delivery is
+        // parked, the outbox's *control* lane is still watched, so a takeover
+        // or a router disconnect is acted on at once (audit finding C5).
         let event = tokio::select! {
             next = framed.next() => Event::Packet(next),
-            outbound = outbox.recv() => Event::Outbound(outbound),
+            outbound = next_outbound(outbox, pending.is_some()) => Event::Outbound(outbound),
+            () = tokio::time::sleep_until(retry_deadline.unwrap_or(large_check)), if retry_deadline.is_some() => {
+                Event::RetryParked
+            }
+            () = tokio::time::sleep_until(stall_deadline.unwrap_or(large_check)), if stall_deadline.is_some() => {
+                debug!(in_flight = session.outbound_in_flight(), "client stopped acknowledging");
+                return disconnect(framed, ReasonCode::QuotaExceeded, config).await;
+            }
             () = tokio::time::sleep_until(idle_deadline.unwrap_or(large_check)), if idle_deadline.is_some() => {
                 debug!("keep-alive expired");
                 return disconnect(framed, ReasonCode::KeepAliveTimeout, config).await;
@@ -519,36 +751,172 @@ where
         };
 
         let next = match event {
-            Event::Outbound(outbound) => {
-                if let Err(closed) = handle_outbound(framed, outbound, config).await {
+            Event::RetryParked => {
+                let stats = link.router.stats();
+                if let Err(closed) =
+                    unpark(framed, session, pending, &mut park_retry, config, stats).await
+                {
                     return closed;
+                }
+                continue;
+            }
+            Event::Outbound(outbound) => {
+                match handle_outbound(framed, session, outbound, config, link.router.stats()).await
+                {
+                    Err(closed) => return closed,
+                    // Window full, or no in-flight bytes for it now: park it;
+                    // the outbox branch pauses until it goes out (flow
+                    // control, see above).
+                    Ok(again) => park(pending, &mut park_retry, again),
                 }
                 continue;
             }
             Event::Packet(next) => next,
         };
 
-        let packet = match next {
-            None => return Closed::ConnectionLost,
-            Some(Ok(packet)) => packet,
-            Some(Err(ReadError::Decode { error, .. })) => {
-                debug!(error = %for_log(&error.to_string()), "invalid packet");
-                return disconnect(framed, disconnect_reason(error.reason_code()), config).await;
-            }
-            Some(Err(ReadError::BudgetExhausted { size })) => {
-                debug!(size, "large-packet buffer budget exhausted");
-                return disconnect(framed, ReasonCode::QuotaExceeded, config).await;
-            }
-            Some(Err(err @ ReadError::Io(_))) => return Closed::Read(err),
+        let packet = match received(framed, next, config).await {
+            Ok(packet) => packet,
+            Err(closed) => return closed,
         };
         if let Some(limit) = idle_limit {
             idle_deadline = Some(Instant::now() + limit); // a packet arrived
         }
         shrink_read_buffer(framed);
 
-        if let Err(closed) = act(framed, session.handle(packet), link, config).await {
+        // A large PUBLISH keeps its share of the large-packet budget until
+        // the router has taken the message; anything else gives it back now
+        // (ADR-029).
+        let held = framed.codec_mut().take_completed_reservation();
+        let in_flight_before = session.outbound_in_flight();
+        let action = session.handle(packet);
+        let held = if matches!(action, Action::Publish { .. }) {
+            held
+        } else {
+            drop(held);
+            None
+        };
+        if let Err(closed) = act(framed, action, link, config, held).await {
             return closed;
         }
+
+        // An acknowledgement freed a slot: that's progress, and a parked
+        // delivery can go out now.
+        if session.outbound_in_flight() < in_flight_before {
+            stall.progress();
+        }
+        if pending.is_some()
+            && session.outbound_has_room()
+            && let Err(closed) = unpark(
+                framed,
+                session,
+                pending,
+                &mut park_retry,
+                config,
+                link.router.stats(),
+            )
+            .await
+        {
+            return closed;
+        }
+    }
+}
+
+/// What `framed.next()` gave: a packet, or how the connection ends.
+async fn received<S>(
+    framed: &mut Framed<S, MqttCodec>,
+    next: Option<Result<Packet, ReadError>>,
+    config: &ConnectionConfig,
+) -> Result<Packet, Closed>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    match next {
+        None => Err(Closed::ConnectionLost),
+        Some(Ok(packet)) => Ok(packet),
+        Some(Err(ReadError::Decode { error, .. })) => {
+            debug!(error = %for_log(&error.to_string()), "invalid packet");
+            Err(disconnect(framed, disconnect_reason(error.reason_code()), config).await)
+        }
+        Some(Err(ReadError::BudgetExhausted { size })) => {
+            debug!(size, "large-packet buffer budget exhausted");
+            Err(disconnect(framed, ReasonCode::QuotaExceeded, config).await)
+        }
+        Some(Err(err @ ReadError::Io(_))) => Err(Closed::Read(err)),
+    }
+}
+
+/// Tries the parked delivery again; parks it again if there's still no
+/// room in the in-flight byte limits.
+async fn unpark<S>(
+    framed: &mut Framed<S, MqttCodec>,
+    session: &mut Session,
+    pending: &mut Option<Delivery>,
+    retry: &mut Option<Instant>,
+    config: &ConnectionConfig,
+    stats: &RouterStats,
+) -> Result<(), Closed>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    *retry = None;
+    if let Some(delivery) = pending.take() {
+        let again = deliver(framed, session, delivery, config, stats).await?;
+        park(pending, retry, again);
+    }
+    Ok(())
+}
+
+/// When to check the large-packet deadline next: its real deadline if a
+/// large packet is arriving, otherwise one period from now (one may start
+/// while we wait, so it's noticed within 2 × `large_packet_timeout`).
+fn next_large_check<S>(framed: &Framed<S, MqttCodec>, config: &ConnectionConfig) -> Instant {
+    framed.codec().large_packet_started().map_or_else(
+        || Instant::now() + config.large_packet_timeout,
+        |started| started + config.large_packet_timeout,
+    )
+}
+
+/// Watches the outbound window for progress: the last time an
+/// acknowledgement freed a slot, or the window went from empty to non-empty.
+/// Checked whenever something is in flight, parked delivery or not (audit
+/// finding C8: before, a client could keep a message unacknowledged forever).
+struct Stall {
+    last_progress: Instant,
+    was_in_flight: usize,
+}
+
+impl Stall {
+    fn new(in_flight: usize) -> Self {
+        Self {
+            last_progress: Instant::now(),
+            was_in_flight: in_flight,
+        }
+    }
+
+    /// When the client counts as stalled, given what is in flight now.
+    fn deadline(&mut self, in_flight: usize, timeout: Duration) -> Option<Instant> {
+        if self.was_in_flight == 0 && in_flight > 0 {
+            self.progress();
+        }
+        self.was_in_flight = in_flight;
+        (in_flight > 0).then(|| self.last_progress + timeout)
+    }
+
+    fn progress(&mut self) {
+        self.last_progress = Instant::now();
+    }
+}
+
+/// How soon a delivery parked for lack of in-flight bytes, with nothing in
+/// flight, is tried again.
+const PARK_RETRY: Duration = Duration::from_millis(50);
+
+/// Parks `again` (a delivery that found no in-flight bytes), with a retry
+/// time in case nothing is in flight to wake it up.
+fn park(pending: &mut Option<Delivery>, retry: &mut Option<Instant>, again: Option<Delivery>) {
+    if let Some(delivery) = again {
+        *pending = Some(delivery);
+        *retry = Some(Instant::now() + PARK_RETRY);
     }
 }
 
@@ -558,6 +926,7 @@ async fn act<S>(
     action: Action,
     link: &RouterLink<'_>,
     config: &ConnectionConfig,
+    held: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Result<(), Closed>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -572,23 +941,40 @@ where
         Action::Subscribe {
             packet_id,
             requests,
+            refused,
         } => match link.router.subscribe(link.connection, requests).await {
             // SUBACK goes out now. Retained messages the router queued for
             // these subscriptions wait in the outbox until the loop next reads
             // it, so the client sees SUBACK first.
-            Ok(outcomes) => reply(framed, session::suback(packet_id, &outcomes), config).await,
+            Ok(outcomes) => {
+                let suback = session::suback(packet_id, &refused, &outcomes);
+                reply(framed, suback, config).await
+            }
             Err(_closed) => Err(router_gone(framed, config).await),
         },
-        Action::Unsubscribe { packet_id, filters } => {
-            match link.router.unsubscribe(link.connection, filters).await {
-                Ok(existed) => reply(framed, session::unsuback(packet_id, &existed), config).await,
-                Err(_closed) => Err(router_gone(framed, config).await),
+        Action::Unsubscribe {
+            packet_id,
+            filters,
+            refused,
+        } => match link.router.unsubscribe(link.connection, filters).await {
+            Ok(existed) => {
+                let unsuback = session::unsuback(packet_id, &refused, &existed);
+                reply(framed, unsuback, config).await
             }
-        }
+            Err(_closed) => Err(router_gone(framed, config).await),
+        },
         Action::Publish { message, ack } => {
-            // Waits only if the router's command channel is full: that's
-            // back-pressure on a fast publisher, by design.
-            if link.router.publish(message).await.is_err() {
+            // Waits while the router is behind (its in-flight byte budget or
+            // command channel is full): back-pressure on a fast publisher, by
+            // design. Meanwhile `held` keeps a large message counted in the
+            // large-packet budget, so many waiting publishers can't each hold
+            // 256 KiB uncounted (ADR-029). Once the router has the message,
+            // its own in-flight budget counts it, and `held` is released.
+            // `publish_from`: the router drops it if this connection was
+            // taken over meanwhile (audit finding C5).
+            let queued = link.router.publish_from(link.connection, message).await;
+            drop(held);
+            if queued.is_err() {
                 return Err(router_gone(framed, config).await);
             }
             match ack {
@@ -622,17 +1008,26 @@ where
 /// Handles one item from the outbox. `Err` = the connection ends.
 async fn handle_outbound<S>(
     framed: &mut Framed<S, MqttCodec>,
+    session: &mut Session,
     outbound: Option<Outbound>,
     config: &ConnectionConfig,
-) -> Result<(), Closed>
+    stats: &RouterStats,
+) -> Result<Option<Delivery>, Closed>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     match outbound {
-        Some(Outbound::Deliver(delivery)) => deliver(framed, delivery, config).await,
+        Some(Outbound::Deliver(delivery)) => {
+            deliver(framed, session, delivery, config, stats).await
+        }
         Some(Outbound::Disconnect(DisconnectReason::SessionTakenOver)) => {
             debug!("session taken over by a new connection");
             Err(disconnect(framed, ReasonCode::SessionTakenOver, config).await)
+        }
+        // A slow QoS 1/2 subscriber whose session queue is full (ADR-032).
+        Some(Outbound::Disconnect(DisconnectReason::QuotaExceeded)) => {
+            debug!("router: session queue full, slow client disconnected");
+            Err(disconnect(framed, ReasonCode::QuotaExceeded, config).await)
         }
         // `DisconnectReason` is `#[non_exhaustive]`: reasons added later.
         Some(Outbound::Disconnect(other)) => {
@@ -644,30 +1039,95 @@ where
     }
 }
 
-/// Sends one delivery as a PUBLISH.
+/// Sends one delivery as a PUBLISH (QoS 1/2: tracked in the session's
+/// in-flight window until acknowledged).
 ///
-/// A PUBLISH bigger than the client's Maximum Packet Size must not be sent
-/// [MQTT-3.1.2-25]; the spec lets the server discard it as if it had been
-/// sent, so the connection carries on (unlike a too-big *reply*, which ends
-/// it). A client that doesn't read makes the send hit `write_timeout`, which
-/// ends the connection: a slow subscriber costs at most that wait, and its
-/// bounded outbox fills up meanwhile, so the router drops instead of queuing.
+/// * Expired while queued (Message Expiry Interval): not sent.
+/// * Bigger than the client's Maximum Packet Size: not sent
+///   [MQTT-3.1.2-25]; the spec lets the server discard it as if it had been
+///   sent, so the connection carries on (unlike a too-big *reply*, which
+///   ends it), and a QoS 1/2 one stops being tracked.
+///
+/// **Memory while writing.** Once taken from the outbox, a delivery is no
+/// longer counted there, but its encoded PUBLISH sits in this connection's
+/// write buffer until the client has read it. With 1,000 slow clients and
+/// 256 KiB messages that would be 256 MB nobody counts. So a large delivery
+/// (over `small_packet_limit`) reserves its size from the shared **write**
+/// budget (`ConnectionConfig::write_budget`) for the duration of the write
+/// (ADR-029), and must be read within `slow_client_timeout`, shorter than the
+/// normal write timeout, so a stuck client gives its share back sooner
+/// (Phase 3 N1, ADR-038). When the budget is full, a QoS 0 delivery is
+/// discarded (the same rule as a full outbox); a QoS 1/2 one waits up to
+/// `slow_client_timeout` for room, and if there is none, the connection ends
+/// with 0x97 (the message stays in the session and is re-sent later).
+///
+/// `Ok(Some(delivery))`: a QoS 1/2 delivery over the in-flight byte limits
+/// (ADR-041), not started: the caller parks it.
 async fn deliver<S>(
     framed: &mut Framed<S, MqttCodec>,
+    session: &mut Session,
     delivery: Delivery,
     config: &ConnectionConfig,
-) -> Result<(), Closed>
+    stats: &RouterStats,
+) -> Result<Option<Delivery>, Closed>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    match send(framed, session::publish_for(delivery), config).await {
-        Ok(()) => Ok(()),
+    // Every delivery dropped here, after the router handed it over, is
+    // counted in the router's stats too (Phase 3 known item N5).
+    let (packet, packet_id) = match session.deliver(&delivery, Instant::now()) {
+        Delivered::Send(packet, packet_id) => (packet, packet_id),
+        Delivered::Expired => {
+            stats.count_discarded_write();
+            debug!("delivery expired while queued: dropped");
+            return Ok(None);
+        }
+        Delivered::NoRoom => return Ok(Some(delivery)),
+    };
+    let size = delivery.message.size();
+    let small_limit = usize::try_from(config.small_packet_limit.get()).unwrap_or(usize::MAX);
+    let large = size > small_limit;
+    let _writing = match (large, &config.write_budget, packet_id) {
+        (true, Some(budget), None) => {
+            let Some(permit) = budget.try_reserve(size) else {
+                stats.count_discarded_write();
+                debug!(size, "write budget full: QoS 0 delivery discarded");
+                return Ok(None);
+            };
+            Some(permit) // released when this function returns, after the write
+        }
+        (true, Some(budget), Some(_)) => {
+            let Some(permit) = budget
+                .reserve_within(size, config.slow_client_timeout)
+                .await
+            else {
+                debug!(
+                    size,
+                    "write budget full: QoS 1/2 delivery deferred to the session"
+                );
+                return Err(disconnect(framed, ReasonCode::QuotaExceeded, config).await);
+            };
+            Some(permit)
+        }
+        _ => None,
+    };
+    let timeout = if large {
+        config.slow_client_timeout
+    } else {
+        config.write_timeout
+    };
+    match send_within(framed, packet, timeout).await {
+        Ok(()) => Ok(None),
         Err(Closed::Write(WriteError::TooLargeForPeer { size, max })) => {
+            stats.count_discarded_write();
             debug!(
                 size,
                 max, "delivery larger than the client accepts: discarded"
             );
-            Ok(())
+            if let Some(id) = packet_id {
+                session.forget(id);
+            }
+            Ok(None)
         }
         Err(closed) => Err(closed),
     }
@@ -781,13 +1241,25 @@ async fn send<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    send_within(framed, packet, config.write_timeout).await
+}
+
+/// Writes one packet, giving up after `timeout`.
+async fn send_within<S>(
+    framed: &mut Framed<S, MqttCodec>,
+    packet: Packet,
+    timeout: Duration,
+) -> Result<(), Closed>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     // `SinkExt::send` encodes into the write buffer *and* flushes it to the
     // socket. If the client stops reading, the socket fills up and the flush
     // waits; the timeout bounds that wait. A packet over the client's Maximum
     // Packet Size is refused by the codec (not sent) and ends the connection:
     // we send no optional properties (Reason String, User Property) that
     // could be left out to make it fit (ADR-020).
-    match tokio::time::timeout(config.write_timeout, framed.send(packet)).await {
+    match tokio::time::timeout(timeout, framed.send(packet)).await {
         Ok(Ok(())) => {
             shrink_write_buffer(framed); // the buffer is empty after a flush
             Ok(())
@@ -813,15 +1285,44 @@ fn for_log(text: &str) -> Cow<'_, str> {
 
 #[cfg(test)]
 mod tests {
+    /// Router counters for tests that call `deliver` directly. Leaked:
+    /// `RouterStats` has no public constructor, and a test-only router per
+    /// call would outlive the statement anyway.
+    fn test_stats() -> &'static kestrel_core::RouterStats {
+        let (router, _task) = kestrel_core::spawn_router(kestrel_core::RouterConfig::default());
+        let router: &'static kestrel_core::RouterHandle = Box::leak(Box::new(router));
+        router.stats()
+    }
+
     use super::*;
 
     #[test]
     fn keep_alive_negotiation() {
-        assert_eq!(negotiate_keep_alive(60, None), (60, None));
-        assert_eq!(negotiate_keep_alive(0, None), (0, None));
-        assert_eq!(negotiate_keep_alive(60, Some(120)), (60, None));
-        assert_eq!(negotiate_keep_alive(300, Some(120)), (120, Some(120)));
-        assert_eq!(negotiate_keep_alive(0, Some(120)), (120, Some(120)));
+        let rules = |min, max, allow_zero| KeepAliveRules {
+            min,
+            max,
+            allow_zero,
+        };
+        let open = rules(0, None, true);
+        assert_eq!(negotiate_keep_alive(60, &open), (60, None));
+        assert_eq!(negotiate_keep_alive(0, &open), (0, None));
+        let capped = rules(0, Some(120), true);
+        assert_eq!(negotiate_keep_alive(60, &capped), (60, None));
+        assert_eq!(negotiate_keep_alive(300, &capped), (120, Some(120)));
+        assert_eq!(negotiate_keep_alive(0, &capped), (120, Some(120)));
+        // Minimum: raised via Server Keep Alive, never refused.
+        let floor = rules(30, Some(120), true);
+        assert_eq!(negotiate_keep_alive(5, &floor), (30, Some(30)));
+        assert_eq!(negotiate_keep_alive(30, &floor), (30, None));
+        // Zero not allowed and no maximum: the minimum, or 60 s.
+        assert_eq!(
+            negotiate_keep_alive(0, &rules(30, None, false)),
+            (30, Some(30))
+        );
+        assert_eq!(
+            negotiate_keep_alive(0, &rules(0, None, false)),
+            (60, Some(60))
+        );
     }
 
     #[test]
@@ -944,9 +1445,11 @@ mod tests {
             Closed::ServerDisconnect(ReasonCode::SessionTakenOver),
         ];
         for closed in keep {
+            // One Will, cloned: two `will()` calls differ in `published_at`.
+            let w = will();
             assert_eq!(
-                will_on_close(&closed, Some(will())),
-                Some(will()),
+                will_on_close(&closed, Some(w.clone())),
+                Some(w),
                 "{closed:?}"
             );
         }
@@ -970,42 +1473,333 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn delivery_is_sent_as_a_publish() {
-        let (client, server) = tokio::io::duplex(4096);
-        let mut server = Framed::new(server, MqttCodec::new(1 << 20));
-        let mut client = Framed::new(client, MqttCodec::new(1 << 20));
+    fn delivery_at(payload_len: usize, qos: kestrel_codec::QoS) -> Delivery {
+        let mut d = delivery(payload_len);
+        d.qos = qos;
+        d
+    }
 
-        deliver(&mut server, delivery(5), &ConnectionConfig::default())
-            .await
-            .unwrap();
+    fn test_session() -> Session {
+        Session::new(&ConnectionConfig::default(), ClientId::from("sub"))
+    }
+
+    type Pipe = Framed<tokio::io::DuplexStream, MqttCodec>;
+
+    fn pipe(capacity: usize) -> (Pipe, Pipe) {
+        let (client, server) = tokio::io::duplex(capacity);
+        (
+            Framed::new(server, MqttCodec::new(1 << 20)),
+            Framed::new(client, MqttCodec::new(1 << 20)),
+        )
+    }
+
+    async fn next_publish(client: &mut Pipe) -> kestrel_codec::Publish {
         let Some(Ok(Packet::Publish(p))) = client.next().await else {
             panic!("expected a PUBLISH");
         };
+        p
+    }
+
+    #[tokio::test]
+    async fn delivery_is_sent_as_a_publish() {
+        let (mut server, mut client) = pipe(4096);
+        let mut session = test_session();
+
+        deliver(
+            &mut server,
+            &mut session,
+            delivery(5),
+            &ConnectionConfig::default(),
+            test_stats(),
+        )
+        .await
+        .unwrap();
+        let p = next_publish(&mut client).await;
         assert_eq!(p.topic.unwrap().as_str(), "a/b");
         assert_eq!(&p.payload[..], b"xxxxx");
         assert_eq!(p.properties.subscription_identifiers, [4]);
+        assert_eq!(p.qos, kestrel_codec::QoS::AtMostOnce);
+        assert_eq!(p.packet_id, None);
+    }
+
+    /// QoS 1/2 deliveries get packet ids and stay tracked until acknowledged.
+    #[tokio::test]
+    async fn qos1_and_qos2_deliveries_are_tracked() {
+        use kestrel_codec::{PublishAck, QoS};
+        let (mut server, mut client) = pipe(4096);
+        let mut session = test_session();
+        let config = ConnectionConfig::default();
+
+        deliver(
+            &mut server,
+            &mut session,
+            delivery_at(1, QoS::AtLeastOnce),
+            &config,
+            test_stats(),
+        )
+        .await
+        .unwrap();
+        deliver(
+            &mut server,
+            &mut session,
+            delivery_at(1, QoS::ExactlyOnce),
+            &config,
+            test_stats(),
+        )
+        .await
+        .unwrap();
+        let one = next_publish(&mut client).await;
+        let two = next_publish(&mut client).await;
+        assert_eq!((one.qos, two.qos), (QoS::AtLeastOnce, QoS::ExactlyOnce));
+        let (Some(id1), Some(id2)) = (one.packet_id, two.packet_id) else {
+            panic!("QoS 1/2 need packet ids");
+        };
+        assert_ne!(id1, id2);
+        assert!(!one.dup);
+        assert_eq!(session.outbound_in_flight(), 2);
+
+        // PUBACK ends QoS 1; PUBREC → PUBREL, PUBCOMP ends QoS 2.
+        assert_eq!(
+            session.handle(Packet::PubAck(PublishAck::new(id1))),
+            Action::None
+        );
+        assert_eq!(
+            session.handle(Packet::PubRec(PublishAck::new(id2))),
+            Action::Reply(Packet::PubRel(PublishAck::new(id2)))
+        );
+        assert_eq!(session.outbound_in_flight(), 1, "id 2 waits for PUBCOMP");
+        session.handle(Packet::PubComp(PublishAck::new(id2)));
+        assert_eq!(session.outbound_in_flight(), 0);
     }
 
     /// [MQTT-3.1.2-25]: never send more than the client's Maximum Packet
     /// Size. A too-big delivery is discarded; the connection carries on.
     #[tokio::test]
     async fn too_big_delivery_is_discarded_not_fatal() {
-        let (client, server) = tokio::io::duplex(4096);
-        let mut server = Framed::new(server, MqttCodec::new(1 << 20));
+        let (mut server, mut client) = pipe(4096);
         server.codec_mut().set_peer_max_packet_size(Some(64));
-        let mut client = Framed::new(client, MqttCodec::new(1 << 20));
+        let mut session = test_session();
         let config = ConnectionConfig::default();
 
-        // Too big for the client: skipped, Ok(()).
-        deliver(&mut server, delivery(100), &config).await.unwrap();
+        // Too big for the client: skipped, Ok(()). A QoS 1 one stops being
+        // tracked (treated as delivered), so it doesn't block the window.
+        deliver(
+            &mut server,
+            &mut session,
+            delivery(100),
+            &config,
+            test_stats(),
+        )
+        .await
+        .unwrap();
+        deliver(
+            &mut server,
+            &mut session,
+            delivery_at(100, kestrel_codec::QoS::AtLeastOnce),
+            &config,
+            test_stats(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(session.outbound_in_flight(), 0);
         // The next, small one still goes out, and it's the first thing the
-        // client receives (nothing of the big one leaked onto the wire).
-        deliver(&mut server, delivery(3), &config).await.unwrap();
-        let Some(Ok(Packet::Publish(p))) = client.next().await else {
-            panic!("expected a PUBLISH");
+        // client receives (nothing of the big ones leaked onto the wire).
+        deliver(
+            &mut server,
+            &mut session,
+            delivery(3),
+            &config,
+            test_stats(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(&next_publish(&mut client).await.payload[..], b"xxx");
+    }
+
+    /// Message Expiry (spec 3.3.2.3.3): the remaining lifetime is sent, and a
+    /// message that expired while queued isn't sent at all.
+    #[tokio::test(start_paused = true)]
+    async fn message_expiry_counts_down_while_queued() {
+        let (mut server, mut client) = pipe(4096);
+        let mut session = test_session();
+        let config = ConnectionConfig::default();
+        let mut with_expiry = delivery(1);
+        Arc::make_mut(&mut with_expiry.message)
+            .properties
+            .message_expiry_interval = Some(10);
+
+        tokio::time::advance(Duration::from_secs(4)).await;
+        deliver(
+            &mut server,
+            &mut session,
+            with_expiry.clone(),
+            &config,
+            test_stats(),
+        )
+        .await
+        .unwrap();
+        let p = next_publish(&mut client).await;
+        assert_eq!(p.properties.message_expiry_interval, Some(6), "10 - 4 s");
+
+        tokio::time::advance(Duration::from_secs(6)).await;
+        deliver(
+            &mut server,
+            &mut session,
+            with_expiry,
+            &config,
+            test_stats(),
+        )
+        .await
+        .unwrap();
+        deliver(
+            &mut server,
+            &mut session,
+            delivery(2),
+            &config,
+            test_stats(),
+        )
+        .await
+        .unwrap();
+        // The expired one was skipped: the next thing is the 2-byte one.
+        assert_eq!(next_publish(&mut client).await.payload.len(), 2);
+    }
+
+    /// N3: a large QoS 0 delivery is discarded when the write budget is full;
+    /// a large QoS 1 one ends the connection with 0x97 but stays tracked in
+    /// the session (re-sent after a reconnect).
+    #[tokio::test(start_paused = true)]
+    async fn large_delivery_with_a_full_write_budget() {
+        let (mut server, mut client) = pipe(1 << 20);
+        let mut session = test_session();
+        let config = ConnectionConfig {
+            write_budget: Some(ReadBudget::new(1000)), // smaller than one large delivery
+            ..ConnectionConfig::default()
         };
-        assert_eq!(&p.payload[..], b"xxx");
+        let big = 20 * 1024; // over small_packet_limit (16 KiB)
+
+        deliver(
+            &mut server,
+            &mut session,
+            delivery(big),
+            &config,
+            test_stats(),
+        )
+        .await
+        .unwrap();
+        deliver(
+            &mut server,
+            &mut session,
+            delivery(1),
+            &config,
+            test_stats(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            next_publish(&mut client).await.payload.len(),
+            1,
+            "QoS 0 large delivery discarded, the small one went out"
+        );
+
+        let closed = deliver(
+            &mut server,
+            &mut session,
+            delivery_at(big, kestrel_codec::QoS::AtLeastOnce),
+            &config,
+            test_stats(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            closed,
+            Closed::ServerDisconnect(ReasonCode::QuotaExceeded)
+        ));
+        assert_eq!(session.outbound_in_flight(), 1, "kept for the session");
+    }
+
+    /// Exactly once across a reconnect, inbound: a QoS 2 PUBLISH re-sent
+    /// after a resume (same id, PUBREC already sent before the drop) is
+    /// acknowledged again but not routed twice.
+    #[test]
+    fn resumed_inbound_qos2_is_not_routed_twice() {
+        use kestrel_codec::{PacketId, Publish, PublishAck, QoS};
+        let id = PacketId::new(7).unwrap();
+        let mut first = test_session();
+        let mut publish = Publish::new(
+            kestrel_topic::TopicName::parse("t").unwrap(),
+            bytes::Bytes::from_static(b"x"),
+        );
+        publish.qos = QoS::ExactlyOnce;
+        publish.packet_id = Some(id);
+        assert!(matches!(
+            first.handle(Packet::Publish(publish.clone())),
+            Action::Publish { .. }
+        ));
+        // Connection drops before PUBREL: the state goes to the router...
+        let state = first.into_state();
+        assert_eq!(state.inbound_awaiting_pubrel, [id]);
+
+        // ...and comes back on resume. The client re-sends with DUP = 1.
+        let mut second = test_session();
+        assert_eq!(second.resume(state, Instant::now()), Vec::<Packet>::new());
+        publish.dup = true;
+        assert_eq!(
+            second.handle(Packet::Publish(publish)),
+            Action::Reply(Packet::PubRec(PublishAck::new(id))),
+            "acknowledged, not published again"
+        );
+        assert_eq!(
+            second.handle(Packet::PubRel(PublishAck::new(id))),
+            Action::Reply(Packet::PubComp(PublishAck::new(id)))
+        );
+    }
+
+    /// Exactly once across a reconnect, outbound: what was in flight is
+    /// re-sent first, PUBLISH with DUP = 1 and the same id, or PUBREL.
+    #[tokio::test]
+    async fn resumed_outbound_state_is_resent() {
+        use kestrel_codec::{PublishAck, QoS};
+        let (mut server, mut client) = pipe(4096);
+        let mut first = test_session();
+        let config = ConnectionConfig::default();
+        deliver(
+            &mut server,
+            &mut first,
+            delivery_at(1, QoS::AtLeastOnce),
+            &config,
+            test_stats(),
+        )
+        .await
+        .unwrap();
+        deliver(
+            &mut server,
+            &mut first,
+            delivery_at(1, QoS::ExactlyOnce),
+            &config,
+            test_stats(),
+        )
+        .await
+        .unwrap();
+        let id1 = next_publish(&mut client).await.packet_id.unwrap();
+        let id2 = next_publish(&mut client).await.packet_id.unwrap();
+        let _ = first.handle(Packet::PubRec(PublishAck::new(id2))); // → waits for PUBCOMP
+        // Only what was really sent is in flight (a parked delivery goes
+        // back to the router as `unsent`, without a packet id).
+        let state = first.into_state();
+        assert_eq!(state.outbound.len(), 2);
+
+        let mut second = test_session();
+        let resend = second.resume(state, Instant::now());
+        let Packet::Publish(again) = &resend[0] else {
+            panic!("expected the QoS 1 PUBLISH again");
+        };
+        assert_eq!((again.packet_id, again.dup), (Some(id1), true));
+        assert_eq!(resend[1], Packet::PubRel(PublishAck::new(id2)));
+        assert_eq!(resend.len(), 2);
+        resend_in_flight(&mut server, &mut second, resend, &config)
+            .await
+            .unwrap();
+        assert!(next_publish(&mut client).await.dup);
     }
 
     #[test]

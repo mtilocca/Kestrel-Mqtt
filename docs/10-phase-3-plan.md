@@ -141,16 +141,21 @@ fake in its tests. The real end-to-end tests run after the merge.
 
 ## 5. Memory budget for Phase 3 (on top of Phase 2's ~65 MB worst case)
 
+Final numbers after the review fixes (ADR-021, ADR-028 to ADR-030). The
+first version of this table called the command channel "small": the review
+showed it could hold 256 MiB (1,024 × 256 KiB), hence the in-flight budget.
+
 | Item | Limit | Worst case |
 | --- | --- | --- |
-| Router command channel | e.g. 1,024 commands | small; publishers wait when full (back-pressure on the *publisher*, never the router) |
-| Outbox per client | 1,000 messages **and** e.g. 1 MiB | 1000 clients × 1 MiB = up to ~1 GB on paper, so the byte limit must be sized against a **global** budget: e.g. 64 MiB shared by all outboxes, falling back to drop-and-count |
-| Retained store | 10,000 messages / 32 MiB | 32 MiB |
-| Subscriptions | 100 per client × 1000 clients | ~100k tree entries, a few MB |
+| Router command channel | 1,024 commands **and** 8 MiB of in-flight PUBLISH bytes | 8 MiB; publishers wait when full (back-pressure on the *publisher*, never the router) |
+| Outboxes | 1,000 messages / 1 MiB per client, **32 MiB broker-wide**, per-delivery overhead included | 32 MiB; over it, QoS 0 deliveries are dropped and counted |
+| Large deliveries being written | own write budget, 32 MiB (`BrokerConfig::large_write_budget`, ADR-029); full → delivery discarded | 32 MiB; separate from inbound so slow subscribers never get publishers refused (re-review N1) |
+| Retained store | 10,000 messages / 32 MiB (trie nodes included) | 32 MiB |
+| Subscriptions | 100 per client; topics ≤ 1 KiB, ≤ 16 levels; **48 MiB broker-wide** | 48 MiB; docs/01 §6's 100 k typical subscriptions use ~40 MB |
 | Pending Wills | 1 per client, payload copied (≤ 16 KiB, the pre-CONNACK limit) | ≤ 16 MB |
 
-Writer A proposes the final numbers (ADR), and the merge step measures them
-with the same `footprint` floods as Phase 2 plus a slow-subscriber flood.
+Measured worst cases (macOS `phys_footprint`, release build): every attack
+from the Phase 3 review now stays at 1–52 MB; see ADR-028 to ADR-030.
 
 ## 6. Risks and how they're handled
 
