@@ -558,16 +558,24 @@ fn unanswered_subscribes_fail_on_reconnect_and_free_their_ids() {
         events(&mut client);
     }
     // An unsubscribe pending at a reconnect fails too.
-    let id = client.unsubscribe(vec![TopicFilter::parse("a/#").unwrap()], 300).unwrap();
+    let id = client
+        .unsubscribe(vec![TopicFilter::parse("a/#").unwrap()], 300)
+        .unwrap();
     client.connection_lost();
-    assert_eq!(events(&mut client), [Event::RequestFailed { packet_id: id }]);
+    assert_eq!(
+        events(&mut client),
+        [Event::RequestFailed { packet_id: id }]
+    );
     resume(&mut client, 310, |_| {});
     events(&mut client);
     // Still works: nothing piled up.
     let id = client.subscribe(sub(), 400).unwrap();
     client
         .handle_bytes(
-            &wire(&Packet::SubAck(SubscribeAck::new(id, vec![ReasonCode::Success]))),
+            &wire(&Packet::SubAck(SubscribeAck::new(
+                id,
+                vec![ReasonCode::Success],
+            ))),
             401,
         )
         .unwrap();
@@ -594,7 +602,9 @@ fn resume_drops_a_held_publish_the_server_no_longer_accepts() {
     sent(&mut client);
     client.connection_lost();
     // The server comes back with a 1 KiB packet limit.
-    resume(&mut client, 100, |c| c.properties.maximum_packet_size = Some(1024));
+    resume(&mut client, 100, |c| {
+        c.properties.maximum_packet_size = Some(1024);
+    });
     assert!(client.is_connected());
     let got = events(&mut client);
     assert!(got.contains(&Event::PublishFailed {

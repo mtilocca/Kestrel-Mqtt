@@ -1067,6 +1067,77 @@ mark as *Superseded* instead.
 - **Consequences:** a test or tool opening many connections from
   127.0.0.1 must raise the per-IP limit. Image publishing (GHCR, Q15),
   tarballs and `.deb` come with 0.1.0 after Phase 6.
+- **Phase 5 review:** behind Docker port publishing (the userland proxy,
+  some NAT setups) all clients can reach the broker from one address, the
+  bridge gateway, so the per-IP limit would cap the whole broker at 32.
+  `KESTREL_MAX_CONNECTIONS_PER_IP` overrides it without a config file (at
+  most `max_connections`), and the Dockerfile says so; host networking
+  avoids the issue. A refused connection logs one WARN per IP per minute,
+  the rest at debug (at most 1,024 addresses remembered), so a client
+  retrying in a loop can't flood the log.
+
+### ADR-054 — Default budgets fit a 256 MB device (Phase 5 review)
+- **Context:** the default memory budgets added up to **287 MiB** (six
+  32 MiB budgets, subscriptions 48, in-flight publishes 8, retained 32,
+  1,000 connections × ~40 KiB), more than the 256 MB device Kestrel is
+  built for, and pending Wills weren't counted at all.
+- **Decision:** smaller defaults, totalling **~183 MiB**:
+
+  | Budget | Before | Now | Why this much |
+  | --- | --- | --- | --- |
+  | `large_packet_budget` | 32 MiB | 32 MiB | unchanged: honest large publishes must not be refused (ADR-020) |
+  | `large_write_budget` | 32 MiB | 12 MiB | 48 concurrent 256 KiB writes; past it only slow subscribers' QoS 0 copies drop (ADR-029) |
+  | `inflight_budget` | 32 MiB | 12 MiB | 12 clients with a full 1 MiB window; past it deliveries park (ADR-041) |
+  | `outbox_budget` | 32 MiB | 12 MiB | overload protection: past it QoS 0 drops, QoS 1/2 back-pressure (ADR-021) |
+  | `session_queue_budget` | 32 MiB | 12 MiB | offline queues; past it messages are dropped and counted (ADR-031) |
+  | `subscription_budget` | 48 MiB | **44 MiB** | see below |
+  | `in_flight_publish_budget` | 8 MiB | 8 MiB | unchanged |
+  | `retained.max_bytes` | 32 MiB | 8 MiB | 10,000 retained messages of ~700 bytes; typical retained state is far smaller |
+  | `wills.max_pending` | 1,000 | 256 | × 16 KiB (`small_packet_limit`) = 4 MiB, now counted |
+  | connections (estimate) | 39 MiB | 39 MiB | 1,000 × 40 KiB, unchanged |
+  | **Total** | **287 MiB** (Wills not counted) | **~183 MiB** | |
+
+  - **Subscriptions:** ADR-028's normal load (1,000 clients × 100 filters
+    unique per client, ~400 bytes each) is charged ~38 MiB. 16 MiB would
+    refuse more than half of it, so the budget stays large enough to keep
+    it: 44 MiB leaves ~15% headroom (48 MiB had ~25%). The trade-off is
+    that the queue budgets above went to 12 MiB rather than 16: under
+    overload they drop or slow down sooner, while a subscription refused
+    in normal operation would be a functional failure.
+  - **Pending Wills** are counted in the memory summary as
+    `wills.max_pending × limits.small_packet_limit` (a Will comes from a
+    CONNECT, which is never larger than the pre-CONNACK limit). No separate
+    Will byte budget: the count limit already bounds it. Past
+    `max_pending`, a Will is published at once instead of waiting.
+  - `memory.memory_target` now defaults to **192 MiB**: the defaults stay
+    under it, and raising budgets or `max_connections` past it logs a
+    warning at startup (and in `check-config`).
+  - systemd `MemoryMax=200M`: just above the total, so a bug can't take the
+    whole device; raise it with the budgets.
+- **Consequences:** on bigger devices raise the budgets and
+  `memory_target` together. `README.md` and docs/01 §6 still mention the
+  old retained default (32 MiB); updated with the next docs pass.
+
+### ADR-055 — Client: nothing decoded is lost; unanswered requests fail (Phase 5 review)
+- **Context:** the review found three client-side failures: a server
+  DISCONNECT in the same read as earlier packets made the tokio adapter
+  drop the messages and acks before it (`kestrel pub -q 1` failed although
+  its PUBACK had arrived); SUBSCRIBE / UNSUBSCRIBE packet ids waiting for
+  an ack were never freed across reconnects, so after 16 lost connections
+  `subscribe` failed with `TooManyPending`; and a resumed session whose
+  server lowered its Maximum Packet Size failed the whole resume.
+- **Decision:**
+  - The adapter, on an error from `handle_bytes` / `handle_timeout`, first
+    hands over every event already decoded (messages, publish outcomes,
+    SUBACKs) and flushes queued acks (best effort), then returns the error.
+    `kestrel pub` treats a server DISCONNECT *after* all its messages were
+    sent and acknowledged as success (exit 0, with a note on stderr).
+  - On `connect` and `connection_lost`, every pending SUBSCRIBE /
+    UNSUBSCRIBE is reported as the new event `Event::RequestFailed` and its
+    packet id freed (MQTT 5 never answers them on a new connection).
+  - On resume, a held PUBLISH larger than the server's new Maximum Packet
+    Size is dropped with `PublishFailed { reason_code: Some(PacketTooLarge) }`;
+    the client stays connected and sends the remaining held messages.
 
 ---
 

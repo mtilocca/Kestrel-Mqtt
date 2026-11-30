@@ -139,7 +139,7 @@ fn check_config(settings: &Settings) -> ExitCode {
     }
     println!("# environment overrides (CLI flags > env > file > defaults):");
     for (name, meaning) in config::ENV_VARS {
-        println!("#   {name:<24} {meaning}");
+        println!("#   {name:<30} {meaning}");
     }
     println!();
     print!("{}", settings.render());

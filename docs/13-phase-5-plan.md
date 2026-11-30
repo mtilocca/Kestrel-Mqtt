@@ -109,3 +109,20 @@ Everything else stays with Phase 6 (`$SYS` reservation, ACLs) and Phase 7
 libraries, `tracing-subscriber` layers, signal handling and
 `CancellationToken`, Cargo features (`kestrel-client` with and without
 `tokio`), and designing a `no_std` state machine with a borrow-friendly API.
+
+## 7. Known items after the Phase 5 review
+
+The fix round handled the major items (ADR-053 addendum, ADR-054, ADR-055)
+and minor items 1, 7, and 9. These stay open:
+
+| Item | Status |
+| --- | --- |
+| E2: interop against Mosquitto, both directions, isn't automated in CI | run by hand with `scripts/interop.sh`. Add a CI job with a Mosquitto container later |
+| E4: no automated test captures the log output (spans, no payloads/passwords) | checked by hand. Add a test that captures stderr |
+| Minor 2: `kestrel sub` writes stdout synchronously on a current-thread runtime; a stalled pipe stops keep-alive pings | Phase 7 (write stdout from a blocking task) |
+| Minor 3: adapter awaits `messages.send()` in `dispatch_events`; an app that awaits `publish()` without draining `Messages` can deadlock at 1,024 queued | document in the SDK guide; revisit with the embedded SDK |
+| Minor 4: client core doesn't enforce `max_transmit_buffer` on `publish`/`subscribe`; zero `max_events` / `max_inflight` / `receive_maximum` not validated; inbound QoS 1 not checked against Receive Maximum | embedded SDK work (ADR-046) |
+| Minor 5: broker `next_deferred_resend` can miscount the window by one if a deferred id not at the front is acked | edge case, Phase 7 |
+| Minor 6: `max_session_expiry` / `wills.max_delay` accept `u32::MAX` (session expiry = never; still bounded by `max_persistent`); sub-second keep-alive durations are truncated | add upper bounds in the next config pass |
+| Minor 8: the per-IP limit is per address; IPv6 clients can spread over one /64 | Phase 6 (limit per /64 prefix) |
+| Minor 10: `KESTREL_LOG` refuses tracing filters like `kestrel=debug` | docs only, or accept `EnvFilter` syntax later |
