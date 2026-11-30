@@ -12,19 +12,22 @@
 //!  kestrel-topic    topic names and filters                  (no_std)
 //! ```
 //!
-//! Phase 3: SUBSCRIBE / UNSUBSCRIBE / PUBLISH go to the router
-//! (`kestrel-core`), and its deliveries come back through the connection's
-//! outbox and are sent as PUBLISH at QoS 0. Wills are handed to the router
-//! when the connection ends (see `connection` and `session`).
+//! SUBSCRIBE / UNSUBSCRIBE / PUBLISH go to the router (`kestrel-core`), and
+//! its deliveries come back through the connection's outbox. Since Phase 4
+//! they are sent at their real QoS: QoS 1/2 deliveries are tracked in an
+//! in-flight window (`inflight`) until acknowledged, and that state survives a
+//! reconnect through the router's session store. Wills are handed to the
+//! router when the connection ends (see `connection` and `session`).
 
 mod budget;
 mod client_id;
 mod codec;
 mod config;
 mod connection;
+mod inflight;
 mod session;
 
-pub use budget::ReadBudget;
+pub use budget::{HandshakeLimit, ReadBudget};
 pub use codec::{MqttCodec, ReadError, WriteError};
 pub use config::ConnectionConfig;
 pub use connection::{Closed, handle_connection};

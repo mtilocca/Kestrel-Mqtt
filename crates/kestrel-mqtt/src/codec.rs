@@ -48,6 +48,10 @@ pub struct MqttCodec {
     /// moment it started; released (dropped) when the packet completes or
     /// the codec is dropped.
     reservation: Option<(OwnedSemaphorePermit, Instant)>,
+    /// The reservation of the large packet just decoded, handed over to the
+    /// connection ([`take_completed_reservation`](Self::take_completed_reservation)).
+    /// A PUBLISH keeps it until the router has taken the message (ADR-029).
+    completed: Option<OwnedSemaphorePermit>,
     /// A packet bigger than 16 KiB was decoded / encoded: the read / write
     /// buffer still points into its allocation (see
     /// [`MqttCodec::large_packet_decoded`]).
@@ -67,6 +71,7 @@ impl MqttCodec {
             small_packet_limit: usize::MAX,
             budget: None,
             reservation: None,
+            completed: None,
             large_packet_decoded: false,
             large_packet_encoded: false,
         }
@@ -132,6 +137,22 @@ impl MqttCodec {
     #[must_use]
     pub fn large_packet_started(&self) -> Option<Instant> {
         self.reservation.as_ref().map(|(_, started)| *started)
+    }
+
+    /// The budget reservation of the large packet just decoded, if any.
+    ///
+    /// The decoded packet (and the message copied from it) still occupies
+    /// memory after decoding, until the connection is done with it. A
+    /// connection handing a large PUBLISH to the router keeps this until the
+    /// router has accepted the message; anything else drops it right away.
+    pub fn take_completed_reservation(&mut self) -> Option<OwnedSemaphorePermit> {
+        self.completed.take()
+    }
+
+    /// Packets above this size must reserve from the budget.
+    #[must_use]
+    pub fn small_packet_limit(&self) -> usize {
+        self.small_packet_limit
     }
 
     /// Never encode a packet larger than this ([MQTT-3.1.2-24]).
@@ -223,7 +244,20 @@ impl Decoder for MqttCodec {
         // a new kestrel-codec API for a negligible gain.)
         let packet = decode(src, self.max_packet_size).map_err(decode_error)?;
         if packet.is_some() {
-            self.reservation = None; // complete: give the bytes back to the budget
+            // Complete. A large packet keeps its bytes reserved until the
+            // connection is done with it (`take_completed_reservation`). One
+            // that arrived in a single read never reserved while arriving:
+            // reserve for it now, so it is counted all the same.
+            let held = self.reservation.take().map(|(permit, _)| permit);
+            self.completed = match (held, &self.budget) {
+                (Some(permit), _) => Some(permit),
+                (None, Some(budget)) if size > self.small_packet_limit => Some(
+                    budget
+                        .try_reserve(size)
+                        .ok_or(ReadError::BudgetExhausted { size })?,
+                ),
+                (None, _) => None,
+            };
             if size > self.small_packet_limit.min(SMALL_FOR_BUFFER) {
                 self.large_packet_decoded = true;
             }
@@ -344,7 +378,20 @@ mod tests {
             codec.decode(&mut buf),
             Ok(Some(Packet::Publish(_)))
         ));
-        assert_eq!(budget.available(), 1000, "returned when complete");
+        // Complete: the reservation is handed to the connection, which keeps
+        // it until the router has the message (ADR-029), then drops it.
+        assert_eq!(budget.available(), 1000 - 602, "held until taken");
+        let held = codec.take_completed_reservation();
+        assert!(held.is_some());
+        drop(held);
+        assert_eq!(budget.available(), 1000, "returned when dropped");
+
+        // A large packet that arrives in one read reserves too.
+        let mut whole = BytesMut::from(&packet[..]);
+        assert!(matches!(codec.decode(&mut whole), Ok(Some(_))));
+        assert_eq!(budget.available(), 1000 - 602);
+        drop(codec.take_completed_reservation());
+        assert_eq!(budget.available(), 1000);
 
         // Small packets never touch the budget.
         let mut small = BytesMut::from(&[0xC0][..]);

@@ -31,6 +31,9 @@ secure by default".
 | 08 | [DDS support plan](08-future-protocols.md) | MQTT 5 + DDS only: the MQTT ↔ DDS bridge, the `hdds` library spike, Phase 10 plan |
 | 09 | [Reading the code](09-reading-the-code.md) | How a Rust project is laid out (no `main.rs` yet!) and the syntax you meet in this repo, explained on our own code |
 | 10 | [Phase 3 plan](10-phase-3-plan.md) | Router and QoS 0 pub/sub: design, interface contract, how two writer agents split the work, memory budget |
+| 11 | [Phase 4 plan](11-phase-4-plan.md) | Sessions, QoS 1/2 delivery, MQTT 5 features: exit criteria (Paho suite), memory budget, work split |
+| 12 | [Release plan](12-release-plan.md) | Binaries, Docker image, `.deb` package, SDKs for other languages, user guide, release timeline and open questions |
+| — | [Diagrams](diagrams/README.md) | All Mermaid diagrams: architecture, topic, codec, connections, router |
 
 ## How to use this handbook
 

@@ -23,14 +23,17 @@
 use std::sync::Arc;
 
 use kestrel_topic::TopicFilter;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until};
 
 use crate::outbox::{OutboxLimits, OutboxReceiver};
 use crate::state::RouterState;
 use crate::stats::RouterStats;
-use crate::types::{ClientId, ConnectionId, Message, SubscribeOutcome, SubscriptionRequest, Will};
+use crate::types::{
+    ClientId, Connected, ConnectionId, ConnectionState, Message, SessionRequest, SubscribeOutcome,
+    SubscriptionRequest, Will,
+};
 
 /// Router limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +58,38 @@ pub struct RouterConfig {
     /// Upper bound for Will Delay Interval, in seconds (docs/01 §6:
     /// session expiry max 1 day).
     pub max_will_delay_secs: u32,
+    /// Bytes of stored subscriptions across all clients (estimated: per
+    /// subscription bookkeeping and filter bytes, plus the tree's nodes;
+    /// ADR-028). Past it, SUBACK `0x97` Quota exceeded. A typical
+    /// subscription unique to its client (e.g. a ~50-byte, 6-level filter)
+    /// is charged ~400 bytes, tree nodes included, so docs/01 §6's 1,000
+    /// clients × 100 filters (100 k subscriptions) need ~40 MB: 48 MiB covers
+    /// that with ~25% headroom. 1,000 clients × 100 maximum-size (1 KiB,
+    /// 16-level) filters are refused past it. (32 MiB, the first default,
+    /// refused 15% of that normal load: Phase 3 re-review N2.)
+    pub max_subscription_bytes: usize,
+    /// Bytes of PUBLISH messages handed to the router but not processed yet
+    /// (in the command channel, ADR-029). A publisher waits for room, so a
+    /// busy router slows publishers down instead of queueing their payloads.
+    pub max_in_flight_publish_bytes: usize,
+    /// Retained-store tree nodes one subscription may walk (ADR-030). Bounds
+    /// the router's work per SUBSCRIBE whatever the filter.
+    pub max_retained_scan: usize,
+    /// Upper bound for a granted Session Expiry Interval, in seconds
+    /// (docs/01 §6: 1 day). A client asking for more (or for "never",
+    /// `u32::MAX`) gets this, announced in CONNACK (ADR-031).
+    pub max_session_expiry_secs: u32,
+    /// Sessions with Session Expiry > 0 the broker keeps, online or offline.
+    /// A new client asking for a persistent session beyond it is granted
+    /// Session Expiry 0 (ADR-031); without the cap, clients inventing new ids
+    /// could make the broker keep sessions forever.
+    pub max_persistent_sessions: usize,
+    /// Limits of each session queue: QoS 1/2 deliveries waiting while the
+    /// client is offline or its outbox is full (plan §3: 1,000 / 1 MiB).
+    pub session_queue: OutboxLimits,
+    /// Bytes of all session queues together, each message counted once
+    /// (ADR-031, the same scheme as `outbox_budget_bytes`).
+    pub session_queue_budget_bytes: usize,
 }
 
 impl Default for RouterConfig {
@@ -68,6 +103,13 @@ impl Default for RouterConfig {
             outbox_budget_bytes: 32 * 1024 * 1024,
             max_pending_wills: 1000,
             max_will_delay_secs: 86_400,
+            max_subscription_bytes: 48 * 1024 * 1024,
+            max_in_flight_publish_bytes: 8 * 1024 * 1024,
+            max_retained_scan: 20_000,
+            max_session_expiry_secs: 86_400,
+            max_persistent_sessions: 2_000,
+            session_queue: OutboxLimits::default(),
+            session_queue_budget_bytes: 32 * 1024 * 1024,
         }
     }
 }
@@ -83,7 +125,8 @@ pub(crate) enum RouterCmd {
     Connect {
         client_id: ClientId,
         connection: ConnectionId,
-        reply: oneshot::Sender<OutboxReceiver>,
+        session: SessionRequest,
+        reply: oneshot::Sender<Connected>,
     },
     Subscribe {
         connection: ConnectionId,
@@ -95,10 +138,17 @@ pub(crate) enum RouterCmd {
         filters: Vec<TopicFilter>,
         reply: oneshot::Sender<Vec<bool>>,
     },
-    Publish(Message),
+    /// The permit holds the message's bytes of the in-flight budget until
+    /// the router has processed it (ADR-029).
+    ///
+    /// The connection id, if the message comes from a client connection: the
+    /// router drops it if that connection is no longer the client's current
+    /// one (taken over, audit finding C5).
+    Publish(Message, OwnedSemaphorePermit, Option<ConnectionId>),
     Disconnect {
         connection: ConnectionId,
         will: Option<Will>,
+        state: ConnectionState,
     },
 }
 
@@ -107,22 +157,46 @@ pub(crate) enum RouterCmd {
 pub struct RouterHandle {
     tx: mpsc::Sender<RouterCmd>,
     stats: Arc<RouterStats>,
+    /// Bytes of PUBLISH messages queued for the router (one permit per byte).
+    in_flight: Arc<Semaphore>,
+    /// Total permits of `in_flight`: a single message never asks for more.
+    in_flight_max: u32,
 }
 
 impl RouterHandle {
-    /// Registers a connection after CONNACK and returns its outbox.
-    ///
-    /// If another connection already has `client_id`, the router sends that
-    /// connection `Outbound::Disconnect(SessionTakenOver)` (takeover, `0x8E`).
+    /// Registers a connection with a clean, non-persistent session and
+    /// returns its outbox. Shorthand for [`connect_session`](Self::connect_session)
+    /// with `SessionRequest::default()` (the Phase 3 behaviour; used by tests).
     pub async fn connect(
         &self,
         client_id: ClientId,
         connection: ConnectionId,
     ) -> Result<OutboxReceiver, RouterClosed> {
+        let connected = self
+            .connect_session(client_id, connection, SessionRequest::default())
+            .await?;
+        Ok(connected.outbox)
+    }
+
+    /// Registers a connection after CONNACK has been decided. Resumes the
+    /// client's stored session unless `session.clean_start` (then
+    /// `session_present` is false and any stored session is discarded).
+    /// Messages queued while the client was offline are pushed into the new
+    /// outbox before this returns.
+    ///
+    /// If another connection already has `client_id`, the router sends that
+    /// connection `Outbound::Disconnect(SessionTakenOver)` (takeover, `0x8E`).
+    pub async fn connect_session(
+        &self,
+        client_id: ClientId,
+        connection: ConnectionId,
+        session: SessionRequest,
+    ) -> Result<Connected, RouterClosed> {
         let (reply, rx) = oneshot::channel();
         self.send(RouterCmd::Connect {
             client_id,
             connection,
+            session,
             reply,
         })
         .await?;
@@ -167,20 +241,80 @@ impl RouterHandle {
     }
 
     /// Publishes a message (fire-and-forget: returns once queued for the
-    /// router, not when delivered). Waits only if the command channel is full.
+    /// router, not when delivered).
+    ///
+    /// Waits while the router is behind: first for room in the in-flight
+    /// byte budget (`RouterConfig::max_in_flight_publish_bytes`), then for a
+    /// slot in the command channel. That's back-pressure on the publisher,
+    /// by design: a channel bounded only by *count* would let 1,024 queued
+    /// 256 KiB payloads hold 256 MiB (ADR-029). The router releases the
+    /// bytes after processing the message. The router itself never waits.
     pub async fn publish(&self, message: Message) -> Result<(), RouterClosed> {
-        self.send(RouterCmd::Publish(message)).await
+        self.publish_inner(message, None).await
+    }
+
+    /// Like [`publish`](Self::publish), from a client connection: the router
+    /// drops the message if `connection` is no longer the client's current
+    /// connection (it was taken over). Without this check a replaced
+    /// connection could keep publishing in the client's name until it
+    /// noticed the takeover (audit finding C5).
+    pub async fn publish_from(
+        &self,
+        connection: ConnectionId,
+        message: Message,
+    ) -> Result<(), RouterClosed> {
+        self.publish_inner(message, Some(connection)).await
+    }
+
+    async fn publish_inner(
+        &self,
+        message: Message,
+        connection: Option<ConnectionId>,
+    ) -> Result<(), RouterClosed> {
+        // A message bigger than the whole budget asks for all of it, so it
+        // still goes through (alone) instead of waiting forever.
+        let bytes = u32::try_from(message.size())
+            .unwrap_or(u32::MAX)
+            .min(self.in_flight_max);
+        let permit = Arc::clone(&self.in_flight)
+            .acquire_many_owned(bytes)
+            .await
+            .map_err(|_| RouterClosed)?;
+        self.send(RouterCmd::Publish(message, permit, connection))
+            .await
     }
 
     /// The connection is gone. `will` is `Some` if the Will must be published
     /// (abnormal close or DISCONNECT `0x04`), `None` on a normal DISCONNECT.
-    /// Ignored for a connection that was already taken over.
+    /// The router publishes it after min(Will Delay, granted Session Expiry);
+    /// a reconnect of the same client id before then cancels it. For a
+    /// connection that was taken over, only a delay-0 Will is published
+    /// (the client is back, [MQTT-3.1.3-9]; ADR-022).
     pub async fn disconnect(
         &self,
         connection: ConnectionId,
         will: Option<Will>,
     ) -> Result<(), RouterClosed> {
-        self.send(RouterCmd::Disconnect { connection, will }).await
+        self.disconnect_session(connection, will, ConnectionState::default())
+            .await
+    }
+
+    /// Like [`disconnect`](Self::disconnect), handing back the connection's
+    /// QoS 1/2 state. If the session outlives the connection (granted
+    /// Session Expiry > 0), the router stores `state` and returns it in
+    /// [`Connected::resumed`] on the next connect.
+    pub async fn disconnect_session(
+        &self,
+        connection: ConnectionId,
+        will: Option<Will>,
+        state: ConnectionState,
+    ) -> Result<(), RouterClosed> {
+        self.send(RouterCmd::Disconnect {
+            connection,
+            will,
+            state,
+        })
+        .await
     }
 
     /// The router's counters (deliveries, drops, wills, queued bytes).
@@ -200,13 +334,24 @@ impl RouterHandle {
 #[must_use]
 pub fn spawn_router(config: RouterConfig) -> (RouterHandle, JoinHandle<()>) {
     let (tx, rx) = mpsc::channel(config.command_capacity.max(1));
-    let counters = Arc::new(RouterStats::new(config.outbox_budget_bytes));
+    let counters = Arc::new(RouterStats::with_session_budget(
+        config.outbox_budget_bytes,
+        config.session_queue_budget_bytes,
+    ));
     let router_state = RouterState::new(config, Arc::clone(&counters));
     let task = tokio::spawn(run(router_state, rx));
+    let in_flight_max = u32::try_from(
+        config
+            .max_in_flight_publish_bytes
+            .clamp(1, Semaphore::MAX_PERMITS),
+    )
+    .unwrap_or(u32::MAX);
     (
         RouterHandle {
             tx,
             stats: counters,
+            in_flight: Arc::new(Semaphore::new(in_flight_max as usize)),
+            in_flight_max,
         },
         task,
     )
@@ -215,9 +360,11 @@ pub fn spawn_router(config: RouterConfig) -> (RouterHandle, JoinHandle<()>) {
 /// The router task: a loop around [`RouterState`].
 async fn run(mut state: RouterState, mut rx: mpsc::Receiver<RouterCmd>) {
     loop {
-        let deadline = state.next_will_deadline();
-        // A future that completes at the next Will deadline, or never.
-        let next_will = async {
+        // The next timed event: a delayed Will, a session expiring, or a
+        // retry of session queues waiting for room in their outbox.
+        let deadline = state.next_deadline();
+        // A future that completes at that deadline, or never.
+        let next_event = async {
             match deadline {
                 Some(at) => sleep_until(at).await,
                 None => std::future::pending().await,
@@ -230,7 +377,7 @@ async fn run(mut state: RouterState, mut rx: mpsc::Receiver<RouterCmd>) {
                 Some(cmd) => handle(&mut state, cmd),
                 None => break, // every RouterHandle dropped: shut down
             },
-            () = next_will => state.publish_due_wills(Instant::now()),
+            () = next_event => state.tick(Instant::now()),
         }
     }
 }
@@ -242,9 +389,12 @@ fn handle(state: &mut RouterState, cmd: RouterCmd) {
         RouterCmd::Connect {
             client_id,
             connection,
+            session,
             reply,
         } => {
-            let _ = reply.send(state.connect(client_id, connection));
+            // May answer later: a takeover that resumes the session waits for
+            // the old connection's state first (audit finding C4).
+            state.connect_or_defer(client_id, connection, session, reply, Instant::now());
         }
         RouterCmd::Subscribe {
             connection,
@@ -260,9 +410,20 @@ fn handle(state: &mut RouterState, cmd: RouterCmd) {
         } => {
             let _ = reply.send(state.unsubscribe(connection, filters));
         }
-        RouterCmd::Publish(message) => state.publish(message),
-        RouterCmd::Disconnect { connection, will } => {
-            state.disconnect(connection, will, Instant::now());
+        RouterCmd::Publish(message, permit, from) => {
+            if from.is_none_or(|connection| state.is_current(connection)) {
+                state.publish(message);
+            } else {
+                state.count_stale_publish();
+            }
+            drop(permit); // processed: give its bytes back to publishers
+        }
+        RouterCmd::Disconnect {
+            connection,
+            will,
+            state: saved,
+        } => {
+            state.disconnect_session(connection, will, saved, Instant::now());
         }
     }
 }
@@ -293,6 +454,7 @@ mod tests {
             retain,
             properties: MessageProperties::default(),
             origin: None,
+            published_at: tokio::time::Instant::now(),
         }
     }
 
@@ -318,7 +480,7 @@ mod tests {
             outcomes,
             [
                 SubscribeOutcome::Granted(QoS::AtMostOnce),
-                SubscribeOutcome::SharedNotSupported
+                SubscribeOutcome::Granted(QoS::AtMostOnce), // shared: supported since Phase 4
             ]
         );
         let a = || TopicFilter::parse("a/#").unwrap();
@@ -401,7 +563,16 @@ mod tests {
             .unwrap();
 
         let dev = ConnectionId::new();
-        let _dev_rx = router.connect("dev".into(), dev).await.unwrap();
+        // A delayed Will needs a session that outlives the connection: the
+        // Will goes out at min(Will Delay, Session Expiry) (spec 3.1.3.2.2).
+        let persistent = SessionRequest {
+            clean_start: true,
+            expiry_secs: 3600,
+        };
+        let _dev = router
+            .connect_session("dev".into(), dev, persistent)
+            .await
+            .unwrap();
         let will = Will {
             message: message("status/dev", "offline", false),
             delay_secs: 30,
@@ -437,5 +608,49 @@ mod tests {
         assert!(router.stats().queued_bytes() > 1000);
         drop(rx);
         assert_eq!(router.stats().queued_bytes(), 0);
+    }
+
+    /// Session expiry runs on the router task's timer too: an offline
+    /// persistent session keeps its QoS 1 messages, then expires on time.
+    #[tokio::test(start_paused = true)]
+    async fn persistent_session_queue_and_expiry_through_the_task() {
+        let (router, _task) = spawn_router(RouterConfig::default());
+        let persistent = |expiry_secs| SessionRequest {
+            clean_start: false,
+            expiry_secs,
+        };
+        let dev = ConnectionId::new();
+        let _first = router
+            .connect_session("dev".into(), dev, persistent(30))
+            .await
+            .unwrap();
+        let mut sub = request("cmd");
+        sub.options.max_qos = QoS::AtLeastOnce;
+        router.subscribe(dev, vec![sub]).await.unwrap();
+        router.disconnect(dev, None).await.unwrap();
+
+        let mut command = message("cmd", "reboot", false);
+        command.qos = QoS::AtLeastOnce;
+        router.publish(command).await.unwrap();
+
+        // Back after 10 s: the session and its queued message are there.
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let again = ConnectionId::new();
+        let mut back = router
+            .connect_session("dev".into(), again, persistent(30))
+            .await
+            .unwrap();
+        assert!(back.session_present);
+        assert_eq!(payload(back.outbox.try_recv()), "reboot");
+
+        // Gone for 31 s: the session expired.
+        router.disconnect(again, None).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(31)).await;
+        let last = router
+            .connect_session("dev".into(), ConnectionId::new(), persistent(30))
+            .await
+            .unwrap();
+        assert!(!last.session_present);
+        assert_eq!(router.stats().sessions_expired(), 1);
     }
 }

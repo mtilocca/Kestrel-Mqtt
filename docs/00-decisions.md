@@ -292,7 +292,8 @@ mark as *Superseded* instead.
      per-connection outbox. If a limit is hit, the QoS 0 delivery is dropped
      and counted (`RouterStats::dropped_deliveries`).
   2. Each outbox is bounded by **messages** (default 1,000, docs/01 §6) and
-     **bytes** (default 1 MiB, by `Message::size`). One message larger than
+     **bytes** (default 1 MiB: `Message::size` plus each delivery's own
+     overhead, see ADR-029). One message larger than
      the byte limit is still accepted into an *empty* outbox, so every
      message can make progress.
   3. A **broker-wide byte budget** for everything queued (default 32 MiB,
@@ -304,9 +305,12 @@ mark as *Superseded* instead.
   4. Disconnect orders (takeover) use a separate control lane that the
      receiver checks first, so a full queue can't hold up `0x8E`.
 - **Why 32 MiB:** the same size as the retained store and Phase 2's
-  large-packet budget. Worst case for Phase 3's new state is then about
-  64 MiB on top of Phase 2's ~65 MB, ~130 MB in all, which leaves headroom
-  on a 256 MB gateway. Tunable down for smaller devices.
+  large-packet budget. *Correction (Phase 3 review):* the earlier claim
+  "~130 MB in all" was wrong. It left out the per-delivery overhead, the
+  router command channel, write buffers of stalled subscribers and stored
+  subscriptions, which the review pushed to 129–572 MB. ADR-028 to ADR-030
+  bound each of those; the measured worst cases after the fixes are in
+  ADR-029.
 - **Consequences:** under overload, QoS 0 subscribers lose messages instead
   of the broker running out of memory or slowing every client down. QoS 1/2
   (Phase 4) will need flow control instead of dropping (Receive Maximum,
@@ -321,20 +325,29 @@ mark as *Superseded* instead.
 - **Decision:**
   - Takeover: the old connection gets `Outbound::Disconnect(SessionTakenOver)`
     on its control lane; its subscriptions are removed (no sessions). Its
-    later `disconnect(old_connection, ..)` is ignored entirely, **including
-    its Will**: the client id is clearly alive, which is what a Will signals.
-    For a non-zero delay this is exactly the spec rule; for delay 0 the spec
-    is ambiguous and we choose not to publish.
+    later `disconnect(old_connection, ..)` doesn't touch the new connection.
+  - *Revised after the Phase 3 review (P7):* the old connection's Will **is
+    published** if its delay is 0. Spec 3.1.4 says the existing client's Will
+    "is published as described in section 3.1.2.5", and with Session Expiry
+    granted as 0 its session ends with it; Mosquitto behaves the same. A
+    Will with a delay > 0 is discarded: the client reconnected before the
+    delay elapsed, which cancels it (spec 3.1.3.2.2). The router remembers
+    taken-over connections (`taken_over`) until they report their
+    disconnect.
   - Delayed Wills wait in the router (timer inside the actor's `select!`),
     one per client id; reconnecting cancels it. Delay capped at
     `max_will_delay_secs` (default 1 day, docs/01 §6).
   - At most `max_pending_wills` (default 1,000, the connection limit) wait at
     once. Beyond that a Will is published immediately rather than lost
     (counted in `RouterStats::wills_published_early`).
-- **Consequences:** bounded memory for wills. Phase 4 (sessions) must revisit:
-  publish at the earlier of Will Delay and Session Expiry, and decide
-  takeover with Clean Start = 1 vs 0. Until then the connection side should
-  pass `delay_secs = min(Will Delay, Session Expiry)` it grants.
+- **Consequences:** bounded memory for wills.
+- *Revised in Phase 4 (ADR-031):* the router itself publishes a Will at the
+  earlier of Will Delay and the session's granted expiry (a session ending
+  ends the wait). With Clean Start 0, a takeover keeps the session: the new
+  connection inherits subscriptions, queued messages and the old connection's
+  unacknowledged QoS 1/2 deliveries; with Clean Start 1 the session is
+  discarded. In both cases the old connection's delay-0 Will is published and
+  a delayed one is cancelled, because the client is back ([MQTT-3.1.3-9]).
 
 ### ADR-023 — Subscription tree and retained store
 - **Context:** fan-out must find matching subscriptions without testing every
@@ -342,9 +355,8 @@ mark as *Superseded* instead.
   stay bounded and must not crash on hostile input.
 - **Decision:**
   - `kestrel_topic::SubscriptionTree<V>`: a trie over topic levels (literal
-    children in a `BTreeMap`, a `+` child, `#` values per node). `no_std`
-    (`BTreeMap` needs only `alloc`; it also can't be degraded by colliding
-    keys). Matching, removal **and dropping** are iterative: a recursive walk
+    children in a sorted `Vec`, see ADR-028; a `+` child; `#` values per
+    node). `no_std`, and binary search can't be degraded by colliding keys. Matching, removal **and dropping** are iterative: a recursive walk
     or the default recursive `Drop` overflowed the stack on a 30,000-level
     filter in testing, which would abort the broker. Property-tested against
     brute-force `matches()`.
@@ -354,14 +366,18 @@ mark as *Superseded* instead.
   - `RetainedStore` trait (Phase 9 adds disk) with `MemoryRetainedStore`:
     10,000 messages / 32 MiB. Over a limit the new message is refused *and*
     the topic's previous value removed, so subscribers never get a stale
-    value. Lookups scan the store (≤ 10,000 entries); an index can follow if
-    Phase 7 benchmarks ask for it. No Local doesn't apply to retained
+    value. Lookups walk a topic trie (ADR-030; originally a full scan, which
+    the review showed one client could use to slow everyone down). No Local doesn't apply to retained
     messages sent on SUBSCRIBE (stored state, not a forwarded publish).
   - Every subscription is granted QoS 0 in Phase 3; `$share/` filters are
     refused (`SharedNotSupported`) until Phase 4.
 - **Consequences:** fan-out cost depends on topic depth and matches, not on
-  the number of subscriptions. Retained expiry (Message Expiry Interval) is
-  not implemented yet (Phase 4).
+  the number of subscriptions.
+- **Known gap, Phase 4 (P8):** Message Expiry Interval is forwarded
+  unchanged. It is not decremented by the time a message spends queued in an
+  outbox or stored as retained [MQTT-3.3.2-6], and retained messages never
+  expire [MQTT-3.3.2-5]. Fixing it needs a publication timestamp on
+  `Message` and an expiry check on delivery and on retained lookup.
 
 ---
 
@@ -446,6 +462,412 @@ mark as *Superseded* instead.
   (content type, bridge identity, loop prevention). The full
   "protocol-neutral core" refactor planned for AMQP is no longer needed.
   Plan: [docs/08](08-future-protocols.md).
+
+---
+
+### ADR-028 — Topic limits and subscription memory (Phase 3 review P1)
+- **Context:** docs/01 §6 sets topic length ≤ 1 KiB and ≤ 16 levels, but
+  nothing enforced it. The router *stores* filters level by level, so one
+  client sending six 64 KiB filters of `/` characters (65,000 levels each)
+  took the broker to **517 MB** in 0.1 s.
+- **Decision:**
+  - `ConnectionConfig::max_topic_len` (1,024) and `max_topic_levels` (16),
+    checked by the session (kestrel-mqtt), not the codec: the codec follows
+    the protocol (65,535 bytes), the limits are this broker's policy.
+    Levels of a shared filter are counted after `$share/{group}/`.
+  - Refusals: a filter over a limit gets SUBACK / UNSUBACK `0x8F` Topic
+    Filter invalid (per filter; the others are processed). A PUBLISH topic
+    or Response Topic gets DISCONNECT `0x90` Topic Name invalid: QoS 0 has
+    no ack to carry a refusal, and a client sending kilobyte-long topics is
+    misbehaving, not making a mistake. A Will topic or Will Response Topic
+    gets CONNACK `0x90`.
+  - Subscription tree nodes keep their children in a **sorted `Vec`**
+    (binary search) instead of a `BTreeMap`: a `BTreeMap` allocates a whole
+    node (~1.2 KB) for its first key, and most trie nodes have one child.
+  - A broker-wide **subscription byte budget**
+    (`RouterConfig::max_subscription_bytes`, 48 MiB). Each subscription is
+    charged an estimate (filter bytes × 2 + 128) plus 160 bytes per tree
+    node; nodes are counted exactly by the tree (`node_count`), so filters
+    shared by many clients cost their nodes once. Over the budget: SUBACK
+    `0x97`. The budget check assumes every level is a new node, so it's a
+    safe upper bound.
+  - "Store each filter once" was **not** done. The filter is kept whole in
+    `Client::filters` and split into levels as tree keys; both copies are
+    counted in the estimate and bounded by the length limit and the budget,
+    which the coordinator accepted as sufficient.
+- **Measured** (1,000 clients unless noted): the original deep/long-filter
+  attacks now cost nothing (2–3 MB, refused with `0x8F`). The worst *allowed*
+  case (1,000 clients × 100 unique 1 KiB / 16-level filters) peaks at
+  **42 MB**: 7,242 subscriptions granted, the remaining 92,758 refused with
+  `0x97` (measured with the first default, 32 MiB). The re-review (N2)
+  showed 32 MiB refused 15% of docs/01 §6's normal load (1,000 × 100
+  filters unique per client, ~52 bytes, 6 levels: ~400 bytes each), so the
+  default is **48 MiB**: the normal load (~40 MB) fits with ~25% headroom.
+
+### ADR-029 — Every queued byte is budgeted (Phase 3 review P2–P4)
+- **Context:** the outbox budget counted each *message* once but nothing
+  else. The review found three uncounted paths, each over the 256 MB device:
+  per-delivery overhead (**572 MB** with 1,000 × 100 subscriptions with
+  identifiers), the router command channel bounded only by count
+  (**385–540 MB**), and encoded deliveries sitting in stalled subscribers'
+  write buffers (**129 MB** with 500 clients, ~260 MB projected at 1,000).
+- **Decision:**
+  1. **Per-delivery overhead (P2):** each queued delivery is charged its own
+     slot plus its subscription-identifier list (`delivery_overhead`), to
+     its outbox's `max_bytes` and to the broker-wide budget, on top of the
+     message's one-time charge. Released when the delivery is received or
+     the outbox dropped.
+  2. **In-flight publishes (P3):** `RouterHandle::publish` first takes the
+     message's size from a byte semaphore
+     (`RouterConfig::max_in_flight_publish_bytes`, 8 MiB), released when the
+     router has processed it. A publisher waits while the router is behind,
+     instead of queueing payloads. On the connection side, a large PUBLISH
+     (over `small_packet_limit`) keeps its large-packet reservation (ADR-020)
+     until the router has accepted it; one that arrived in a single read
+     reserves on completion. So waiting publishers are bounded by the 32 MiB
+     large-packet budget too. The router still never waits on a connection.
+  3. **Write buffers (P4):** a large delivery reserves its size from a
+     **separate write budget** (`BrokerConfig::large_write_budget`, 32 MiB)
+     while it is being written; the reservation is released after the write.
+     If the budget is full, the QoS 0 delivery is discarded (the same rule as
+     a full outbox). The first version shared the inbound large-packet budget;
+     the re-review (N1) reproduced ~200 slow subscribers of 200 KB messages
+     exhausting it and getting an *honest publisher* disconnected with
+     `0x97`. With separate pools, slow subscribers only lose their own
+     deliveries (as ADR-021 promises). Cost: up to 32 MiB more on paper.
+- **Measured after:** the bench (1,000 × 100 subscriptions with ids, 1,000
+  publishes) **572 → 51 MB**, queued bytes stop at exactly 32 MiB;
+  `stallflood` within the topic limits (5,000 retained 16-level topics,
+  4 router stallers, 50 publishers × 256 KiB) **385 → 39 MB**; `wbuf` 500
+  stalled subscribers × 6 × 256 KiB **129 → 48 MB**, 900 × 8 **106 → 52 MB**.
+  The in-process bench with 1,000 publisher tasks that each build a 256 KiB
+  message before calling `publish` still peaks at 305 MB. That memory is the
+  bench's own waiting messages, outside the router; in the broker those
+  messages are held under the large-packet reservation (point 2).
+- **Consequences:** the router's memory is now bounded by configured
+  budgets (outbox 32 MiB, in-flight 8 MiB, subscriptions 32 MiB, retained
+  32 MiB, large packets 32 MiB) plus per-connection buffers (ADR-020).
+  Under overload, QoS 0 deliveries are dropped and publishers slowed down,
+  instead of memory growing.
+
+### ADR-030 — Retained store as a topic trie, bounded walk (Phase 3 review P5, P6)
+- **Context:** retained lookups scanned all 10,000 entries per filter inside
+  the single router task, kept scanning after the subscriber's outbox was
+  full, and repeated for every re-SUBSCRIBE. 20 clients repeating SUBSCRIBE
+  raised everyone's delivery latency from 0.2 ms to **383 ms** (3.2 s with
+  deep topics). The store also kept each topic twice and counted it once.
+- **Decision:**
+  - `MemoryRetainedStore` stores topics in a trie (sorted-`Vec` children,
+    iterative walk and drop). The *filter* walks it: a literal level follows
+    one branch, `+` every branch, `#` the subtree; the `$` rule applies.
+  - `RetainedStore::for_each_matching` takes a `max_visits` cap
+    (`RouterConfig::max_retained_scan`, 20,000 nodes per filter) and a
+    callback that returns `false` to stop. The router stops at the first
+    delivery that doesn't fit (outbox or budget full).
+  - The store's bytes count `Message::size()` plus 96 bytes and the level
+    bytes per trie node on the topic's path (P6).
+  - Not done: rate-limiting repeated RH = 0 re-subscribes. With the early
+    stop and the visit cap, each SUBSCRIBE's router work is bounded, which
+    the measurement below shows is enough.
+- **Measured after:** probe latency under the same attack **383 → 12 ms**
+  median (20 attackers × 200 SUBSCRIBEs of 32 × `r/+` over 10,000 retained
+  messages); deep topics within the limits (5,000 × 16 levels, 8 attackers)
+  **3.2 s → 1.1 ms**. Memory stayed at 8–10 MB.
+- **Consequences:** a SUBSCRIBE's cost is bounded by what the subscriber can
+  receive and by the visit cap, not by the store's size.
+
+### ADR-031 — Sessions in the router: store, expiry, offline queue (Phase 4)
+- **Context:** MQTT 5 sessions (spec 4.1) outlive a connection when Session
+  Expiry Interval > 0: subscriptions, QoS 1/2 state and messages that arrive
+  while the client is offline. All of it must stay bounded on a 256 MB device.
+- **Decision:**
+  - Sessions live in a `SessionStore` (trait, ADR-005); `MemorySessionStore`
+    keeps them in RAM, Phase 9 adds a disk store. The subscription tree keeps
+    an offline session's subscriptions (they stay charged to the
+    subscription budget, ADR-028), so messages keep matching it.
+  - `connect_session`: Clean Start 1 discards a stored session; Clean Start 0
+    resumes it (`session_present`, the saved `ConnectionState` in `resumed`,
+    queued messages pushed into the new outbox before the reply). A reconnect
+    cancels the pending Will and the expiry timer ([MQTT-3.1.3-9]).
+  - Granted expiry = min(requested, `max_session_expiry_secs`, default 1 day
+    per docs/01 §6). A client asking for "never" (`u32::MAX`) gets the cap.
+    At most `max_persistent_sessions` (default 2,000) sessions with expiry > 0;
+    a new one beyond that is granted expiry 0 (counted in
+    `RouterStats::persistent_refused`). The connection learns the granted
+    value from `Connected::granted_expiry_secs` and must announce it in CONNACK.
+  - `disconnect_session`: expiry 0 removes the session; otherwise its
+    `ConnectionState` is stored and an expiry timer starts (in the actor's
+    `select!`, like delayed Wills). At expiry the session, its subscriptions
+    and queue are removed.
+  - **Offline queue:** only **QoS 1/2** is queued. QoS 0 is "at most once",
+    and queuing it would let idle sessions hoard memory. Per session
+    `session_queue` (1,000 messages / 1 MiB, docs/01 §6), broker-wide
+    `session_queue_budget_bytes` (32 MiB; a message counts once however many
+    queues hold it, plus each item's overhead, as in ADR-029). Full: the
+    **newest** message is dropped (`RouterStats::dropped_session_queue`), so
+    the client gets an unbroken prefix of what it missed.
+  - Takeover with Clean Start 0: the new connection takes the session over
+    (subscriptions survive). The old connection's unacknowledged QoS 1/2
+    deliveries (`AwaitPubAck` / `AwaitPubRec` in the `ConnectionState` it
+    reports) are delivered again to the new connection as *new* deliveries;
+    `AwaitPubComp` ones are done. Limitation: a QoS 2 message the client had
+    already received may be delivered a second time with a new packet id.
+- **Consequences:** sessions cost at most ~32 MiB of queued messages plus their
+  subscriptions (inside the existing subscription budget). Message Expiry is
+  checked when queued messages are moved to an outbox and when retained
+  messages are sent (ADR-034).
+
+### ADR-032 — QoS-aware fan-out and the slow-client policy
+- **Context:** Phase 3 delivered everything at QoS 0 and dropped what didn't
+  fit. QoS 1/2 messages may not be dropped silently, but the router must still
+  never wait for a connection (ADR-021).
+- **Decision:**
+  - SUBACK grants the requested QoS. A delivery's QoS = min(published QoS,
+    highest granted QoS among the client's matching subscriptions), one
+    delivery per client (spec 3.3.4).
+  - Outbox full: QoS 0 is dropped and counted (as before). QoS 1/2 goes to the
+    client's session queue (also for online, non-persistent sessions), and
+    stays there in order: later messages queue behind it.
+  - The router can't be told when an outbox drains (it never waits on
+    connections), so while an online client has queued messages it retries
+    every 50 ms (`QUEUE_RETRY`) from its timer.
+  - Queue full too: the client is told to close with
+    `DisconnectReason::QuotaExceeded` (`0x97`), the slow-client policy of
+    docs/01 §4 (`RouterStats::slow_clients_disconnected`).
+- **Consequences:** QoS 1/2 is not lost while a client is merely slow, memory
+  stays bounded, and a client that can't keep up is disconnected instead of
+  slowing the broker. Plan §5's N1 residual (large QoS 0 messages discarded
+  when the write budget is full) is unchanged here; the connection side owns
+  the write path.
+
+### ADR-033 — Shared subscriptions
+- **Context:** `$share/{group}/{filter}` (spec 4.8.2) lets several clients
+  share one stream: each message goes to one member.
+- **Decision:**
+  - Stored in the same tree under the inner filter, tagged with the full
+    `$share/...` string (an entry is identified by client + full filter, so a
+    client can hold `t` and `$share/g/t` at once).
+  - Per message: one delivery per group, round-robin (members sorted by client
+    id, a cursor per group). A member that can't take it now (offline, outbox
+    full, or messages already queued) is skipped. If none can: QoS 1/2 goes
+    to the round-robin member's session queue, QoS 0 is dropped.
+  - No retained messages for shared subscriptions (spec 4.8.2). SUBACK no
+    longer returns `0x9E` (`SubscribeOutcome::SharedNotSupported` stays in the
+    enum for compatibility).
+- **Consequences:** "least-loaded" balancing (roadmap) is approximated by
+  skipping full members; true load-awareness can come with Phase 7
+  benchmarks.
+
+### ADR-034 — Message Expiry
+- **Context:** Phase 3 review P8: Message Expiry Interval was forwarded but
+  never counted down, and retained messages never expired.
+- **Decision:** `Message::published_at` (when the broker received it) plus the
+  interval gives the deadline. Expired messages are dropped when a session
+  queue is moved into an outbox and skipped when retained messages are sent on
+  SUBSCRIBE (`RouterStats::expired`). Expiry is checked lazily: an expired
+  retained message keeps its memory until it is replaced or deleted. The
+  *remaining* interval in the outgoing PUBLISH (spec 3.3.2.3.3) is set by the
+  connection when it writes the delivery.
+- **Consequences:** no extra timers. Retained memory is still bounded by the
+  store's limits; eager purging can come with Phase 9's storage.
+
+---
+
+### ADR-035 — Sessions on the connection side: grant, resume, hand back
+- **Context:** Phase 4 keeps sessions in the router (Writer A). The connection
+  must negotiate them in CONNECT/CONNACK and keep the per-session QoS 1/2
+  state (spec 4.1) while connected.
+- **Decision:**
+  - Session Expiry is granted as requested, capped by
+    `ConnectionConfig::max_session_expiry_secs` (1 day, docs/01 §6; "never",
+    `u32::MAX`, is capped too). CONNACK carries the granted value whenever it
+    differs from the request. (Merge: the router's own grant,
+    `Connected::granted_expiry_secs`, takes over.)
+  - The router is asked (`connect_session`) **before** CONNACK, because
+    CONNACK must carry Session Present. If CONNACK then fails to go out, the
+    state goes straight back to the router.
+  - An empty client id gets an Assigned Client Identifier, also with Clean
+    Start 0 and Session Expiry > 0: MQTT 5 allows it [MQTT-3.1.3-6], and the
+    client can resume with the assigned id later. Not refused with 0x85.
+  - Will Delay = min(Will Delay Interval, granted Session Expiry)
+    (spec 3.1.3.2.2).
+  - The connection's `Session` owns the inbound QoS 2 ids awaiting PUBREL
+    and the outbound in-flight window, and hands both back as a
+    `ConnectionState` on **every** exit path; a resumed session re-sends
+    what was in flight first, PUBLISH with DUP = 1 / PUBREL (spec 4.4).
+  - A DISCONNECT raising a zero Session Expiry is a protocol error
+    [MQTT-3.14.2-2]. A DISCONNECT *changing* a non-zero expiry is accepted but
+    not applied: the contract has no way to pass it to the router yet.
+- **Consequences:** exactly-once survives reconnects (unit tests now, TCP tests
+  enabled at merge). Known gap: Session Expiry updates at DISCONNECT.
+
+### ADR-036 — Outbound QoS 1/2: in-flight window, flow control, stall
+- **Context:** QoS 1/2 deliveries need packet ids, acknowledgement tracking
+  and flow control, and the client's Receive Maximum must be respected
+  [MQTT-3.3.4-9].
+- **Decision:**
+  - `Outflight` (sans-I/O, in `kestrel-mqtt/src/inflight.rs`): packet ids
+    1..=65535 round-robin, skipping ids in use (`BTreeMap`); the handshake
+    stage is `kestrel_core::InflightStage` (`AwaitPubAck` / `AwaitPubRec` /
+    `AwaitPubComp`). PUBREC with a reason ≥ 0x80 ends the flow (no PUBREL);
+    a duplicate PUBREC is answered with PUBREL again; an unknown id gets
+    PUBREL 0x92; unknown PUBACK / PUBCOMP are ignored.
+  - Window = min(client's Receive Maximum, `max_outbound_inflight`, default
+    32). Our own cap bounds memory: each entry keeps its message alive.
+  - **Flow control:** while the window is full, a QoS 1/2 delivery taken from
+    the outbox is *parked* (one slot) and the outbox is not read again until
+    an acknowledgement frees a slot; the router sees the outbox fill up.
+    Parking (instead of not reading at all) matters because takeover orders
+    arrive through the same outbox.
+  - **Stall:** parked for `inflight_stall_timeout` (60 s) without any
+    acknowledgement → DISCONNECT 0x97. The parked delivery gets a packet id
+    and goes back with the session state (re-sent with DUP = 1 after a resume,
+    harmless for the receiver).
+  - Message Expiry: the remaining interval is sent [MQTT-3.3.2-6]; a message
+    that expired while queued is not sent; a re-send after resume goes out
+    even if expired (its delivery had started), with 1 s.
+  - A delivery over the client's Maximum Packet Size is not sent and counts
+    as delivered [MQTT-3.1.2-25] (a QoS 1/2 one stops being tracked).
+- **Consequences:** a client that never acknowledges is bounded by the window
+  and dropped after a minute. Contract wish (not blocking): a way to read only
+  the outbox's control lane would let takeover orders through even while a
+  delivery is parked; today the stall timeout covers it.
+
+### ADR-037 — Inbound topic aliases and payload format
+- **Decision:**
+  - Topic Alias Maximum 16 by default (`topic_alias_maximum`), announced in
+    CONNACK. A PUBLISH with topic + alias (re)defines it, empty topic + alias
+    uses it. Alias 0 or above the maximum → DISCONNECT 0x94; an undefined
+    alias → 0x82. The topic limits (ADR-028) are checked before an alias is
+    stored, so the map holds ≤ 16 topics of ≤ 1 KiB. No outbound aliases.
+  - Payload Format Indicator = 1 with invalid UTF-8: PUBACK / PUBREC 0x99
+    (not routed) for QoS 1/2, DISCONNECT 0x99 for QoS 0.
+  - CONNACK leaves Shared Subscription Available absent (= supported, the
+    router implements groups) and Maximum QoS absent (= 2).
+  - Reason String / User Properties on errors: we send none at all, so
+    Request Problem Information = 0 is respected trivially.
+
+### ADR-038 — Handshake cap, keep-alive floor, slow large writes
+- **Decision:**
+  - **`max_handshaking`** (`BrokerConfig`, default 100; `HandshakeLimit`):
+    a slot is taken once a *complete* CONNECT has arrived and held until
+    CONNACK is out. Taking it at accept would let 100 silent sockets lock
+    everyone out; slow sockets are bounded by `connect_timeout` instead. No
+    slot within the connect timeout → CONNACK 0x89 Server busy. It protects
+    Phase 6's Argon2id checks (~19 MB each).
+  - **Keep-alive:** `min_keep_alive` (default 0 = off) and
+    `allow_zero_keep_alive` (default true; only matters without a maximum).
+    Out-of-range values are *corrected* via Server Keep Alive (the client
+    must use it), never refused.
+  - **Slow large writes (Phase 3 N1):** a delivery over `small_packet_limit`
+    must be read within `slow_client_timeout` (5 s, vs. 10 s normally), so a
+    stuck client gives its share of the 32 MiB write budget back sooner. A
+    QoS 1/2 large delivery waits up to that long for write-budget room; if
+    none, DISCONNECT 0x97 and the message stays in the session.
+
+### ADR-039 — Assigned client ids are random; sessions bind to a principal in Phase 6
+- **Context:** Phase 4 audit C1. Assigned ids were `prefix-<counter>`: an
+  attacker connected once, guessed the neighbouring ids, and resumed another
+  client's persistent session (Session Present = 1, queued messages read),
+  or pre-created the *next* id's session (fixation).
+- **Decision:** an assigned id is `kestrel-` + 32 hex digits from 128 bits
+  of OS randomness (`getrandom`); if the OS can't provide randomness the
+  CONNECT is refused (0x83) rather than given a guessable id. A connection
+  with an assigned id is always treated as Clean Start, so a session planted
+  under that id can never be inherited.
+- **Phase 6 (must):** today any client that *knows* a client id can resume
+  its session; randomness only stops guessing. With authentication, a stored
+  session records the principal that created it, and a resume (or takeover)
+  by a different principal is refused / starts clean. See ADR-044.
+
+### ADR-040 — Takeover hands over the exact state; nothing taken is dropped
+- **Context:** audit C3, C4, C5. (1) Deliveries in the outbox, or parked
+  because the window was full, were dropped when a connection ended: 2 of
+  200 messages arrived after a reconnect. (2) On takeover the new connection
+  got its answer before the old one had reported its state, so the old
+  in-flight messages came back later as *new* deliveries with new packet ids:
+  a QoS 2 message was delivered twice. (3) A connection with a parked
+  delivery stopped reading its outbox, so it never saw the takeover order
+  (0x8E came after the 59 s stall timeout), and the stale connection could
+  still publish meanwhile.
+- **Decision:**
+  - The connection loop reads the outbox's **control lane** while a delivery
+    is parked: takeover and router disconnects act at once.
+  - On exit the connection hands back `ConnectionState::unsent`: the parked
+    delivery, then everything still in the outbox (QoS 1/2; QoS 0 dropped).
+    The router puts them at the **front** of the session queue, in order.
+    The parked delivery no longer gets a packet id at exit (that grew the
+    in-flight state by one per reconnect, audit C8).
+  - **Deferred takeover:** a connect that resumes a session held by another
+    connection is not answered at once. The router tells the old connection
+    to close, parks the reply (`DeferredConnect`, router-actor state, no
+    await) and answers when the old connection's `disconnect_session` arrives,
+    resuming exactly its state: same packet ids, PUBLISH with DUP = 1 or
+    PUBREL, inbound QoS 2 ids awaiting PUBREL. Bounded: after 5 s
+    (`TAKEOVER_WAIT`) the new connection is answered anyway and a late report
+    falls back to re-delivering as new (the old behaviour, now rare).
+  - The router drops PUBLISH (`publish_from`) and refuses SUBSCRIBE from a
+    connection that is no longer its client's current one.
+- **Contract change:** `ConnectionState` gained `unsent` and
+  `session_expiry`; `RouterHandle::publish_from`; `OutboxReceiver::
+  recv_control` and `drain`.
+
+### ADR-041 — In-flight messages are charged to budgets
+- **Context:** audit C2, C8. Unacknowledged outbound messages were counted
+  nowhere: online, window (32) × 256 KiB per connection; offline, kept a day
+  in the saved session state. 40 sessions held 365 MB.
+- **Decision:**
+  - Online: the outbound window is also capped in bytes, per connection
+    (`max_inflight_bytes`, 1 MiB; one message always fits) and broker-wide
+    (`BrokerConfig::inflight_budget`, 32 MiB). A delivery that doesn't fit
+    is parked like one for a full window (the outbox fills: the router's
+    usual back-pressure); with nothing in flight it is retried every 50 ms.
+    PUBREC releases the message's bytes (only the id stays).
+  - Offline: saved in-flight messages are charged to the session-queue
+    budget (`session_queue_budget`), capped per session by the queue's byte
+    limit; what doesn't fit is dropped and counted. PUBREL-stage entries are
+    free (no payload). The charge ends when the state goes back to a
+    connection.
+  - The stall timer (`inflight_stall_timeout`, 0x97) runs whenever anything
+    is in flight, not only while a delivery is parked.
+- **Measured:** s1 (40 sessions × 250 KB unacked): 365 MB → 39 MB plateau.
+
+### ADR-042 — Queue retries and subscription removal are bounded in time
+- **Context:** audit C6, C7. (1) The session-queue retry deadline moved
+  forward on every publish, so at a steady 100 msg/s it never fired: 33 of
+  1,616 messages arrived, then 0x97. (2) Removing one subscription scanned
+  every entry on its tree node (O(n)); 900 clients × 100 shared
+  subscriptions on one node stalled the router for 8.5 s.
+- **Decision:** (1) the retry deadline is absolute: set when the first
+  message is queued, not moved by later ones. (2) Tree node values are keyed
+  (`SubscriptionTree<K, V>`, key = client id + share group): a small `Vec` up
+  to 16 entries, a `BTreeMap` above. Insert replaces the same key; remove is
+  O(log n).
+
+### ADR-043 — DISCONNECT may change the Session Expiry Interval
+- **Context:** audit C9. The value in DISCONNECT (spec 3.14.2.2.2) was
+  ignored, so "expiry 0 on DISCONNECT" still left a resumable session.
+- **Decision:** the connection hands it to the router (`ConnectionState::
+  session_expiry`), which applies it, capped by `max_session_expiry_secs`;
+  0 ends the session at once. Raising it from 0 stays a protocol error
+  [MQTT-3.14.2-2] (checked by the connection).
+
+### ADR-044 — Phase 6 authorisation: one check, every path (design only)
+- **Context:** audit C10. Phase 6 adds authentication and ACLs. Retrofitting
+  checks one path at a time misses paths: Wills, retained replay, shared
+  groups, session-queue flush.
+- **Decision (to implement in Phase 6):**
+  - The authenticated **principal** is recorded on `Message` (publisher),
+    `StoredSession` (owner, ADR-039) and subscription entries (subscriber).
+  - One function, `authorize(principal, action, topic) -> bool`, called at:
+    publish (including Wills, checked against the Will's owner when it is
+    *published*, not only at CONNECT); subscribe (filter); **delivery**
+    (every message to every subscriber, including retained replay,
+    shared-group picks and session-queue flushes after a reconnect), so a
+    revoked or changed rule takes effect for stored messages too.
+  - Deny by default; `$SYS/#` and `$CONTROL/#` only by explicit rule.
+  - Tested as a table (principal, action, topic) → decision, plus one test
+    per path above.
 
 ---
 

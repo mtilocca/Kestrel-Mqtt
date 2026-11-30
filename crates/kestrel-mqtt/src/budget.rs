@@ -54,6 +54,60 @@ impl ReadBudget {
             .try_acquire_many_owned(bytes)
             .ok()
     }
+
+    /// Reserves `bytes`, waiting at most `wait` for room. Used for QoS 1/2
+    /// deliveries, which can't simply be discarded when the budget is full:
+    /// waiting a little lets other connections' writes finish first.
+    /// `None` = no room in time (or more than the whole budget).
+    pub(crate) async fn reserve_within(
+        &self,
+        bytes: usize,
+        wait: std::time::Duration,
+    ) -> Option<OwnedSemaphorePermit> {
+        let bytes = u32::try_from(bytes).ok()?;
+        let acquire = Arc::clone(&self.semaphore).acquire_many_owned(bytes);
+        tokio::time::timeout(wait, acquire).await.ok()?.ok()
+    }
+}
+
+/// A cap on how many connections may be between "complete CONNECT received"
+/// and "CONNACK sent" at once (rmqtt's `max_handshaking`, docs/11 §2).
+///
+/// Today that step is cheap. In Phase 6 it includes the Argon2id password
+/// check (~19 MB of memory and real CPU each), so a burst of logins could
+/// otherwise exhaust a 256 MB device. A slot is taken only once a *complete*
+/// CONNECT has arrived, so slow or silent sockets can't occupy slots (that
+/// would let 100 idle sockets lock everyone out); they are bounded by
+/// `connect_timeout` and the connection limit instead. A client that can't
+/// get a slot within `connect_timeout` gets CONNACK `0x89` Server busy.
+#[derive(Debug, Clone)]
+pub struct HandshakeLimit {
+    semaphore: Arc<Semaphore>,
+}
+
+impl HandshakeLimit {
+    /// At most `slots` handshakes at once (at least 1).
+    #[must_use]
+    pub fn new(slots: usize) -> Self {
+        Self {
+            semaphore: Arc::new(Semaphore::new(slots.clamp(1, Semaphore::MAX_PERMITS))),
+        }
+    }
+
+    /// Free slots right now.
+    #[must_use]
+    pub fn available(&self) -> usize {
+        self.semaphore.available_permits()
+    }
+
+    /// Takes a slot, waiting at most `wait`.
+    pub(crate) async fn acquire_within(
+        &self,
+        wait: std::time::Duration,
+    ) -> Option<OwnedSemaphorePermit> {
+        let acquire = Arc::clone(&self.semaphore).acquire_owned();
+        tokio::time::timeout(wait, acquire).await.ok()?.ok()
+    }
 }
 
 #[cfg(test)]

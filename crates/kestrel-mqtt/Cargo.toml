@@ -12,6 +12,7 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
+getrandom.workspace = true
 kestrel-codec.workspace = true
 kestrel-core.workspace = true
 kestrel-topic.workspace = true

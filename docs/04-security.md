@@ -94,6 +94,15 @@ roles = ["admin"]
   allowed pattern), and at delivery (covers rule changes and shared subs).
 - `$SYS/#` and `$CONTROL/#` only for roles that explicitly allow them.
 - Unit-tested like a firewall: a table of (identity, action, topic) → expected decision.
+- **One check on every path** ([ADR-044](00-decisions.md)): the principal
+  travels with messages, sessions and subscriptions, and a single
+  `authorize(principal, action, topic)` runs at publish (Wills included),
+  subscribe and *delivery* (retained replay, shared groups, session-queue
+  flush), so no path skips the ACL.
+- **Sessions belong to a principal** ([ADR-039](00-decisions.md)): until
+  Phase 6 anyone who knows a client id can resume its session (assigned ids
+  are random, so they can't be guessed); with authentication, a resume or
+  takeover by another principal is refused.
 
 ## 5. v1.0 security checklist
 

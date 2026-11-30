@@ -18,7 +18,7 @@ use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use kestrel_broker::{BrokerConfig, serve};
 use kestrel_codec::{
-    Connect, Disconnect, Packet, PacketId, Publish, QoS, ReasonCode, Subscribe,
+    Connect, Disconnect, Packet, PacketId, Publish, QoS, ReasonCode, RetainHandling, Subscribe,
     SubscribeProperties, Subscription, SubscriptionOptions, Will, WillProperties,
 };
 use kestrel_mqtt::MqttCodec;
@@ -141,9 +141,8 @@ async fn connection_limit_is_enforced() {
 
 // --- Phase 3: routing between clients over real TCP -------------------------
 //
-// End-to-end through the real router (kestrel-core): delivery, wildcards,
-// No Local, retained messages, Wills. Written by the connection-side writer
-// against the skeleton, enabled after merging the router (Phase 3 plan §4).
+// End-to-end through the router (kestrel-core): delivery, wildcards,
+// No Local, retained messages, Wills.
 
 /// SUBSCRIBE to `filter` (options as given) and return the SUBACK codes.
 async fn subscribe_with(
@@ -212,7 +211,6 @@ async fn expect_nothing(client: &mut Client) {
 }
 
 /// E5 over TCP: same client id → the first connection gets DISCONNECT 0x8E.
-/// (Works with the skeleton router too: it does takeover.)
 #[tokio::test]
 async fn takeover_over_tcp() {
     let addr = start(BrokerConfig::default()).await;
@@ -423,4 +421,602 @@ async fn try_connect(addr: SocketAddr, client_id: &str) -> Option<Client> {
         Some(Ok(Packet::ConnAck(_))) => Some(client),
         _ => None,
     }
+}
+
+// --- Phase 3 review fixes (P7, P10) -------------------------------------------
+
+/// [MQTT-3.1.2-25]: a delivery larger than the client's Maximum Packet Size
+/// is not sent, and the connection carries on as if it had been.
+#[tokio::test]
+async fn too_big_delivery_is_dropped_and_the_connection_keeps_working() {
+    let addr = start(BrokerConfig::default()).await;
+    let mut small = Connect::new("small", 60);
+    small.properties.maximum_packet_size = Some(64);
+    let mut sub = connect_with(addr, small).await;
+    subscribe(&mut sub, 1, "size/#").await;
+
+    let mut publisher = connect(addr, "pub").await;
+    publish(&mut publisher, "size/big", &[b'x'; 200], false).await;
+    publish(&mut publisher, "size/small", b"ok", false).await;
+
+    // Only the small one arrives; the big one was discarded silently.
+    let p = next_publish(&mut sub).await;
+    assert_eq!(p.topic.unwrap().as_str(), "size/small");
+    ping(&mut sub).await; // still connected
+}
+
+/// Retain Handling 0 / 1 / 2 and Retain As Published over TCP.
+#[tokio::test]
+async fn retain_handling_and_retain_as_published() {
+    let addr = start(BrokerConfig::default()).await;
+    let mut publisher = connect(addr, "pub").await;
+    publish(&mut publisher, "rh/x", b"kept", true).await;
+    ping(&mut publisher).await; // the retained message is stored by now
+
+    let mut sub = connect(addr, "sub").await;
+    let opts = |rh, rap| SubscriptionOptions {
+        retain_handling: rh,
+        retain_as_published: rap,
+        ..SubscriptionOptions::default()
+    };
+
+    // RH 2: never send retained messages.
+    subscribe_with(
+        &mut sub,
+        1,
+        "rh/+",
+        opts(RetainHandling::DoNotSend, false),
+        None,
+    )
+    .await;
+    expect_nothing(&mut sub).await;
+
+    // RH 1 on a new filter: sent, with RETAIN set.
+    subscribe_with(
+        &mut sub,
+        2,
+        "rh/#",
+        opts(RetainHandling::SendIfNew, false),
+        None,
+    )
+    .await;
+    let p = next_publish(&mut sub).await;
+    assert!(p.retain, "retained messages sent on subscribe keep RETAIN");
+    assert_eq!(&p.payload[..], b"kept");
+
+    // RH 1 again on the same filter: the subscription exists, nothing sent.
+    subscribe_with(
+        &mut sub,
+        3,
+        "rh/#",
+        opts(RetainHandling::SendIfNew, false),
+        None,
+    )
+    .await;
+    expect_nothing(&mut sub).await;
+
+    // RH 0 on the same filter: sent again.
+    subscribe_with(
+        &mut sub,
+        4,
+        "rh/#",
+        opts(RetainHandling::SendOnSubscribe, true),
+        None,
+    )
+    .await;
+    assert_eq!(&next_publish(&mut sub).await.payload[..], b"kept");
+
+    // Live delivery of a retained publish: RETAIN is kept only if some
+    // matching subscription asked for Retain As Published ("rh/#" did now).
+    publish(&mut publisher, "rh/x", b"live", true).await;
+    let p = next_publish(&mut sub).await;
+    assert!(p.retain, "Retain As Published keeps RETAIN");
+
+    // Without RAP on any matching subscription, RETAIN is cleared.
+    let mut plain = connect(addr, "plain").await;
+    subscribe_with(
+        &mut plain,
+        1,
+        "rh/x",
+        opts(RetainHandling::DoNotSend, false),
+        None,
+    )
+    .await;
+    publish(&mut publisher, "rh/x", b"again", true).await;
+    let p = next_publish(&mut plain).await;
+    assert!(!p.retain, "normal delivery clears RETAIN");
+}
+
+/// P7: on takeover, the old connection's (delay 0) Will is published
+/// (spec 3.1.4 refers to 3.1.2.5; its session ends with it).
+#[tokio::test]
+async fn takeover_publishes_the_old_connections_will() {
+    let addr = start(BrokerConfig::default()).await;
+    let mut watcher = connect(addr, "watcher").await;
+    subscribe(&mut watcher, 1, "will/#").await;
+
+    let mut first = connect_with(addr, will_connect("same", "will/same")).await;
+    let _second = connect(addr, "same").await;
+    match next_packet(&mut first).await {
+        Packet::Disconnect(d) => assert_eq!(d.reason_code, ReasonCode::SessionTakenOver),
+        other => panic!("expected DISCONNECT 0x8E, got {other:?}"),
+    }
+    let p = next_publish(&mut watcher).await;
+    assert_eq!(p.topic.unwrap().as_str(), "will/same");
+}
+
+/// P1: topic length / level limits over TCP (docs/01 §6: 1 KiB, 16 levels).
+#[tokio::test]
+async fn topic_limits_over_tcp() {
+    let addr = start(BrokerConfig::default()).await;
+    let mut client = connect(addr, "limits").await;
+    let deep = vec!["a"; 17].join("/");
+    assert_eq!(
+        subscribe(&mut client, 1, &deep).await,
+        [ReasonCode::TopicFilterInvalid]
+    );
+    assert_eq!(
+        subscribe(&mut client, 2, "ok/#").await,
+        [ReasonCode::Success]
+    );
+    publish(&mut client, &deep, b"x", false).await;
+    match next_packet(&mut client).await {
+        Packet::Disconnect(d) => assert_eq!(d.reason_code, ReasonCode::TopicNameInvalid),
+        other => panic!("expected DISCONNECT 0x90, got {other:?}"),
+    }
+}
+
+/// E4 over TCP: a subscriber that never reads can't block a healthy one or
+/// make the queued bytes grow past the broker-wide budget. Uses its own small
+/// accept loop to reach the router's stats.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e4_slow_subscriber_is_bounded_and_does_not_block_others() {
+    use kestrel_core::{OutboxLimits, RouterConfig, spawn_router};
+    use kestrel_mqtt::{ConnectionConfig, ReadBudget, handle_connection};
+
+    const BUDGET: usize = 2 * 1024 * 1024;
+    const N: usize = 3000;
+    const PAYLOAD: usize = 8 * 1024; // 24 MB in total: far more than any buffer
+
+    let (router, _task) = spawn_router(RouterConfig {
+        outbox: OutboxLimits {
+            max_messages: 100,
+            max_bytes: 1024 * 1024,
+        },
+        outbox_budget_bytes: BUDGET,
+        ..RouterConfig::default()
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let config = Arc::new(ConnectionConfig {
+        write_timeout: Duration::from_secs(2),
+        ..ConnectionConfig::default()
+    });
+    let accept_router = router.clone();
+    tokio::spawn(async move {
+        let budget = ReadBudget::new(32 * 1024 * 1024);
+        while let Ok((stream, _)) = listener.accept().await {
+            let (config, budget, router) =
+                (Arc::clone(&config), budget.clone(), accept_router.clone());
+            tokio::spawn(handle_connection(stream, config, budget, router));
+        }
+    });
+
+    // The slow subscriber: subscribes, then never reads again.
+    let mut slow = connect(addr, "slow").await;
+    subscribe(&mut slow, 1, "flood/#").await;
+    let mut healthy = connect(addr, "healthy").await;
+    subscribe(&mut healthy, 1, "flood/#").await;
+
+    let reader = tokio::spawn(async move {
+        let mut received = 0usize;
+        while let Ok(Some(Ok(packet))) =
+            tokio::time::timeout(Duration::from_secs(3), healthy.next()).await
+        {
+            if matches!(packet, Packet::Publish(_)) {
+                received += 1;
+            }
+        }
+        received
+    });
+
+    let mut publisher = connect(addr, "pub").await;
+    let mut max_queued = 0;
+    for i in 0..N {
+        publish(&mut publisher, "flood/x", &[b'p'; PAYLOAD], false).await;
+        if i % 100 == 0 {
+            max_queued = max_queued.max(router.stats().queued_bytes());
+        }
+    }
+    let received = reader.await.expect("reader task");
+
+    assert!(
+        max_queued <= BUDGET,
+        "queued {max_queued} > budget {BUDGET}"
+    );
+    assert!(
+        router.stats().dropped_deliveries() > 0,
+        "the slow subscriber's deliveries were dropped, not queued"
+    );
+    assert!(
+        received >= N / 2,
+        "the healthy subscriber kept receiving ({received} of {N})"
+    );
+    drop(slow);
+}
+
+// --- Phase 4: sessions and QoS 1/2 (connection side) --------------------------
+
+/// N3: CONNACK 0x90 for a Will topic over the topic limits, over TCP.
+#[tokio::test]
+async fn will_topic_over_the_limits_gets_connack_0x90() {
+    let addr = start(BrokerConfig::default()).await;
+    let deep = vec!["w"; 17].join("/");
+    let stream = TcpStream::connect(addr).await.expect("tcp connect");
+    let mut client = Framed::new(stream, MqttCodec::new(u32::MAX));
+    client
+        .send(Packet::Connect(Box::new(will_connect("deepwill", &deep))))
+        .await
+        .expect("send CONNECT");
+    match next_packet(&mut client).await {
+        Packet::ConnAck(c) => assert_eq!(c.reason_code, ReasonCode::TopicNameInvalid),
+        other => panic!("expected CONNACK 0x90, got {other:?}"),
+    }
+}
+
+/// N3: UNSUBACK 0x8F for a filter over the topic limits, over TCP; a valid
+/// filter in the same packet is still handled.
+#[tokio::test]
+async fn unsubscribe_over_the_limits_gets_unsuback_0x8f() {
+    use kestrel_codec::Unsubscribe;
+    let addr = start(BrokerConfig::default()).await;
+    let mut client = connect(addr, "unsub-limits").await;
+    subscribe(&mut client, 1, "ok/#").await;
+    let deep = vec!["a"; 17].join("/");
+    client
+        .send(Packet::Unsubscribe(Unsubscribe {
+            packet_id: PacketId::new(2).unwrap(),
+            user_properties: vec![],
+            filters: vec![
+                TopicFilter::parse(&deep).unwrap(),
+                TopicFilter::parse("ok/#").unwrap(),
+            ],
+        }))
+        .await
+        .expect("send UNSUBSCRIBE");
+    match next_packet(&mut client).await {
+        Packet::UnsubAck(ack) => assert_eq!(
+            ack.reason_codes,
+            [ReasonCode::TopicFilterInvalid, ReasonCode::Success]
+        ),
+        other => panic!("expected UNSUBACK, got {other:?}"),
+    }
+}
+
+/// Inbound topic aliases over TCP: define, then publish with an empty topic.
+#[tokio::test]
+async fn topic_alias_over_tcp() {
+    let addr = start(BrokerConfig::default()).await;
+    let mut sub = connect(addr, "alias-sub").await;
+    subscribe(&mut sub, 1, "alias/#").await;
+    let mut publisher = connect(addr, "alias-pub").await;
+    let mut define = Publish::new(
+        TopicName::parse("alias/x").unwrap(),
+        Bytes::from_static(b"1"),
+    );
+    define.properties.topic_alias = Some(5);
+    publisher.send(Packet::Publish(define)).await.unwrap();
+    let mut using = Publish::new(
+        TopicName::parse("ignored").unwrap(),
+        Bytes::from_static(b"2"),
+    );
+    using.topic = None;
+    using.properties.topic_alias = Some(5);
+    publisher.send(Packet::Publish(using)).await.unwrap();
+    for payload in [&b"1"[..], b"2"] {
+        let p = next_publish(&mut sub).await;
+        assert_eq!(p.topic.unwrap().as_str(), "alias/x");
+        assert_eq!(&p.payload[..], payload);
+    }
+}
+
+/// CONNECT with Clean Start / Session Expiry; returns Session Present too.
+async fn connect_session(
+    addr: SocketAddr,
+    client_id: &str,
+    clean: bool,
+    expiry: u32,
+) -> (Client, bool) {
+    let stream = TcpStream::connect(addr).await.expect("tcp connect");
+    let mut client = Framed::new(stream, MqttCodec::new(u32::MAX));
+    let mut c = Connect::new(client_id, 60);
+    c.clean_start = clean;
+    c.properties.session_expiry_interval = Some(expiry);
+    client.send(Packet::Connect(Box::new(c))).await.unwrap();
+    match next_packet(&mut client).await {
+        Packet::ConnAck(ack) => {
+            assert_eq!(ack.reason_code, ReasonCode::Success);
+            (client, ack.session_present)
+        }
+        other => panic!("expected CONNACK, got {other:?}"),
+    }
+}
+
+fn qos_options(qos: QoS) -> SubscriptionOptions {
+    SubscriptionOptions {
+        max_qos: qos,
+        ..SubscriptionOptions::default()
+    }
+}
+
+/// A QoS 1/2 PUBLISH from `publisher` with packet id 1.
+async fn publish_qos(publisher: &mut Client, topic: &str, payload: &'static [u8], qos: QoS) {
+    let mut p = Publish::new(
+        TopicName::parse(topic).unwrap(),
+        Bytes::from_static(payload),
+    );
+    p.qos = qos;
+    p.packet_id = PacketId::new(1);
+    publisher.send(Packet::Publish(p)).await.unwrap();
+}
+
+/// QoS 1 delivery end to end: the subscriber gets QoS 1 with a packet id,
+/// and must PUBACK.
+#[tokio::test]
+async fn qos1_delivery_end_to_end() {
+    use kestrel_codec::PublishAck;
+    let addr = start(BrokerConfig::default()).await;
+    let mut sub = connect(addr, "q1-sub").await;
+    assert_eq!(
+        subscribe_with(&mut sub, 1, "q/#", qos_options(QoS::AtLeastOnce), None).await,
+        [ReasonCode::GrantedQos1]
+    );
+    let mut publisher = connect(addr, "q1-pub").await;
+    publish_qos(&mut publisher, "q/1", b"one", QoS::AtLeastOnce).await;
+    let got = next_publish(&mut sub).await;
+    assert_eq!(got.qos, QoS::AtLeastOnce);
+    let id = got.packet_id.expect("QoS 1 has a packet id");
+    sub.send(Packet::PubAck(PublishAck::new(id))).await.unwrap();
+    expect_nothing(&mut sub).await;
+}
+
+/// E3 (connection side): a persistent session resumes with Session Present
+/// and gets the QoS 1 message published while it was offline.
+#[tokio::test]
+async fn persistent_session_resumes_and_receives_offline_messages() {
+    let addr = start(BrokerConfig::default()).await;
+    let (mut sub, present) = connect_session(addr, "persist", false, 3600).await;
+    assert!(!present, "first time: nothing to resume");
+    subscribe_with(
+        &mut sub,
+        1,
+        "offline/#",
+        qos_options(QoS::AtLeastOnce),
+        None,
+    )
+    .await;
+    sub.send(Packet::Disconnect(Disconnect::new(ReasonCode::Success)))
+        .await
+        .unwrap();
+    drop(sub);
+
+    let mut publisher = connect(addr, "persist-pub").await;
+    publish_qos(&mut publisher, "offline/a", b"while away", QoS::AtLeastOnce).await;
+    let _ = next_packet(&mut publisher).await; // PUBACK
+
+    let (mut back, present) = connect_session(addr, "persist", false, 3600).await;
+    assert!(present, "the session was resumed");
+    let got = next_publish(&mut back).await;
+    assert_eq!(&got.payload[..], b"while away");
+    assert_eq!(got.qos, QoS::AtLeastOnce);
+}
+
+/// E2 (connection side): exactly once outbound across a drop. The
+/// subscriber receives a QoS 2 message, sends PUBREC, and the connection
+/// drops before PUBCOMP. On resume the broker re-sends PUBREL (not the
+/// PUBLISH), so the message is delivered exactly once.
+#[tokio::test]
+async fn qos2_exactly_once_across_a_drop_between_pubrec_and_pubcomp() {
+    use kestrel_codec::PublishAck;
+    let addr = start(BrokerConfig::default()).await;
+    let (mut sub, _) = connect_session(addr, "eo", false, 3600).await;
+    subscribe_with(&mut sub, 1, "eo/#", qos_options(QoS::ExactlyOnce), None).await;
+    let mut publisher = connect(addr, "eo-pub").await;
+    publish_qos(&mut publisher, "eo/a", b"once", QoS::ExactlyOnce).await;
+
+    let got = next_publish(&mut sub).await;
+    let id = got.packet_id.expect("QoS 2 has a packet id");
+    sub.send(Packet::PubRec(PublishAck::new(id))).await.unwrap();
+    assert_eq!(
+        next_packet(&mut sub).await,
+        Packet::PubRel(PublishAck::new(id))
+    );
+    drop(sub); // gone before PUBCOMP
+
+    let (mut back, present) = connect_session(addr, "eo", false, 3600).await;
+    assert!(present);
+    // The PUBREL again, not the PUBLISH: the client already has the message.
+    assert_eq!(
+        next_packet(&mut back).await,
+        Packet::PubRel(PublishAck::new(id))
+    );
+    back.send(Packet::PubComp(PublishAck::new(id)))
+        .await
+        .unwrap();
+    expect_nothing(&mut back).await;
+}
+
+/// E2 (connection side): QoS 1 not acknowledged before a drop is re-sent
+/// with DUP = 1 and the same packet id on resume.
+#[tokio::test]
+async fn qos1_unacknowledged_is_resent_with_dup_after_resume() {
+    let addr = start(BrokerConfig::default()).await;
+    let (mut sub, _) = connect_session(addr, "dup", false, 3600).await;
+    subscribe_with(&mut sub, 1, "dup/#", qos_options(QoS::AtLeastOnce), None).await;
+    let mut publisher = connect(addr, "dup-pub").await;
+    publish_qos(&mut publisher, "dup/a", b"x", QoS::AtLeastOnce).await;
+    let first = next_publish(&mut sub).await;
+    assert!(!first.dup);
+    drop(sub); // never PUBACKed
+
+    let (mut back, present) = connect_session(addr, "dup", false, 3600).await;
+    assert!(present);
+    let again = next_publish(&mut back).await;
+    assert!(again.dup);
+    assert_eq!(again.packet_id, first.packet_id);
+}
+
+// --- Phase 4 fix round (audit findings C3, C4, C5, C9) ----------------------
+
+/// Reads until a DISCONNECT arrives (other packets are skipped) and returns
+/// its reason; fails if none comes within `within`.
+async fn disconnect_reason(client: &mut Client, within: Duration) -> ReasonCode {
+    tokio::time::timeout(within, async {
+        loop {
+            match client.next().await {
+                Some(Ok(Packet::Disconnect(d))) => return d.reason_code,
+                Some(Ok(_)) => {}
+                other => panic!("expected DISCONNECT, got {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("DISCONNECT in time")
+}
+
+/// C4, outbound: a QoS 2 delivery at PUBREL stage when the session is
+/// taken over continues with PUBREL on the new connection; the PUBLISH is
+/// not sent again (it would be a second delivery).
+#[tokio::test]
+async fn qos2_outbound_takeover_continues_with_pubrel() {
+    use kestrel_codec::PublishAck;
+    let addr = start(BrokerConfig::default()).await;
+    let (mut old, _) = connect_session(addr, "to2", false, 3600).await;
+    subscribe_with(&mut old, 1, "to2/#", qos_options(QoS::ExactlyOnce), None).await;
+    let mut publisher = connect(addr, "to2-pub").await;
+    publish_qos(&mut publisher, "to2/a", b"once", QoS::ExactlyOnce).await;
+    let id = next_publish(&mut old).await.packet_id.unwrap();
+    old.send(Packet::PubRec(PublishAck::new(id))).await.unwrap();
+    assert_eq!(
+        next_packet(&mut old).await,
+        Packet::PubRel(PublishAck::new(id))
+    );
+
+    // Takeover while the old connection is still open.
+    let (mut new, present) = connect_session(addr, "to2", false, 3600).await;
+    assert!(present);
+    assert_eq!(
+        disconnect_reason(&mut old, Duration::from_secs(2)).await,
+        ReasonCode::SessionTakenOver
+    );
+    assert_eq!(
+        next_packet(&mut new).await,
+        Packet::PubRel(PublishAck::new(id))
+    );
+    new.send(Packet::PubComp(PublishAck::new(id)))
+        .await
+        .unwrap();
+    expect_nothing(&mut new).await;
+}
+
+/// C4, inbound: a QoS 2 PUBLISH acknowledged with PUBREC on the old
+/// connection and re-sent (DUP) on the new one after a takeover is routed
+/// only once.
+#[tokio::test]
+async fn qos2_inbound_takeover_is_routed_once() {
+    use kestrel_codec::PublishAck;
+    let addr = start(BrokerConfig::default()).await;
+    let mut sub = connect(addr, "ti2-sub").await;
+    subscribe(&mut sub, 1, "ti2/#").await;
+    let (mut old, _) = connect_session(addr, "ti2", false, 3600).await;
+    let mut p = Publish::new(TopicName::parse("ti2/a").unwrap(), Bytes::from_static(b"x"));
+    p.qos = QoS::ExactlyOnce;
+    p.packet_id = PacketId::new(5);
+    old.send(Packet::Publish(p.clone())).await.unwrap();
+    assert!(matches!(next_packet(&mut old).await, Packet::PubRec(_)));
+    assert_eq!(&next_publish(&mut sub).await.payload[..], b"x");
+
+    let (mut new, present) = connect_session(addr, "ti2", false, 3600).await;
+    assert!(present);
+    p.dup = true;
+    new.send(Packet::Publish(p)).await.unwrap();
+    assert!(matches!(next_packet(&mut new).await, Packet::PubRec(_)));
+    new.send(Packet::PubRel(PublishAck::new(PacketId::new(5).unwrap())))
+        .await
+        .unwrap();
+    assert!(matches!(next_packet(&mut new).await, Packet::PubComp(_)));
+    expect_nothing(&mut sub).await;
+}
+
+/// C3 + C5: a takeover while deliveries are parked (window full) is acted
+/// on at once, and nothing the old connection held is lost: the in-flight
+/// message is re-sent (DUP), then the parked / queued ones, in order.
+#[tokio::test]
+async fn takeover_while_parked_is_prompt_and_loses_nothing() {
+    use kestrel_codec::PublishAck;
+    let addr = start(BrokerConfig::default()).await;
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let mut old = Framed::new(stream, MqttCodec::new(u32::MAX));
+    let mut c = Connect::new("park", 60);
+    c.clean_start = false;
+    c.properties.session_expiry_interval = Some(3600);
+    c.properties.receive_maximum = Some(1);
+    old.send(Packet::Connect(Box::new(c))).await.unwrap();
+    assert!(matches!(next_packet(&mut old).await, Packet::ConnAck(_)));
+    subscribe_with(&mut old, 1, "park/#", qos_options(QoS::AtLeastOnce), None).await;
+
+    let mut publisher = connect(addr, "park-pub").await;
+    for payload in [&b"1"[..], b"2", b"3", b"4"] {
+        let mut p = Publish::new(
+            TopicName::parse("park/a").unwrap(),
+            Bytes::from_static(payload),
+        );
+        p.qos = QoS::AtLeastOnce;
+        p.packet_id = PacketId::new(1);
+        publisher.send(Packet::Publish(p)).await.unwrap();
+        let _ = next_packet(&mut publisher).await; // PUBACK
+    }
+    let first = next_publish(&mut old).await;
+    assert_eq!(&first.payload[..], b"1");
+    // Never acknowledged: "2" is parked, "3" and "4" wait in the outbox.
+
+    let started = tokio::time::Instant::now();
+    let (mut new, present) = connect_session(addr, "park", false, 3600).await;
+    assert!(present);
+    assert_eq!(
+        disconnect_reason(&mut old, Duration::from_secs(2)).await,
+        ReasonCode::SessionTakenOver
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "prompt takeover"
+    );
+    let mut got = Vec::new();
+    for _ in 0..4 {
+        let p = next_publish(&mut new).await;
+        got.push(p.payload.to_vec());
+        new.send(Packet::PubAck(PublishAck::new(p.packet_id.unwrap())))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        got,
+        [b"1".to_vec(), b"2".to_vec(), b"3".to_vec(), b"4".to_vec()]
+    );
+    expect_nothing(&mut new).await;
+}
+
+/// C9: Session Expiry 0 on DISCONNECT ends the session.
+#[tokio::test]
+async fn disconnect_session_expiry_zero_ends_the_session() {
+    let addr = start(BrokerConfig::default()).await;
+    let (mut c, _) = connect_session(addr, "dx", false, 3600).await;
+    subscribe_with(&mut c, 1, "dx/#", qos_options(QoS::AtLeastOnce), None).await;
+    let mut d = Disconnect::new(ReasonCode::Success);
+    d.properties.session_expiry_interval = Some(0);
+    c.send(Packet::Disconnect(d)).await.unwrap();
+    drop(c);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (_back, present) = connect_session(addr, "dx", false, 3600).await;
+    assert!(!present, "the session ended with the DISCONNECT");
 }

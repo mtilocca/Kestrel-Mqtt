@@ -159,6 +159,7 @@ version = "0.0.0"
 dependencies = [
  "bytes",
  "futures-util",
+ "getrandom 0.3.4",
  "kestrel-codec",
  "kestrel-core",
  "kestrel-topic",
