@@ -330,6 +330,10 @@ impl RouterState {
     /// * Clean Start 1 discards a stored session; Clean Start 0 resumes it:
     ///   subscriptions are kept, the saved QoS 1/2 state is returned, and
     ///   queued messages go into the new outbox before this returns.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "Phase 6 contract: Writer A stores request.principal as the session owner, which consumes it"
+    )]
     pub(crate) fn connect_session(
         &mut self,
         client_id: ClientId,
@@ -1306,6 +1310,7 @@ mod tests {
         SessionRequest {
             clean_start: false,
             expiry_secs,
+            principal: crate::Principal::default(),
         }
     }
 
@@ -1832,6 +1837,7 @@ mod tests {
         let request = SessionRequest {
             clean_start: true,
             expiry_secs: 3600,
+            principal: crate::Principal::default(),
         };
         let mut connected =
             s.connect_session("dev".into(), ConnectionId::new(), request, Instant::now());

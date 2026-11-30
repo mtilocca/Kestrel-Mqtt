@@ -3,6 +3,9 @@
 use core::num::{NonZeroU16, NonZeroU32};
 use core::time::Duration;
 
+use std::sync::Arc;
+
+use kestrel_core::{AllowAll, Authorizer};
 use tokio_util::sync::CancellationToken;
 
 use crate::budget::{HandshakeLimit, ReadBudget};
@@ -148,6 +151,10 @@ pub struct ConnectionConfig {
     /// the cancellation, and `cancelled().await` waits for it. `None` (tests)
     /// = never shut down.
     pub shutdown: Option<CancellationToken>,
+    /// The ACL (ADR-044, ADR-059): the connection checks PUBLISH with it
+    /// before answering PUBACK/PUBREC (`0x87` Not authorized). Must be the
+    /// same `Arc` the router got (`spawn_router_with_authorizer`).
+    pub authorizer: Arc<dyn Authorizer>,
 }
 
 impl Default for ConnectionConfig {
@@ -177,6 +184,7 @@ impl Default for ConnectionConfig {
             inflight_stall_timeout: Duration::from_secs(60),
             handshakes: None,
             shutdown: None,
+            authorizer: Arc::new(AllowAll),
         }
     }
 }

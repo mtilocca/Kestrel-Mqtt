@@ -15,7 +15,7 @@ workspace = true
 # The core is `no_std + alloc` (ADR-015, ADR-046). `tokio` adds the async
 # adapter used by `kestrel pub` / `kestrel sub` and the tests; it needs `std`.
 default = []
-tokio = ["std", "dep:tokio"]
+tokio = ["std", "dep:tokio", "dep:tokio-rustls", "dep:rustls", "dep:rustls-pki-types"]
 std = []
 
 [dependencies]
@@ -24,6 +24,10 @@ kestrel-topic.workspace = true
 bytes.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, optional = true, features = ["net", "io-util", "time", "sync", "rt", "macros"] }
+# Phase 6 (Writer A): TLS for the tokio adapter only; the no_std core never sees it.
+tokio-rustls = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+rustls-pki-types = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest.workspace = true

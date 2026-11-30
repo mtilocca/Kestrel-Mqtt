@@ -7,8 +7,8 @@
 
 <p align="center">
   <a href="https://github.com/mtilocca/kestrel-mqtt/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/mtilocca/kestrel-mqtt/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="#license"><img alt="license: Apache-2.0 OR MIT" src="https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-blue"></a>
-  <img alt="rust 1.85+ (edition 2024)" src="https://img.shields.io/badge/rust-1.85%2B%20%C2%B7%20edition%202024-orange?logo=rust">
+  <a href="#license"><img alt="license: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
+  <img alt="rust 1.88+ (edition 2024)" src="https://img.shields.io/badge/rust-1.88%2B%20%C2%B7%20edition%202024-orange?logo=rust">
   <img alt="MQTT 5.0" src="https://img.shields.io/badge/MQTT-5.0-660066?logo=mqtt">
   <img alt="unsafe forbidden" src="https://img.shields.io/badge/unsafe-forbidden-success">
   <br>
@@ -229,5 +229,4 @@ Please report vulnerabilities privately, as described in
 
 ## License
 
-Licensed under either of [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT),
-at your option.
+Licensed under the [Apache License, Version 2.0](LICENSE).

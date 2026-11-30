@@ -667,6 +667,7 @@ pub(crate) fn suback(
                 Some(SubscribeOutcome::Granted(QoS::AtLeastOnce)) => ReasonCode::GrantedQos1,
                 Some(SubscribeOutcome::Granted(QoS::ExactlyOnce)) => ReasonCode::GrantedQos2,
                 Some(SubscribeOutcome::QuotaExceeded) => ReasonCode::QuotaExceeded,
+                Some(SubscribeOutcome::NotAuthorized) => ReasonCode::NotAuthorized,
                 Some(SubscribeOutcome::SharedNotSupported) => {
                     ReasonCode::SharedSubscriptionsNotSupported
                 }

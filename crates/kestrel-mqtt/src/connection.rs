@@ -34,8 +34,8 @@ use kestrel_codec::{
     ReasonCode,
 };
 use kestrel_core::{
-    ClientId, ConnectionId, Delivery, DisconnectReason, Outbound, OutboxReceiver, RouterHandle,
-    RouterStats, SessionRequest,
+    ClientId, ConnectError, ConnectionId, Delivery, DisconnectReason, Outbound, OutboxReceiver,
+    RouterHandle, RouterStats, SessionRequest,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::Instant;
@@ -254,6 +254,16 @@ struct RouterLink<'a> {
     connection: ConnectionId,
 }
 
+/// CONNACK reason for a refused [`RouterHandle::connect_session`]: the
+/// router stopped (shutting down), or the session belongs to another user
+/// (ADR-059).
+fn connect_refusal(err: ConnectError) -> ReasonCode {
+    match err {
+        ConnectError::RouterClosed => ReasonCode::ServerUnavailable,
+        ConnectError::NotAuthorized => ReasonCode::NotAuthorized,
+    }
+}
+
 /// CONNECT → (router) → CONNACK. Returns the session, keep-alive, Will and
 /// the router link (outbox, packets to re-send).
 ///
@@ -347,13 +357,16 @@ where
     let request = SessionRequest {
         clean_start,
         expiry_secs: session_expiry,
+        // Phase 6 contract: anonymous until Writer B authenticates the
+        // CONNECT (password or client certificate) and fills this in.
+        principal: kestrel_core::Principal::anonymous(client_id.clone()),
     };
-    let Ok(connected) = router
+    let connected = match router
         .connect_session(client_id.clone(), connection, request)
         .await
-    else {
-        // The router has stopped: the broker is going down.
-        return Err(refuse(framed, ReasonCode::ServerUnavailable, config).await);
+    {
+        Ok(connected) => connected,
+        Err(err) => return Err(refuse(framed, connect_refusal(err), config).await),
     };
     connack.session_present = connected.session_present;
     // The router has the last word on the session expiry (e.g. 0 past its

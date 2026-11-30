@@ -34,6 +34,7 @@ secure by default".
 | 11 | [Phase 4 plan](11-phase-4-plan.md) | Sessions, QoS 1/2 delivery, MQTT 5 features: exit criteria (Paho suite), memory budget, work split |
 | 12 | [Release plan](12-release-plan.md) | Binaries, Docker image, `.deb` package, SDKs for other languages, user guide, release timeline and open questions |
 | 13 | [Phase 5 plan](13-phase-5-plan.md) | `kestrel` CLI, config file, logging (Q11: stderr), graceful shutdown, `kestrel-client` (embedded SDK core): exit criteria and work split |
+| 14 | [Phase 6 plan](14-phase-6-plan.md) | security: TLS (ring), mTLS + CRL, Argon2id passwords, ACLs on every path, first-run dev credentials, hot reload, then the 0.1.0 release: exit criteria and work split |
 | — | [Diagrams](diagrams/README.md) | All Mermaid diagrams: architecture, topic, codec, connections, router |
 
 ## How to use this handbook
@@ -57,5 +58,5 @@ secure by default".
 | Binary goal | < 6 MB stripped, single binary |
 | Security | TLS 1.2/1.3, mTLS, user/password (Argon2id), per-topic ACLs, secure defaults |
 | Persistence | In-memory first; disk persistence in Phase 9 |
-| License | Apache-2.0 OR MIT (dual, the Rust ecosystem norm) |
+| License | Apache-2.0 (ADR-007) |
 | Effort | ~10 h/week, code-first; v1.0 in roughly 6–8 months |

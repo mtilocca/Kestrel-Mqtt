@@ -71,8 +71,8 @@ strip = false
   (`git-cliff`).
 - PR template with a self-review security checklist (input validation? limits?
   unwraps? logging secrets?).
-- `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `LICENSE-APACHE`,
-  `LICENSE-MIT`.
+- `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `LICENSE`
+  (Apache-2.0).
 - GitHub: branch protection on `main`, required CI, Dependabot (or Renovate) for
   Cargo and Actions, private vulnerability reporting enabled, secret scanning on.
 - Pin GitHub Actions to commit SHAs.

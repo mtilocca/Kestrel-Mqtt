@@ -12,6 +12,8 @@ use clap::{Parser, Subcommand};
 
 mod cmd;
 mod config;
+#[allow(dead_code, reason = "Phase 6 contract: used by Writer A and Writer B")]
+mod dev_credentials;
 mod logging;
 
 /// A lightweight, secure-by-default MQTT 5 broker and its tools.

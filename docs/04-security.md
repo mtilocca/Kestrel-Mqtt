@@ -35,10 +35,16 @@ we assume a **hostile local network**.
 | Supply chain | Malicious/vulnerable crate | T | `cargo deny`, `cargo audit`, lockfile, SBOM, minimal deps |
 | Updates | Malicious binary | T | Signed releases, checksums |
 | Repudiation | "I never sent that command" | R | Optional audit log of auth events and admin actions |
+| TLS handshake | Slow or half-open handshakes tie up slots; huge certificate chains | D | Handshake counted in `connect_timeout` and `max_handshaking`; per-IP limit applies before TLS; rustls caps message sizes |
+| Login | Argon2id storm exhausts RAM/CPU (19 MiB per check) | D | Verification in `spawn_blocking` behind a semaphore (`max_concurrent_hashes`); failed logins back off per IP and per user |
+| Certificate → user mapping | A certificate whose CN/SAN maps to another user (e.g. `admin`) | S, E | Only the configured field is used; certificates must chain to the configured client CA; optional cert-id == client-id binding |
+| Dev credentials (ADR-058) | Generated admin password or dev CA key read by other local users; dev certs used in production | I, S | Files 0600 in the state directory, never logged; WARN at every startup; loopback-only unless `allow_insecure_dev_credentials` |
+| Reload (SIGHUP) | A broken new cert/CRL/ACL file disables security, or a half-applied reload | T, D | Parse and validate everything first, then swap atomically (`arc-swap`); on any error keep the old config and log ERROR |
+| `$`-topics | Clients publish fake `$SYS` data or read broker internals | S, I | `$`-topics only by explicit ACL rule; `#` never matches `$`-topics (spec 4.7.2) |
 
 ## 3. Transport security (TLS)
 
-- Library: `rustls` via `tokio-rustls`. No OpenSSL.
+- Library: `rustls` via `tokio-rustls`, crypto provider `ring` (ADR-056). No OpenSSL.
 - Protocols: TLS 1.3 preferred, TLS 1.2 allowed (configurable to 1.3-only).
 - TLS 1.2 suites: ECDHE + AES-GCM / ChaCha20-Poly1305 only (rustls defaults
   already exclude weak suites).
@@ -55,7 +61,7 @@ we assume a **hostile local network**.
 - Modes: `required` / `optional` (fall back to password) / `off`.
 - Optional: require cert identity == MQTT Client Identifier.
 - Revocation: CRL files (rustls supports CRLs in its verifier), reloaded on SIGHUP.
-  OCSP stapling is not practical for most embedded clients (open question Q4).
+  OCSP stapling is not practical for most embedded clients (ADR-057: CRL files).
 
 ## 4. Authentication & authorisation
 
