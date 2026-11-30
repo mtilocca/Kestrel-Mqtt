@@ -41,6 +41,10 @@ pub struct BrokerConfig {
     /// measured with every attack combined), close to the 64 MB target of
     /// docs/01 §6; see ADR-020 for the breakdown and how to lower it.
     pub large_packet_budget: usize,
+    /// Bytes all connections together may hold in large deliveries being
+    /// written to slow clients (ADR-029). Separate from `large_packet_budget`
+    /// so slow subscribers never get publishers refused.
+    pub large_write_budget: usize,
     /// Per-connection limits and timeouts.
     pub connection: ConnectionConfig,
     /// Router limits: outbox sizes, subscriptions per client, retained
@@ -56,6 +60,7 @@ impl Default for BrokerConfig {
             bind: SocketAddr::from(([127, 0, 0, 1], DEFAULT_PORT)),
             max_connections: 1000,
             large_packet_budget: 32 * 1024 * 1024,
+            large_write_budget: 32 * 1024 * 1024,
             connection: ConnectionConfig::default(),
             router: RouterConfig::default(),
         }
@@ -70,7 +75,13 @@ pub async fn serve(listener: TcpListener, config: BrokerConfig) {
     // `Arc`: every connection task gets its own cheap handle to the same
     // config. A plain `&config` couldn't be moved into a spawned task,
     // because the task may outlive this function (`'static` requirement).
-    let connection_config = Arc::new(config.connection);
+    let mut connection = config.connection;
+    // One pool for all connections' large outgoing deliveries (ADR-029),
+    // unless the caller already set one.
+    connection
+        .write_budget
+        .get_or_insert_with(|| ReadBudget::new(config.large_write_budget));
+    let connection_config = Arc::new(connection);
     // A semaphore with N permits = "at most N at once". Each connection task
     // holds one permit; dropping it (when the task ends) frees the slot.
     let slots = Arc::new(Semaphore::new(config.max_connections));

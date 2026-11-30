@@ -3,6 +3,8 @@
 use core::num::{NonZeroU16, NonZeroU32};
 use core::time::Duration;
 
+use crate::budget::ReadBudget;
+
 // Compile-time constants: `NonZeroU32::new` returns an Option, and in a
 // `const` an impossible `None` would stop the *build*, never the broker.
 const DEFAULT_MAX_PACKET_SIZE: NonZeroU32 = match NonZeroU32::new(256 * 1024) {
@@ -84,6 +86,14 @@ pub struct ConnectionConfig {
     /// Give up on a client that doesn't read what we send for this long.
     /// Without it, a client that never reads would block its task forever.
     pub write_timeout: Duration,
+    /// Shared budget for *large outgoing* deliveries while they are written
+    /// (ADR-029). A delivery over `small_packet_limit` reserves its size here
+    /// until the client has read it; when the budget is full it is discarded
+    /// (QoS 0). It is **separate** from the inbound large-packet budget on
+    /// purpose: slow subscribers holding outbound bytes must never get an
+    /// honest publisher refused with `0x97` (Phase 3 re-review N1). `None`
+    /// (the default, used by tests) means no limit; the broker sets one.
+    pub write_budget: Option<ReadBudget>,
 }
 
 impl Default for ConnectionConfig {
@@ -100,6 +110,7 @@ impl Default for ConnectionConfig {
             max_topic_len: 1024,
             max_topic_levels: 16,
             large_packet_timeout: Duration::from_secs(30),
+            write_budget: None,
             write_timeout: Duration::from_secs(10),
         }
     }

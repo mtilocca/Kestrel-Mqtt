@@ -18,7 +18,7 @@ use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use kestrel_broker::{BrokerConfig, serve};
 use kestrel_codec::{
-    Connect, Disconnect, Packet, PacketId, Publish, QoS, ReasonCode, Subscribe,
+    Connect, Disconnect, Packet, PacketId, Publish, QoS, ReasonCode, RetainHandling, Subscribe,
     SubscribeProperties, Subscription, SubscriptionOptions, Will, WillProperties,
 };
 use kestrel_mqtt::MqttCodec;
@@ -141,9 +141,8 @@ async fn connection_limit_is_enforced() {
 
 // --- Phase 3: routing between clients over real TCP -------------------------
 //
-// End-to-end through the real router (kestrel-core): delivery, wildcards,
-// No Local, retained messages, Wills. Written by the connection-side writer
-// against the skeleton, enabled after merging the router (Phase 3 plan §4).
+// End-to-end through the router (kestrel-core): delivery, wildcards,
+// No Local, retained messages, Wills.
 
 /// SUBSCRIBE to `filter` (options as given) and return the SUBACK codes.
 async fn subscribe_with(
@@ -212,7 +211,6 @@ async fn expect_nothing(client: &mut Client) {
 }
 
 /// E5 over TCP: same client id → the first connection gets DISCONNECT 0x8E.
-/// (Works with the skeleton router too: it does takeover.)
 #[tokio::test]
 async fn takeover_over_tcp() {
     let addr = start(BrokerConfig::default()).await;
@@ -423,4 +421,226 @@ async fn try_connect(addr: SocketAddr, client_id: &str) -> Option<Client> {
         Some(Ok(Packet::ConnAck(_))) => Some(client),
         _ => None,
     }
+}
+
+// --- Phase 3 review fixes (P7, P10) -------------------------------------------
+
+/// [MQTT-3.1.2-25]: a delivery larger than the client's Maximum Packet Size
+/// is not sent, and the connection carries on as if it had been.
+#[tokio::test]
+async fn too_big_delivery_is_dropped_and_the_connection_keeps_working() {
+    let addr = start(BrokerConfig::default()).await;
+    let mut small = Connect::new("small", 60);
+    small.properties.maximum_packet_size = Some(64);
+    let mut sub = connect_with(addr, small).await;
+    subscribe(&mut sub, 1, "size/#").await;
+
+    let mut publisher = connect(addr, "pub").await;
+    publish(&mut publisher, "size/big", &[b'x'; 200], false).await;
+    publish(&mut publisher, "size/small", b"ok", false).await;
+
+    // Only the small one arrives; the big one was discarded silently.
+    let p = next_publish(&mut sub).await;
+    assert_eq!(p.topic.unwrap().as_str(), "size/small");
+    ping(&mut sub).await; // still connected
+}
+
+/// Retain Handling 0 / 1 / 2 and Retain As Published over TCP.
+#[tokio::test]
+async fn retain_handling_and_retain_as_published() {
+    let addr = start(BrokerConfig::default()).await;
+    let mut publisher = connect(addr, "pub").await;
+    publish(&mut publisher, "rh/x", b"kept", true).await;
+    ping(&mut publisher).await; // the retained message is stored by now
+
+    let mut sub = connect(addr, "sub").await;
+    let opts = |rh, rap| SubscriptionOptions {
+        retain_handling: rh,
+        retain_as_published: rap,
+        ..SubscriptionOptions::default()
+    };
+
+    // RH 2: never send retained messages.
+    subscribe_with(
+        &mut sub,
+        1,
+        "rh/+",
+        opts(RetainHandling::DoNotSend, false),
+        None,
+    )
+    .await;
+    expect_nothing(&mut sub).await;
+
+    // RH 1 on a new filter: sent, with RETAIN set.
+    subscribe_with(
+        &mut sub,
+        2,
+        "rh/#",
+        opts(RetainHandling::SendIfNew, false),
+        None,
+    )
+    .await;
+    let p = next_publish(&mut sub).await;
+    assert!(p.retain, "retained messages sent on subscribe keep RETAIN");
+    assert_eq!(&p.payload[..], b"kept");
+
+    // RH 1 again on the same filter: the subscription exists, nothing sent.
+    subscribe_with(
+        &mut sub,
+        3,
+        "rh/#",
+        opts(RetainHandling::SendIfNew, false),
+        None,
+    )
+    .await;
+    expect_nothing(&mut sub).await;
+
+    // RH 0 on the same filter: sent again.
+    subscribe_with(
+        &mut sub,
+        4,
+        "rh/#",
+        opts(RetainHandling::SendOnSubscribe, true),
+        None,
+    )
+    .await;
+    assert_eq!(&next_publish(&mut sub).await.payload[..], b"kept");
+
+    // Live delivery of a retained publish: RETAIN is kept only if some
+    // matching subscription asked for Retain As Published ("rh/#" did now).
+    publish(&mut publisher, "rh/x", b"live", true).await;
+    let p = next_publish(&mut sub).await;
+    assert!(p.retain, "Retain As Published keeps RETAIN");
+
+    // Without RAP on any matching subscription, RETAIN is cleared.
+    let mut plain = connect(addr, "plain").await;
+    subscribe_with(
+        &mut plain,
+        1,
+        "rh/x",
+        opts(RetainHandling::DoNotSend, false),
+        None,
+    )
+    .await;
+    publish(&mut publisher, "rh/x", b"again", true).await;
+    let p = next_publish(&mut plain).await;
+    assert!(!p.retain, "normal delivery clears RETAIN");
+}
+
+/// P7: on takeover, the old connection's (delay 0) Will is published
+/// (spec 3.1.4 refers to 3.1.2.5; its session ends with it).
+#[tokio::test]
+async fn takeover_publishes_the_old_connections_will() {
+    let addr = start(BrokerConfig::default()).await;
+    let mut watcher = connect(addr, "watcher").await;
+    subscribe(&mut watcher, 1, "will/#").await;
+
+    let mut first = connect_with(addr, will_connect("same", "will/same")).await;
+    let _second = connect(addr, "same").await;
+    match next_packet(&mut first).await {
+        Packet::Disconnect(d) => assert_eq!(d.reason_code, ReasonCode::SessionTakenOver),
+        other => panic!("expected DISCONNECT 0x8E, got {other:?}"),
+    }
+    let p = next_publish(&mut watcher).await;
+    assert_eq!(p.topic.unwrap().as_str(), "will/same");
+}
+
+/// P1: topic length / level limits over TCP (docs/01 §6: 1 KiB, 16 levels).
+#[tokio::test]
+async fn topic_limits_over_tcp() {
+    let addr = start(BrokerConfig::default()).await;
+    let mut client = connect(addr, "limits").await;
+    let deep = vec!["a"; 17].join("/");
+    assert_eq!(
+        subscribe(&mut client, 1, &deep).await,
+        [ReasonCode::TopicFilterInvalid]
+    );
+    assert_eq!(
+        subscribe(&mut client, 2, "ok/#").await,
+        [ReasonCode::Success]
+    );
+    publish(&mut client, &deep, b"x", false).await;
+    match next_packet(&mut client).await {
+        Packet::Disconnect(d) => assert_eq!(d.reason_code, ReasonCode::TopicNameInvalid),
+        other => panic!("expected DISCONNECT 0x90, got {other:?}"),
+    }
+}
+
+/// E4 over TCP: a subscriber that never reads can't block a healthy one or
+/// make the queued bytes grow past the broker-wide budget. Uses its own small
+/// accept loop to reach the router's stats.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e4_slow_subscriber_is_bounded_and_does_not_block_others() {
+    use kestrel_core::{OutboxLimits, RouterConfig, spawn_router};
+    use kestrel_mqtt::{ConnectionConfig, ReadBudget, handle_connection};
+
+    const BUDGET: usize = 2 * 1024 * 1024;
+    const N: usize = 3000;
+    const PAYLOAD: usize = 8 * 1024; // 24 MB in total: far more than any buffer
+
+    let (router, _task) = spawn_router(RouterConfig {
+        outbox: OutboxLimits {
+            max_messages: 100,
+            max_bytes: 1024 * 1024,
+        },
+        outbox_budget_bytes: BUDGET,
+        ..RouterConfig::default()
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let config = Arc::new(ConnectionConfig {
+        write_timeout: Duration::from_secs(2),
+        ..ConnectionConfig::default()
+    });
+    let accept_router = router.clone();
+    tokio::spawn(async move {
+        let budget = ReadBudget::new(32 * 1024 * 1024);
+        while let Ok((stream, _)) = listener.accept().await {
+            let (config, budget, router) =
+                (Arc::clone(&config), budget.clone(), accept_router.clone());
+            tokio::spawn(handle_connection(stream, config, budget, router));
+        }
+    });
+
+    // The slow subscriber: subscribes, then never reads again.
+    let mut slow = connect(addr, "slow").await;
+    subscribe(&mut slow, 1, "flood/#").await;
+    let mut healthy = connect(addr, "healthy").await;
+    subscribe(&mut healthy, 1, "flood/#").await;
+
+    let reader = tokio::spawn(async move {
+        let mut received = 0usize;
+        while let Ok(Some(Ok(packet))) =
+            tokio::time::timeout(Duration::from_secs(3), healthy.next()).await
+        {
+            if matches!(packet, Packet::Publish(_)) {
+                received += 1;
+            }
+        }
+        received
+    });
+
+    let mut publisher = connect(addr, "pub").await;
+    let mut max_queued = 0;
+    for i in 0..N {
+        publish(&mut publisher, "flood/x", &[b'p'; PAYLOAD], false).await;
+        if i % 100 == 0 {
+            max_queued = max_queued.max(router.stats().queued_bytes());
+        }
+    }
+    let received = reader.await.expect("reader task");
+
+    assert!(
+        max_queued <= BUDGET,
+        "queued {max_queued} > budget {BUDGET}"
+    );
+    assert!(
+        router.stats().dropped_deliveries() > 0,
+        "the slow subscriber's deliveries were dropped, not queued"
+    );
+    assert!(
+        received >= N / 2,
+        "the healthy subscriber kept receiving ({received} of {N})"
+    );
+    drop(slow);
 }

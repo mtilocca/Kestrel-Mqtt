@@ -369,9 +369,9 @@ async fn oversize_and_malformed_packets_disconnect() {
     expect_disconnect(&mut client, ReasonCode::MalformedPacket).await;
 }
 
-/// Real client flows, answered from the router's replies. (The skeleton
-/// router grants QoS 0 and refuses `$share/`; actual delivery is tested in
-/// kestrel-broker's TCP tests once the real router is merged.)
+/// Real client flows, answered from the router's replies: the router grants
+/// QoS 0 and refuses `$share/` (Phase 3). Delivery between clients is tested
+/// in kestrel-broker's TCP tests.
 #[tokio::test(start_paused = true)]
 async fn client_flows_go_through_the_router() {
     let (mut client, _task) = start(ConnectionConfig::default());
@@ -455,7 +455,7 @@ async fn client_flows_go_through_the_router() {
         Packet::PubComp(PublishAck::new(pid(3)))
     );
 
-    // UNSUBSCRIBE: the skeleton router reports "didn't exist" for everything.
+    // UNSUBSCRIBE of the filter subscribed above: it existed, so Success.
     send(
         &mut client,
         Packet::Unsubscribe(kestrel_codec::Unsubscribe {
@@ -469,7 +469,7 @@ async fn client_flows_go_through_the_router() {
         panic!("not UNSUBACK")
     };
     assert_eq!(unsuback.packet_id, pid(4));
-    assert_eq!(unsuback.reason_codes.len(), 1);
+    assert_eq!(unsuback.reason_codes, [ReasonCode::Success]);
 }
 
 /// E5: a second CONNECT with the same client id takes the session over; the

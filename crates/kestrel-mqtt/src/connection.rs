@@ -558,7 +558,18 @@ where
         }
         shrink_read_buffer(framed);
 
-        if let Err(closed) = act(framed, session.handle(packet), link, config).await {
+        // A large PUBLISH keeps its share of the large-packet budget until
+        // the router has taken the message; anything else gives it back now
+        // (ADR-029).
+        let held = framed.codec_mut().take_completed_reservation();
+        let action = session.handle(packet);
+        let held = if matches!(action, Action::Publish { .. }) {
+            held
+        } else {
+            drop(held);
+            None
+        };
+        if let Err(closed) = act(framed, action, link, config, held).await {
             return closed;
         }
     }
@@ -570,6 +581,7 @@ async fn act<S>(
     action: Action,
     link: &RouterLink<'_>,
     config: &ConnectionConfig,
+    held: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Result<(), Closed>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -607,9 +619,15 @@ where
             Err(_closed) => Err(router_gone(framed, config).await),
         },
         Action::Publish { message, ack } => {
-            // Waits only if the router's command channel is full: that's
-            // back-pressure on a fast publisher, by design.
-            if link.router.publish(message).await.is_err() {
+            // Waits while the router is behind (its in-flight byte budget or
+            // command channel is full): back-pressure on a fast publisher, by
+            // design. Meanwhile `held` keeps a large message counted in the
+            // large-packet budget, so many waiting publishers can't each hold
+            // 256 KiB uncounted (ADR-029). Once the router has the message,
+            // its own in-flight budget counts it, and `held` is released.
+            let queued = link.router.publish(message).await;
+            drop(held);
+            if queued.is_err() {
                 return Err(router_gone(framed, config).await);
             }
             match ack {
@@ -670,9 +688,19 @@ where
 /// A PUBLISH bigger than the client's Maximum Packet Size must not be sent
 /// [MQTT-3.1.2-25]; the spec lets the server discard it as if it had been
 /// sent, so the connection carries on (unlike a too-big *reply*, which ends
-/// it). A client that doesn't read makes the send hit `write_timeout`, which
-/// ends the connection: a slow subscriber costs at most that wait, and its
-/// bounded outbox fills up meanwhile, so the router drops instead of queuing.
+/// it).
+///
+/// **Memory while writing.** Once taken from the outbox, a delivery is no
+/// longer counted there, but its encoded PUBLISH sits in this connection's
+/// write buffer until the client has read it. For a client that stops
+/// reading that's up to `write_timeout` (then the connection ends); for one
+/// that reads a trickle, much longer. With 1,000 such clients and 256 KiB
+/// messages that would be 256 MB nobody counts. So a large delivery (over
+/// `small_packet_limit`) reserves its size from the shared **write** budget
+/// (`ConnectionConfig::write_budget`) for the duration of the write
+/// (ADR-029). It's a separate pool from the inbound large-packet budget, so
+/// slow subscribers can't get publishers refused. If the budget is full, the
+/// QoS 0 delivery is discarded: the same rule as a full outbox.
 async fn deliver<S>(
     framed: &mut Framed<S, MqttCodec>,
     delivery: Delivery,
@@ -681,6 +709,18 @@ async fn deliver<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let size = delivery.message.size();
+    let _writing = if size > framed.codec().small_packet_limit()
+        && let Some(budget) = &config.write_budget
+    {
+        let Some(permit) = budget.try_reserve(size) else {
+            debug!(size, "write budget full: delivery discarded");
+            return Ok(());
+        };
+        Some(permit) // released when this function returns, after the write
+    } else {
+        None
+    };
     match send(framed, session::publish_for(delivery), config).await {
         Ok(()) => Ok(()),
         Err(Closed::Write(WriteError::TooLargeForPeer { size, max })) => {

@@ -55,10 +55,15 @@ pub struct RouterConfig {
     /// Upper bound for Will Delay Interval, in seconds (docs/01 §6:
     /// session expiry max 1 day).
     pub max_will_delay_secs: u32,
-    /// Bytes of stored subscriptions across all clients (estimated per
-    /// subscription: filter bytes, tree nodes, bookkeeping; ADR-028). Past it,
-    /// SUBACK `0x97` Quota exceeded. 16 MiB holds ~50,000 typical filters
-    /// (`site/+/sensor/temp`) or ~4,000 of the largest allowed ones.
+    /// Bytes of stored subscriptions across all clients (estimated: per
+    /// subscription bookkeeping and filter bytes, plus the tree's nodes;
+    /// ADR-028). Past it, SUBACK `0x97` Quota exceeded. A typical
+    /// subscription unique to its client (e.g. a ~50-byte, 6-level filter)
+    /// is charged ~400 bytes, tree nodes included, so docs/01 §6's 1,000
+    /// clients × 100 filters (100 k subscriptions) need ~40 MB: 48 MiB covers
+    /// that with ~25% headroom. 1,000 clients × 100 maximum-size (1 KiB,
+    /// 16-level) filters are refused past it. (32 MiB, the first default,
+    /// refused 15% of that normal load: Phase 3 re-review N2.)
     pub max_subscription_bytes: usize,
     /// Bytes of PUBLISH messages handed to the router but not processed yet
     /// (in the command channel, ADR-029). A publisher waits for room, so a
@@ -80,7 +85,7 @@ impl Default for RouterConfig {
             outbox_budget_bytes: 32 * 1024 * 1024,
             max_pending_wills: 1000,
             max_will_delay_secs: 86_400,
-            max_subscription_bytes: 16 * 1024 * 1024,
+            max_subscription_bytes: 48 * 1024 * 1024,
             max_in_flight_publish_bytes: 8 * 1024 * 1024,
             max_retained_scan: 20_000,
         }
