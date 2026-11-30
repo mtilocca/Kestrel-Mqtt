@@ -7,7 +7,7 @@ version = "0.0.0"
 edition = "2024"
 license = "Apache-2.0 OR MIT"
 rust-version = "1.85"
-repository = "https://github.com/OWNER/kestrel" # TODO: set real URL
+repository = "https://github.com/mtilocca/kestrel-mqtt"
 authors = ["Kestrel contributors"]
 
 # Shared dependency versions. Crates opt in with `name.workspace = true`.
@@ -33,6 +33,15 @@ tokio-util = { version = "0.7.20", default-features = false }
 futures-util = { version = "0.3.34", default-features = false }
 tracing = { version = "0.1.44", default-features = false }
 tracing-subscriber = { version = "0.3.23", default-features = false }
+kestrel-broker = { path = "crates/kestrel-broker", version = "0.0.0" }
+kestrel-client = { path = "crates/kestrel-client", version = "0.0.0", default-features = false }
+# Phase 5: the `kestrel` binary (docs/13-phase-5-plan.md). Binary-only crates:
+# clap for arguments, anyhow for errors in `main`, serde + toml for the config.
+clap = { version = "4.6.10", default-features = false }
+clap_complete = { version = "4.6.12", default-features = false }
+anyhow = { version = "1.0.105", default-features = false }
+serde = { version = "1.0.229", default-features = false }
+toml = { version = "1.2.3", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

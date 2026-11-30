@@ -47,7 +47,7 @@ pub struct RouterConfig {
     pub max_subscriptions_per_client: usize,
     /// Retained messages, at most (docs/01 §6: 10,000).
     pub max_retained_messages: usize,
-    /// Total bytes of retained messages (docs/01 §6: 32 MiB).
+    /// Total bytes of retained messages (default 8 MiB, ADR-054).
     pub max_retained_bytes: usize,
     /// Bytes of queued deliveries across *all* outboxes (ADR-021). Each
     /// message counts once however many outboxes hold it.
@@ -63,10 +63,11 @@ pub struct RouterConfig {
     /// ADR-028). Past it, SUBACK `0x97` Quota exceeded. A typical
     /// subscription unique to its client (e.g. a ~50-byte, 6-level filter)
     /// is charged ~400 bytes, tree nodes included, so docs/01 §6's 1,000
-    /// clients × 100 filters (100 k subscriptions) need ~40 MB: 48 MiB covers
-    /// that with ~25% headroom. 1,000 clients × 100 maximum-size (1 KiB,
-    /// 16-level) filters are refused past it. (32 MiB, the first default,
-    /// refused 15% of that normal load: Phase 3 re-review N2.)
+    /// clients × 100 filters (100 k subscriptions) need ~38 MiB: the default
+    /// 44 MiB covers that with ~15% headroom (ADR-054; it was 48 MiB).
+    /// 1,000 clients × 100 maximum-size (1 KiB, 16-level) filters are
+    /// refused past it. (32 MiB, the first default, refused 15% of that
+    /// normal load: Phase 3 re-review N2.)
     pub max_subscription_bytes: usize,
     /// Bytes of PUBLISH messages handed to the router but not processed yet
     /// (in the command channel, ADR-029). A publisher waits for room, so a
@@ -99,17 +100,18 @@ impl Default for RouterConfig {
             outbox: OutboxLimits::default(),
             max_subscriptions_per_client: 100,
             max_retained_messages: 10_000,
-            max_retained_bytes: 32 * 1024 * 1024,
-            outbox_budget_bytes: 32 * 1024 * 1024,
-            max_pending_wills: 1000,
+            // ADR-054: budgets sized so the defaults add up to ~183 MiB.
+            max_retained_bytes: 8 * 1024 * 1024,
+            outbox_budget_bytes: 12 * 1024 * 1024,
+            max_pending_wills: 256,
             max_will_delay_secs: 86_400,
-            max_subscription_bytes: 48 * 1024 * 1024,
+            max_subscription_bytes: 44 * 1024 * 1024,
             max_in_flight_publish_bytes: 8 * 1024 * 1024,
             max_retained_scan: 20_000,
             max_session_expiry_secs: 86_400,
             max_persistent_sessions: 2_000,
             session_queue: OutboxLimits::default(),
-            session_queue_budget_bytes: 32 * 1024 * 1024,
+            session_queue_budget_bytes: 12 * 1024 * 1024,
         }
     }
 }

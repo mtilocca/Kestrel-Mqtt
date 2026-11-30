@@ -145,7 +145,7 @@ you natural practice with traits, generics and `dyn Trait`.
 | Topic length | 1 KiB | yes |
 | Topic levels | 16 | yes |
 | Subscriptions per client | 100 | yes |
-| Retained messages total | 10,000 / 32 MiB | yes |
+| Retained messages total | 10,000 / 8 MiB (ADR-054) | yes |
 | Session expiry max | 1 day | yes |
 | CONNECT timeout after TCP accept | 10 s | yes |
 

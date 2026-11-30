@@ -40,10 +40,61 @@ jobs:
         with:
           targets: thumbv7em-none-eabihf
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build -p kestrel-codec -p kestrel-topic --target thumbv7em-none-eabihf
+      - run: cargo build -p kestrel-codec -p kestrel-topic -p kestrel-client --target thumbv7em-none-eabihf
 
   deny:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
+
+  # Release artifacts: built on every push and PR so packaging can't rot,
+  # but never published before 0.1.0 (ADR-045, ADR-053). The binary is kept
+  # 7 days as a workflow artifact for testing; the image is not pushed.
+  package:
+    runs-on: ubuntu-latest
+    env:
+      TARGET: x86_64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - name: Install the musl linker wrapper
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+      - name: Build the static musl binary
+        run: |
+          KESTREL_GIT_HASH="${GITHUB_SHA::12}" \
+            cargo build --release --locked -p kestrel-cli --target "$TARGET"
+          BIN="target/$TARGET/release/kestrel"
+          file "$BIN"
+          # A static binary has no dynamic loader: `ldd` must say so.
+          if ldd "$BIN" 2>/dev/null | grep -q '=>'; then echo "not static"; exit 1; fi
+          ls -l "$BIN"
+          "$BIN" broker version
+          "$BIN" broker check-config --config dist/kestrel.toml > /dev/null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kestrel-x86_64-linux-musl
+          path: target/x86_64-unknown-linux-musl/release/kestrel
+          retention-days: 7
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the Docker image (not pushed)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: dist/Dockerfile
+          push: false
+          load: true
+          tags: kestrel:ci
+          build-args: KESTREL_GIT_HASH=${{ github.sha }}
+      - name: Smoke-test the image (health check + graceful stop)
+        run: |
+          docker run -d --name kestrel -p 127.0.0.1:1884:1884 kestrel:ci
+          BIN="target/$TARGET/release/kestrel"
+          for _ in $(seq 1 20); do "$BIN" health -q -a 127.0.0.1:1884 && break; sleep 1; done
+          "$BIN" health -a 127.0.0.1:1884
+          docker stop kestrel
+          docker logs kestrel
+          test "$(docker inspect -f '{{.State.ExitCode}}' kestrel)" = 0
