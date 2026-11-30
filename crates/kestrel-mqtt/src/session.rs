@@ -286,6 +286,7 @@ pub(crate) fn message_from_publish(
             user_properties: props.user_properties,
         },
         origin: Some(origin.clone()),
+        published_at: tokio::time::Instant::now(),
     }
 }
 
@@ -317,6 +318,7 @@ pub(crate) fn will_from_connect(
                 user_properties: props.user_properties,
             },
             origin: Some(origin.clone()),
+            published_at: tokio::time::Instant::now(),
         },
     }
 }

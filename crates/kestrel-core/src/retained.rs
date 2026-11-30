@@ -343,6 +343,7 @@ mod tests {
             retain: true,
             properties: MessageProperties::default(),
             origin: None,
+            published_at: tokio::time::Instant::now(),
         })
     }
 

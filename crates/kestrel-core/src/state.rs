@@ -543,6 +543,7 @@ mod tests {
             retain: false,
             properties: MessageProperties::default(),
             origin: origin.map(ClientId::from),
+            published_at: tokio::time::Instant::now(),
         }
     }
 
