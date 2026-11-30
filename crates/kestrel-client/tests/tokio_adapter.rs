@@ -212,13 +212,21 @@ async fn everything_before_a_server_disconnect_is_delivered() {
             Packet::Connect(_)
         ));
         let mut out = bytes::BytesMut::new();
-        encode(&Packet::ConnAck(Box::new(ConnAck::new(ReasonCode::Success))), &mut out).unwrap();
+        encode(
+            &Packet::ConnAck(Box::new(ConnAck::new(ReasonCode::Success))),
+            &mut out,
+        )
+        .unwrap();
         socket.write_all(&out).await.unwrap();
         let Packet::Publish(publish) = read_packet(&mut socket, &mut buf).await else {
             panic!("expected PUBLISH")
         };
         let mut out = bytes::BytesMut::new();
-        encode(&Packet::PubAck(PublishAck::new(publish.packet_id.unwrap())), &mut out).unwrap();
+        encode(
+            &Packet::PubAck(PublishAck::new(publish.packet_id.unwrap())),
+            &mut out,
+        )
+        .unwrap();
         for payload in [&b"one"[..], b"two", b"three"] {
             let message = Publish {
                 dup: false,
@@ -255,7 +263,9 @@ async fn everything_before_a_server_disconnect_is_delivered() {
         assert_eq!(next(&mut messages).await.payload, want);
     }
     assert_eq!(
-        timeout(Duration::from_secs(5), client.closed()).await.unwrap(),
+        timeout(Duration::from_secs(5), client.closed())
+            .await
+            .unwrap(),
         Err(kestrel_client::ClientError::ServerDisconnected(
             ReasonCode::ServerShuttingDown
         ))

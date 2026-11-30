@@ -155,6 +155,7 @@ pub async fn serve_until(
     // as this loop does. (If it ever stops, connections get DISCONNECT 0x8B.)
     let (router, _router_task) = spawn_router(config.router);
     let mut accept_errors = AcceptBackoff::default();
+    let mut ip_refusals = RefusalLog::default();
 
     loop {
         // `select!` between the next connection and the shutdown signal.
@@ -184,7 +185,13 @@ pub async fn serve_until(
         };
 
         let Some(ip_slot) = per_ip.try_acquire(peer.ip()) else {
-            warn!(%peer, limit = config.max_connections_per_ip, "per-IP connection limit reached, closing");
+            // One host retrying in a loop must not flood the log: one WARN
+            // per IP per minute, the rest at debug.
+            if ip_refusals.should_warn(peer.ip(), tokio::time::Instant::now()) {
+                warn!(%peer, limit = config.max_connections_per_ip, "per-IP connection limit reached, closing (repeats for this IP in the next minute are logged at debug)");
+            } else {
+                debug!(%peer, limit = config.max_connections_per_ip, "per-IP connection limit reached, closing");
+            }
             drop(stream);
             continue;
         };
@@ -236,6 +243,36 @@ pub async fn serve_until(
         );
     }
     done
+}
+
+/// When each IP last got a "per-IP limit" WARN, so it gets at most one a
+/// minute. Bounded: at most `MAX` addresses remembered; old entries are
+/// pruned first, and when it's still full, refusals just go to debug.
+#[derive(Debug, Default)]
+struct RefusalLog {
+    last: HashMap<IpAddr, tokio::time::Instant>,
+}
+
+impl RefusalLog {
+    const EVERY: Duration = Duration::from_secs(60);
+    const MAX: usize = 1024;
+
+    fn should_warn(&mut self, ip: IpAddr, now: tokio::time::Instant) -> bool {
+        if let Some(at) = self.last.get(&ip)
+            && now.duration_since(*at) < Self::EVERY
+        {
+            return false;
+        }
+        if self.last.len() >= Self::MAX && !self.last.contains_key(&ip) {
+            self.last
+                .retain(|_, at| now.duration_since(*at) < Self::EVERY);
+            if self.last.len() >= Self::MAX {
+                return false;
+            }
+        }
+        self.last.insert(ip, now);
+        true
+    }
 }
 
 /// Connection counts per IP address, for `max_connections_per_ip`.
@@ -347,6 +384,29 @@ impl AcceptBackoff {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn per_ip_refusals_warn_once_a_minute_per_ip() {
+        let mut log = RefusalLog::default();
+        let t0 = tokio::time::Instant::now();
+        let a: IpAddr = [10, 0, 0, 1].into();
+        let b: IpAddr = [10, 0, 0, 2].into();
+        assert!(log.should_warn(a, t0));
+        assert!(!log.should_warn(a, t0 + Duration::from_secs(59)));
+        assert!(log.should_warn(b, t0 + Duration::from_secs(1)), "per IP");
+        assert!(log.should_warn(a, t0 + Duration::from_secs(60)));
+        // Bounded: a flood of distinct IPs fills it, then goes to debug.
+        let mut log = RefusalLog::default();
+        for n in 0..RefusalLog::MAX {
+            let ip: IpAddr = std::net::Ipv6Addr::from(u128::try_from(n).unwrap()).into();
+            assert!(log.should_warn(ip, t0));
+        }
+        assert!(!log.should_warn(a, t0 + Duration::from_secs(1)));
+        assert_eq!(log.last.len(), RefusalLog::MAX);
+        // Once old entries expire, they make room.
+        assert!(log.should_warn(a, t0 + Duration::from_secs(61)));
+        assert_eq!(log.last.len(), 1);
+    }
 
     #[test]
     fn ip_slots_count_and_release() {

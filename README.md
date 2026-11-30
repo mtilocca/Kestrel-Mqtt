@@ -1,6 +1,26 @@
-# Kestrel
+<!-- markdownlint-disable MD033 MD041 -->
+<p align="center">
+  <img src="docs/assets/kestrel-logo.svg" alt="Kestrel logo" width="200">
+</p>
 
-**A lightweight, secure-by-default MQTT 5 broker for embedded Linux, written in safe Rust.**
+<h1 align="center">Kestrel</h1>
+
+<p align="center">
+  <a href="https://github.com/mtilocca/kestrel-mqtt/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/mtilocca/kestrel-mqtt/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="#license"><img alt="license: Apache-2.0 OR MIT" src="https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-blue"></a>
+  <img alt="rust 1.85+ (edition 2024)" src="https://img.shields.io/badge/rust-1.85%2B%20%C2%B7%20edition%202024-orange?logo=rust">
+  <img alt="MQTT 5.0" src="https://img.shields.io/badge/MQTT-5.0-660066?logo=mqtt">
+  <img alt="unsafe forbidden" src="https://img.shields.io/badge/unsafe-forbidden-success">
+  <br>
+  <img alt="no_std client and codec" src="https://img.shields.io/badge/no__std-client%20%2B%20codec-purple">
+  <img alt="targets" src="https://img.shields.io/badge/targets-x86__64%20%C2%B7%20aarch64%20%C2%B7%20armv7-informational">
+  <img alt="binary about 1.5 MB" src="https://img.shields.io/badge/binary-~1.5%20MB-brightgreen">
+  <img alt="status: pre-release" src="https://img.shields.io/badge/status-pre--release-yellow">
+</p>
+
+<p align="center">
+  <b>A lightweight, secure-by-default MQTT 5 broker for embedded Linux, written in safe Rust.</b>
+</p>
 
 Kestrel is built for gateways and edge devices with 256–512 MB of RAM
 (armv7, aarch64): one small binary, every queue and buffer memory-bounded,
@@ -159,7 +179,7 @@ Some defaults, all configurable:
 | Topic length / levels | 1 KiB / 16 |
 | Subscriptions per client | 100 |
 | Persistent sessions | 2,000, expiring after at most 1 day |
-| Retained messages | 10,000 or 32 MiB |
+| Retained messages | 10,000 or 8 MiB |
 
 At startup Kestrel logs the total of its memory budgets, so you can check
 it against the device's RAM.

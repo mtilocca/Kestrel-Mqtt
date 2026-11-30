@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Kestrel logo">
+  <title>Kestrel</title>
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1f3b5c"/>
+      <stop offset="1" stop-color="#0c1726"/>
+    </linearGradient>
+    <linearGradient id="rufous" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#e0803e"/>
+      <stop offset="1" stop-color="#b4521f"/>
+    </linearGradient>
+  </defs>
+
+  <!-- badge -->
+  <circle cx="256" cy="256" r="240" fill="url(#sky)"/>
+  <circle cx="256" cy="256" r="226" fill="none" stroke="#e0803e" stroke-opacity="0.35" stroke-width="3"/>
+
+  <!-- broadcast arcs under the bird: publish/subscribe fan-out -->
+  <g fill="none" stroke="#f2a65a" stroke-linecap="round" stroke-width="10">
+    <path d="M226 398 A42 42 0 0 0 286 398" stroke-opacity="0.9"/>
+    <path d="M204 414 A72 72 0 0 0 308 414" stroke-opacity="0.6"/>
+    <path d="M182 430 A102 102 0 0 0 330 430" stroke-opacity="0.3"/>
+  </g>
+
+  <!-- hovering kestrel, front view: wings raised, tail fanned -->
+  <g stroke-linejoin="round">
+    <!-- tail -->
+    <path d="M240 288 L212 362 L256 376 L300 362 L272 288 Z" fill="url(#rufous)"/>
+    <path d="M212 362 L256 376 L300 362 L296 350 L256 362 L216 350 Z" fill="#1d1410"/>
+    <!-- left wing: coverts (rufous) + primaries (dark) -->
+    <path d="M244 214 L150 176 L80 142 L96 186 L150 214 L238 250 Z" fill="url(#rufous)"/>
+    <path d="M80 142 L150 176 L118 196 L96 186 Z" fill="#1d1410"/>
+    <path d="M150 214 L238 250 L230 262 L158 236 Z" fill="#8f3f16"/>
+    <!-- right wing -->
+    <path d="M268 214 L362 176 L432 142 L416 186 L362 214 L274 250 Z" fill="url(#rufous)"/>
+    <path d="M432 142 L362 176 L394 196 L416 186 Z" fill="#1d1410"/>
+    <path d="M362 214 L274 250 L282 262 L354 236 Z" fill="#8f3f16"/>
+    <!-- body -->
+    <path d="M256 168 L286 214 L278 290 L256 306 L234 290 L226 214 Z" fill="#f3d9b8"/>
+    <!-- chest spots -->
+    <g fill="#8f3f16">
+      <circle cx="246" cy="236" r="4"/><circle cx="266" cy="236" r="4"/>
+      <circle cx="256" cy="256" r="4"/><circle cx="244" cy="270" r="3.5"/><circle cx="268" cy="270" r="3.5"/>
+    </g>
+    <!-- head: slate-blue cap, pale face, dark 'moustache' marks -->
+    <path d="M256 128 L284 146 L282 178 L256 196 L230 178 L228 146 Z" fill="#f3d9b8"/>
+    <path d="M256 128 L284 146 L280 158 L232 158 L228 146 Z" fill="#7d97b8"/>
+    <path d="M238 166 L244 186 L236 182 Z M274 166 L268 186 L276 182 Z" fill="#1d1410"/>
+    <circle cx="244" cy="166" r="4.5" fill="#1d1410"/><circle cx="268" cy="166" r="4.5" fill="#1d1410"/>
+    <path d="M251 176 L261 176 L256 186 Z" fill="#e8b03a"/>
+  </g>
+</svg>

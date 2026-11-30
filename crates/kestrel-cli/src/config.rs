@@ -1041,6 +1041,10 @@ pub const ENV_VARS: &[(&str, &str)] = &[
         "runtime.worker_threads (0 = one per core)",
     ),
     ("KESTREL_MAX_CONNECTIONS", "limits.max_connections"),
+    (
+        "KESTREL_MAX_CONNECTIONS_PER_IP",
+        "limits.max_connections_per_ip (e.g. behind Docker port publishing)",
+    ),
 ];
 
 /// Applies `KESTREL_*` overrides, reading variables through `get` (so tests
@@ -1091,6 +1095,21 @@ pub fn apply_env(
             })?;
         settings.broker.max_connections = n;
         settings.broker.max_connections_per_ip = settings.broker.max_connections_per_ip.min(n);
+    }
+    if let Some(v) = get("KESTREL_MAX_CONNECTIONS_PER_IP") {
+        let max = settings.broker.max_connections;
+        let n: usize = v
+            .trim()
+            .parse()
+            .ok()
+            .filter(|n| (1..=max).contains(n))
+            .ok_or_else(|| {
+                err(
+                    "KESTREL_MAX_CONNECTIONS_PER_IP",
+                    format!("{v:?} must be 1..={max} (limits.max_connections)"),
+                )
+            })?;
+        settings.broker.max_connections_per_ip = n;
     }
     Ok(())
 }
@@ -1447,6 +1466,21 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(err.source, "env KESTREL_WORKER_THREADS");
+
+        // Per-IP: set on its own, and never above max_connections.
+        let mut s = Settings::default();
+        apply_env(&mut s, &|n| {
+            (n == "KESTREL_MAX_CONNECTIONS_PER_IP").then(|| "1000".to_owned())
+        })
+        .unwrap();
+        assert_eq!(s.broker.max_connections_per_ip, 1000);
+        let err = apply_env(&mut s, &|n| match n {
+            "KESTREL_MAX_CONNECTIONS" => Some("10".to_owned()),
+            "KESTREL_MAX_CONNECTIONS_PER_IP" => Some("11".to_owned()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert_eq!(err.source, "env KESTREL_MAX_CONNECTIONS_PER_IP");
     }
 
     #[test]
