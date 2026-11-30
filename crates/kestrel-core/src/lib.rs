@@ -26,6 +26,8 @@
 //!
 //! * `state` holds `RouterState`: every routing rule as synchronous code,
 //!   tested without tasks or sockets;
+//! * [`session`] is the session store (ADR-031): subscriptions, QoS 1/2
+//!   state and queued messages of each client id, behind a trait;
 //! * [`retained`] is the retained-message store, behind a trait (Phase 9 adds
 //!   a disk-backed one);
 //! * [`outbox`] has the bounded queues and the broker-wide byte budget
@@ -40,6 +42,7 @@
 pub mod outbox;
 pub mod retained;
 pub mod router;
+pub mod session;
 mod state;
 pub mod stats;
 pub mod types;
@@ -47,6 +50,7 @@ pub mod types;
 pub use outbox::{Full, OutboxLimits, OutboxReceiver};
 pub use retained::{MemoryRetainedStore, RetainOutcome, RetainedStore};
 pub use router::{RouterClosed, RouterConfig, RouterHandle, spawn_router};
+pub use session::{MemorySessionStore, SessionStore, StoredSession};
 pub use stats::RouterStats;
 pub use types::{
     ClientId, Connected, ConnectionId, ConnectionState, Delivery, DisconnectReason, Inflight,

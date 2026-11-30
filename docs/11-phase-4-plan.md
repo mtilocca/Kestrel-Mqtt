@@ -72,6 +72,18 @@ starting, and remove worktrees as soon as they're merged.
 | N6 | The retained walk cap (20,000 nodes) can miss matching retained messages for sparse wildcards over large stores; ADR-030 should say so | document now-ish; revisit with Phase 7 benchmarks |
 | P8 | Message Expiry not decremented while queued; retained messages never expire | Phase 4 (in scope above) |
 
+### Phase 4 audit: minor items (not fixed in the fix round)
+
+Critical/major findings C1–C10 were fixed (ADR-039 – ADR-044). Left for later:
+
+| Item | What | When |
+| --- | --- | --- |
+| $SYS publish | Clients may publish (and retain) under `$SYS/...`; no `$SYS` tree exists yet | Phase 6 ACLs (ADR-044) / Phase 7 `$SYS` |
+| Window clamp | A resumed session whose client lowered Receive Maximum re-sends more than the new window (spec-legal re-send, but over the limit until acked) | revisit with Phase 7 |
+| Late takeover | After `TAKEOVER_WAIT` (5 s) the old connection's state is re-delivered as new (possible QoS 2 duplicate) | only if measured in practice |
+| Allocator | macOS footprint keeps the peak after budgets are released (116 MB after 50 × 32 × 200 KB, unchanged once sessions are discarded) | Phase 7 memory benchmarks (allocator choice) |
+| Stale-publish stats | Dropped stale PUBLISHes are counted in the general drop counter only | with `$SYS` counters |
+
 ## 6. Risks
 
 | Risk | Mitigation |

@@ -33,6 +33,7 @@
 //! to collide.
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use crate::{TopicFilter, TopicName};
@@ -46,29 +47,29 @@ enum Step<'a> {
 
 /// One node: the filters that pass through this level.
 #[derive(Debug)]
-struct Node<V> {
+struct Node<K, V> {
     /// Literal next levels, e.g. `"tennis"`, sorted by level so lookups can
     /// binary-search. `Box<str>`: the level's bytes, without the spare
     /// capacity a `String` may carry.
-    children: Vec<(Box<str>, Node<V>)>,
+    children: Vec<(Box<str>, Node<K, V>)>,
     /// The `+` next level. `Box`: a node can't contain itself directly (its
     /// size would be infinite), so the child lives on the heap.
-    plus: Option<Box<Node<V>>>,
+    plus: Option<Box<Node<K, V>>>,
     /// Values of filters ending in `#` right after this node.
-    hash: Vec<V>,
+    hash: Values<K, V>,
     /// Values of filters ending exactly at this node.
-    values: Vec<V>,
+    values: Values<K, V>,
 }
 
 // Written by hand: `#[derive(Default)]` would require `V: Default`, which a
 // stored value doesn't need.
-impl<V> Default for Node<V> {
+impl<K, V> Default for Node<K, V> {
     fn default() -> Self {
         Self {
             children: Vec::new(),
             plus: None,
-            hash: Vec::new(),
-            values: Vec::new(),
+            hash: Values::default(),
+            values: Values::default(),
         }
     }
 }
@@ -78,9 +79,9 @@ impl<V> Default for Node<V> {
 // filter would overflow the stack (and abort the broker) just by being
 // unsubscribed. So we free the children ourselves, with an explicit stack:
 // each node is emptied before it is dropped, so its own drop does nothing deep.
-impl<V> Drop for Node<V> {
+impl<K, V> Drop for Node<K, V> {
     fn drop(&mut self) {
-        let mut stack: Vec<Node<V>> = Vec::new();
+        let mut stack: Vec<Node<K, V>> = Vec::new();
         take_children(self, &mut stack);
         while let Some(mut node) = stack.pop() {
             take_children(&mut node, &mut stack);
@@ -90,7 +91,7 @@ impl<V> Drop for Node<V> {
 }
 
 /// Moves `node`'s children onto `stack`, leaving `node` childless.
-fn take_children<V>(node: &mut Node<V>, stack: &mut Vec<Node<V>>) {
+fn take_children<K, V>(node: &mut Node<K, V>, stack: &mut Vec<Node<K, V>>) {
     // `mem::take` swaps in an empty map and hands us the old one.
     stack.extend(
         core::mem::take(&mut node.children)
@@ -102,7 +103,7 @@ fn take_children<V>(node: &mut Node<V>, stack: &mut Vec<Node<V>>) {
     }
 }
 
-impl<V> Node<V> {
+impl<K, V> Node<K, V> {
     /// Where `level` is (`Ok(index)`) or would go (`Err(index)`) in the
     /// sorted `children`.
     fn find(&self, level: &str) -> Result<usize, usize> {
@@ -110,19 +111,19 @@ impl<V> Node<V> {
             .binary_search_by(|(key, _)| key.as_ref().cmp(level))
     }
 
-    fn literal(&self, level: &str) -> Option<&Node<V>> {
+    fn literal(&self, level: &str) -> Option<&Node<K, V>> {
         let index = self.find(level).ok()?;
         self.children.get(index).map(|(_, node)| node)
     }
 
-    fn child(&self, step: Step<'_>) -> Option<&Node<V>> {
+    fn child(&self, step: Step<'_>) -> Option<&Node<K, V>> {
         match step {
             Step::Literal(level) => self.literal(level),
             Step::Plus => self.plus.as_deref(),
         }
     }
 
-    fn child_mut(&mut self, step: Step<'_>) -> Option<&mut Node<V>> {
+    fn child_mut(&mut self, step: Step<'_>) -> Option<&mut Node<K, V>> {
         match step {
             Step::Literal(level) => {
                 let index = self.find(level).ok()?;
@@ -133,7 +134,7 @@ impl<V> Node<V> {
     }
 
     /// The literal child `level`, created (empty) if missing.
-    fn literal_or_insert(&mut self, level: &str) -> &mut Node<V> {
+    fn literal_or_insert(&mut self, level: &str) -> &mut Node<K, V> {
         let index = match self.find(level) {
             Ok(index) => index,
             Err(index) => {
@@ -181,6 +182,98 @@ impl<V> Node<V> {
 
 /// Splits a filter into its steps and whether it ends with `#`.
 /// For shared subscriptions only the part after `$share/{group}/` is used.
+/// Up to this many values a node keeps them in a plain `Vec`; beyond it, in
+/// a `BTreeMap` (see [`Values`]).
+const SMALL_VALUES: usize = 16;
+
+/// The values stored under one filter, each with its key (e.g. the
+/// subscriber), so one can be removed without scanning the others.
+///
+/// Most filters have a handful of subscribers: a small `Vec` of
+/// `(key, value)` pairs is the cheapest and fastest for those. But a filter
+/// can have tens of thousands (900 clients × 100 shared groups on the same
+/// topic, all stored under that topic's node). Removing one from a `Vec` by
+/// scanning costs O(n), and doing that for every subscriber when they all
+/// disconnect costs O(n²) in the single router task: the Phase 4 security
+/// audit froze routing for 8.5 s that way (finding C7). So past
+/// [`SMALL_VALUES`] entries the node switches to a `BTreeMap`: insert and
+/// remove in O(log n). (`BTreeMap`, not `HashMap`: this crate is `no_std`.)
+#[derive(Debug)]
+enum Values<K, V> {
+    Small(Vec<(K, V)>),
+    Large(BTreeMap<K, V>),
+}
+
+impl<K, V> Default for Values<K, V> {
+    fn default() -> Self {
+        Self::Small(Vec::new())
+    }
+}
+
+impl<K, V> Values<K, V> {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Small(list) => list.is_empty(),
+            Self::Large(map) => map.is_empty(),
+        }
+    }
+
+    /// Calls `f` for every value (order unspecified).
+    fn for_each(&self, f: &mut impl FnMut(&V)) {
+        match self {
+            Self::Small(list) => list.iter().for_each(|(_, v)| f(v)),
+            Self::Large(map) => map.values().for_each(f),
+        }
+    }
+}
+
+impl<K: Ord, V> Values<K, V> {
+    /// Stores `value` under `key`; returns the value it replaced, if any.
+    fn insert(&mut self, key: K, value: V) -> Option<V> {
+        match self {
+            Self::Small(list) => {
+                if let Some(slot) = list.iter_mut().find(|(k, _)| *k == key) {
+                    return Some(core::mem::replace(&mut slot.1, value));
+                }
+                if list.len() < SMALL_VALUES {
+                    list.push((key, value));
+                    return None;
+                }
+                // Grow into a map: move the pairs over.
+                let mut map: BTreeMap<K, V> = core::mem::take(list).into_iter().collect();
+                map.insert(key, value);
+                *self = Self::Large(map);
+                None
+            }
+            Self::Large(map) => map.insert(key, value),
+        }
+    }
+
+    /// Removes and returns the value stored under `key`.
+    fn remove(&mut self, key: &K) -> Option<V> {
+        match self {
+            Self::Small(list) => {
+                let index = list.iter().position(|(k, _)| k == key)?;
+                // `swap_remove` is O(1); the order of values doesn't matter.
+                let (_, value) = list.swap_remove(index);
+                if list.is_empty() {
+                    list.shrink_to_fit();
+                }
+                Some(value)
+            }
+            Self::Large(map) => {
+                let value = map.remove(key)?;
+                // Shrunk well below the threshold: back to a small `Vec`,
+                // which also gives the map's nodes back.
+                if map.len() <= SMALL_VALUES / 2 {
+                    *self = Self::Small(core::mem::take(map).into_iter().collect());
+                }
+                Some(value)
+            }
+        }
+    }
+}
+
 fn steps(filter: &TopicFilter) -> (Vec<Step<'_>>, bool) {
     let mut steps: Vec<Step<'_>> = filter
         .levels()
@@ -208,9 +301,10 @@ fn steps(filter: &TopicFilter) -> (Vec<Step<'_>>, bool) {
 /// use kestrel_topic::{SubscriptionTree, TopicFilter, TopicName};
 ///
 /// let mut tree = SubscriptionTree::new();
-/// tree.insert(&TopicFilter::parse("sport/+/player1")?, "alice");
-/// tree.insert(&TopicFilter::parse("sport/#")?, "bob");
-/// tree.insert(&TopicFilter::parse("news/#")?, "carol");
+/// // key: the subscriber; value: what to deliver with (here the same).
+/// tree.insert(&TopicFilter::parse("sport/+/player1")?, "alice", "alice");
+/// tree.insert(&TopicFilter::parse("sport/#")?, "bob", "bob");
+/// tree.insert(&TopicFilter::parse("news/#")?, "carol", "carol");
 ///
 /// let mut found = Vec::new();
 /// tree.for_each_match(&TopicName::parse("sport/tennis/player1")?, |v| found.push(*v));
@@ -219,21 +313,21 @@ fn steps(filter: &TopicFilter) -> (Vec<Step<'_>>, bool) {
 /// # Ok::<(), kestrel_topic::TopicError>(())
 /// ```
 #[derive(Debug)]
-pub struct SubscriptionTree<V> {
-    root: Node<V>,
+pub struct SubscriptionTree<K, V> {
+    root: Node<K, V>,
     len: usize,
     /// Nodes below the root. Shared prefixes count once: `a/b` and `a/c`
     /// are three nodes (`a`, `b`, `c`). Lets the owner budget real memory.
     nodes: usize,
 }
 
-impl<V> Default for SubscriptionTree<V> {
+impl<K, V> Default for SubscriptionTree<K, V> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<V> SubscriptionTree<V> {
+impl<K, V> SubscriptionTree<K, V> {
     /// An empty tree.
     #[must_use]
     pub fn new() -> Self {
@@ -263,9 +357,13 @@ impl<V> SubscriptionTree<V> {
         self.len == 0
     }
 
-    /// Stores `value` under `filter`. Duplicates are allowed; the caller
-    /// decides whether a filter may hold the same subscriber twice.
-    pub fn insert(&mut self, filter: &TopicFilter, value: V) {
+    /// Stores `value` under `filter` and `key` (e.g. the subscriber). A
+    /// value already stored under the same filter and key is replaced and
+    /// returned.
+    pub fn insert(&mut self, filter: &TopicFilter, key: K, value: V) -> Option<V>
+    where
+        K: Ord,
+    {
         let (steps, ends_with_hash) = steps(filter);
         // Walk down, creating nodes as needed. Iterative: `node` is a mutable
         // reference that moves one level deeper per step.
@@ -279,22 +377,25 @@ impl<V> SubscriptionTree<V> {
                 Step::Plus => node.plus.get_or_insert_with(Box::default),
             };
         }
-        if ends_with_hash {
-            node.hash.push(value);
+        let list = if ends_with_hash {
+            &mut node.hash
         } else {
-            node.values.push(value);
+            &mut node.values
+        };
+        let replaced = list.insert(key, value);
+        if replaced.is_none() {
+            self.len = self.len.saturating_add(1);
         }
-        self.len = self.len.saturating_add(1);
+        replaced
     }
 
-    /// Removes and returns the first value stored under exactly `filter`
-    /// for which `predicate` is true. Empty branches are pruned, so the tree
-    /// doesn't keep nodes for filters nobody uses any more.
-    pub fn remove_where(
-        &mut self,
-        filter: &TopicFilter,
-        mut predicate: impl FnMut(&V) -> bool,
-    ) -> Option<V> {
+    /// Removes and returns the value stored under exactly `filter` and
+    /// `key`. Empty branches are pruned, so the tree doesn't keep nodes for
+    /// filters nobody uses any more. O(depth + log n).
+    pub fn remove(&mut self, filter: &TopicFilter, key: &K) -> Option<V>
+    where
+        K: Ord,
+    {
         let (steps, ends_with_hash) = steps(filter);
 
         // 1. Walk down to the node and take the value out.
@@ -307,15 +408,13 @@ impl<V> SubscriptionTree<V> {
         } else {
             &mut node.values
         };
-        let index = list.iter().position(&mut predicate)?;
-        // `swap_remove` is O(1); the order of values doesn't matter.
-        let removed = list.swap_remove(index);
+        let removed = list.remove(key)?;
         self.len = self.len.saturating_sub(1);
 
         // 2. Find the highest node on the path that can be deleted: every
         //    node from there down holds nothing except the path itself.
         //    Collect the path first (shared references), then decide.
-        let mut path: Vec<&Node<V>> = Vec::with_capacity(steps.len().saturating_add(1));
+        let mut path: Vec<&Node<K, V>> = Vec::with_capacity(steps.len().saturating_add(1));
         let mut walk = &self.root;
         path.push(walk);
         for &step in &steps {
@@ -377,18 +476,18 @@ impl<V> SubscriptionTree<V> {
 
         // Explicit stack of (node, number of topic levels consumed so far):
         // a depth-first walk without recursion.
-        let mut stack: Vec<(&Node<V>, usize)> = alloc::vec![(&self.root, 0)];
+        let mut stack: Vec<(&Node<K, V>, usize)> = alloc::vec![(&self.root, 0)];
         while let Some((node, depth)) = stack.pop() {
             // `$` rule: wildcards in the first level don't match `$` topics.
             let wildcards_allowed = !(depth == 0 && system);
 
             // `#` here matches this level and everything below it.
             if wildcards_allowed {
-                node.hash.iter().for_each(&mut f);
+                node.hash.for_each(&mut f);
             }
             let Some(level) = levels.get(depth) else {
                 // Topic fully consumed: filters ending here match exactly.
-                node.values.iter().for_each(&mut f);
+                node.values.for_each(&mut f);
                 continue;
             };
             let next = depth.saturating_add(1);
@@ -417,7 +516,7 @@ mod tests {
         TopicName::parse(s).unwrap()
     }
 
-    fn found(tree: &SubscriptionTree<u32>, topic: &str) -> Vec<u32> {
+    fn found(tree: &SubscriptionTree<u32, u32>, topic: &str) -> Vec<u32> {
         let mut out = Vec::new();
         tree.for_each_match(&t(topic), |v| out.push(*v));
         out.sort_unstable();
@@ -439,7 +538,7 @@ mod tests {
             "sport/tennis/+",       // 8
         ];
         for (i, filter) in (0u32..).zip(filters) {
-            tree.insert(&f(filter), i);
+            tree.insert(&f(filter), i, i);
         }
         assert_eq!(found(&tree, "sport/tennis/player1"), [0, 1, 5, 8]);
         assert_eq!(found(&tree, "sport"), [1, 5]); // `#` matches the parent
@@ -453,18 +552,18 @@ mod tests {
     #[test]
     fn remove_prunes_and_keeps_others() {
         let mut tree = SubscriptionTree::new();
-        tree.insert(&f("a/b/c"), 1);
-        tree.insert(&f("a/b/c"), 2);
-        tree.insert(&f("a/+/c"), 3);
-        tree.insert(&f("a/#"), 4);
+        tree.insert(&f("a/b/c"), 1, 1);
+        tree.insert(&f("a/b/c"), 2, 2);
+        tree.insert(&f("a/+/c"), 3, 3);
+        tree.insert(&f("a/#"), 4, 4);
 
-        assert_eq!(tree.remove_where(&f("a/b/c"), |v| *v == 2), Some(2));
-        assert_eq!(tree.remove_where(&f("a/b/c"), |v| *v == 2), None);
-        assert_eq!(tree.remove_where(&f("x/y"), |_| true), None);
+        assert_eq!(tree.remove(&f("a/b/c"), &2), Some(2));
+        assert_eq!(tree.remove(&f("a/b/c"), &2), None);
+        assert_eq!(tree.remove(&f("x/y"), &1), None);
         assert_eq!(found(&tree, "a/b/c"), [1, 3, 4]);
 
         for (filter, v) in [("a/b/c", 1), ("a/+/c", 3), ("a/#", 4)] {
-            assert_eq!(tree.remove_where(&f(filter), |x| *x == v), Some(v));
+            assert_eq!(tree.remove(&f(filter), &v), Some(v));
         }
         assert!(tree.is_empty());
         assert!(tree.root.is_empty(), "every branch was pruned");
@@ -474,30 +573,60 @@ mod tests {
     #[test]
     fn node_count_shares_prefixes() {
         let mut tree = SubscriptionTree::new();
-        tree.insert(&f("a/b"), 1);
-        tree.insert(&f("a/c"), 2);
-        tree.insert(&f("a/b"), 3); // same filter: no new node
-        tree.insert(&f("a/+/#"), 4);
+        tree.insert(&f("a/b"), 1, 1);
+        tree.insert(&f("a/c"), 2, 2);
+        tree.insert(&f("a/b"), 3, 3); // same filter: no new node
+        tree.insert(&f("a/+/#"), 4, 4);
         assert_eq!(tree.node_count(), 4, "a, b, c, +");
-        tree.remove_where(&f("a/c"), |_| true);
+        tree.remove(&f("a/c"), &2);
         assert_eq!(tree.node_count(), 3);
-        tree.remove_where(&f("a/+/#"), |_| true);
-        tree.remove_where(&f("a/b"), |_| true);
+        tree.remove(&f("a/+/#"), &4);
+        tree.remove(&f("a/b"), &1);
         assert_eq!(tree.node_count(), 2, "a/b still holds a value");
-        tree.remove_where(&f("a/b"), |_| true);
+        tree.remove(&f("a/b"), &3);
         assert_eq!(tree.node_count(), 0);
     }
 
     #[test]
     fn pruning_stops_at_shared_nodes() {
         let mut tree = SubscriptionTree::new();
-        tree.insert(&f("a/b/c/d"), 1);
-        tree.insert(&f("a/b"), 2);
-        tree.remove_where(&f("a/b/c/d"), |_| true);
+        tree.insert(&f("a/b/c/d"), 1, 1);
+        tree.insert(&f("a/b"), 2, 2);
+        tree.remove(&f("a/b/c/d"), &1);
         // `a/b` holds a value, so only `c/d` below it was removed.
         let b = tree.root.literal("a").unwrap().literal("b").unwrap();
         assert!(b.children.is_empty());
-        assert_eq!(b.values, [2]);
+        let mut values = Vec::new();
+        b.values.for_each(&mut |v| values.push(*v));
+        assert_eq!(values, [2]);
+    }
+
+    /// Many subscribers on one filter (e.g. shared groups): the node switches
+    /// to a map past `SMALL_VALUES`, back to a `Vec` when it shrinks, and
+    /// every insert/remove/match still sees exactly the right values.
+    #[test]
+    fn many_values_on_one_node() {
+        let mut tree = SubscriptionTree::new();
+        let n = 1000u32;
+        for i in 0..n {
+            assert_eq!(tree.insert(&f("a"), i, i), None);
+        }
+        assert!(matches!(
+            tree.root.literal("a").map(|node| &node.values),
+            Some(Values::Large(_))
+        ));
+        assert_eq!(tree.insert(&f("a"), 7, 70), Some(7), "same key replaces");
+        assert_eq!(tree.len(), n as usize);
+        for i in (0..n).filter(|i| i % 3 != 0) {
+            assert_eq!(tree.remove(&f("a"), &i), Some(if i == 7 { 70 } else { i }));
+        }
+        let expected: Vec<u32> = (0..n).filter(|i| i % 3 == 0).collect();
+        assert_eq!(found(&tree, "a"), expected);
+        for i in (0..n).filter(|i| i % 3 == 0) {
+            assert!(tree.remove(&f("a"), &i).is_some());
+        }
+        assert!(tree.is_empty());
+        assert_eq!(tree.node_count(), 0);
     }
 
     #[test]
@@ -505,17 +634,17 @@ mod tests {
         // 30,000 levels: a recursive walk could overflow a 2 MiB stack.
         let deep = vec!["a"; 30_000].join("/");
         let mut tree = SubscriptionTree::new();
-        tree.insert(&f(&deep), 1);
-        tree.insert(&f("#"), 2);
+        tree.insert(&f(&deep), 1, 1);
+        tree.insert(&f("#"), 2, 2);
         assert_eq!(found(&tree, &deep), [1, 2]);
-        assert_eq!(tree.remove_where(&f(&deep), |_| true), Some(1));
+        assert_eq!(tree.remove(&f(&deep), &1), Some(1));
         assert_eq!(tree.len(), 1);
     }
 
     #[test]
     fn shared_filters_store_the_inner_filter() {
         let mut tree = SubscriptionTree::new();
-        tree.insert(&f("$share/g/jobs/#"), 1);
+        tree.insert(&f("$share/g/jobs/#"), 1, 1);
         assert_eq!(found(&tree, "jobs/1"), [1]);
     }
 
@@ -556,7 +685,7 @@ mod tests {
         ) {
             let mut tree = SubscriptionTree::new();
             for (i, filter) in (0u32..).zip(&filters) {
-                tree.insert(filter, i);
+                tree.insert(filter, i, i);
             }
             for topic in &topics {
                 let mut from_tree = Vec::new();
@@ -578,7 +707,7 @@ mod tests {
         ) {
             let mut tree = SubscriptionTree::new();
             for (i, filter) in (0u32..).zip(&filters) {
-                tree.insert(filter, i);
+                tree.insert(filter, i, i);
             }
             // Remove in a different order than inserted.
             let mut order: BTreeSet<(String, u32)> = BTreeSet::new();
@@ -586,7 +715,7 @@ mod tests {
                 order.insert((filter.as_str().to_string(), i));
             }
             for (filter, i) in order {
-                let removed = tree.remove_where(&TopicFilter::parse(&filter).unwrap(), |v| *v == i);
+                let removed = tree.remove(&TopicFilter::parse(&filter).unwrap(), &i);
                 prop_assert_eq!(removed, Some(i));
             }
             prop_assert!(tree.is_empty());

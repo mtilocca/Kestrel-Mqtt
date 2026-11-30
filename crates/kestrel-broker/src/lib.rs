@@ -10,15 +10,16 @@
 //!          └──────────── loop ◄────┘                                  (≈ `go handleConn(c)`)
 //! ```
 //!
-//! Phase 3: messages are routed between clients at QoS 0. Not yet: TLS
-//! (Phase 6), config file or graceful shutdown (Phase 5).
+//! Phase 4: sessions and QoS 1/2 delivery (the router keeps sessions; each
+//! connection runs the QoS handshakes). Not yet: TLS (Phase 6), config file
+//! or graceful shutdown (Phase 5).
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use kestrel_core::{RouterConfig, spawn_router};
-use kestrel_mqtt::{ConnectionConfig, ReadBudget, handle_connection};
+use kestrel_mqtt::{ConnectionConfig, HandshakeLimit, ReadBudget, handle_connection};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tracing::{Instrument, debug, info, info_span, warn};
@@ -45,6 +46,16 @@ pub struct BrokerConfig {
     /// written to slow clients (ADR-029). Separate from `large_packet_budget`
     /// so slow subscribers never get publishers refused.
     pub large_write_budget: usize,
+    /// Bytes of messages all connections together may hold in their outbound
+    /// QoS 1/2 windows, waiting for acknowledgement (ADR-041). A delivery
+    /// that doesn't fit waits in its outbox / session queue.
+    pub inflight_budget: usize,
+    /// Most connections between "complete CONNECT received" and "CONNACK
+    /// sent" at once (ADR-038). Cheap today; in Phase 6 that step includes
+    /// the Argon2id password check (~19 MB each), so this bounds a login
+    /// burst. A client that can't get a slot within the connect timeout gets
+    /// CONNACK 0x89 Server busy.
+    pub max_handshaking: usize,
     /// Per-connection limits and timeouts.
     pub connection: ConnectionConfig,
     /// Router limits: outbox sizes, subscriptions per client, retained
@@ -61,6 +72,8 @@ impl Default for BrokerConfig {
             max_connections: 1000,
             large_packet_budget: 32 * 1024 * 1024,
             large_write_budget: 32 * 1024 * 1024,
+            inflight_budget: 32 * 1024 * 1024,
+            max_handshaking: 100,
             connection: ConnectionConfig::default(),
             router: RouterConfig::default(),
         }
@@ -81,6 +94,14 @@ pub async fn serve(listener: TcpListener, config: BrokerConfig) {
     connection
         .write_budget
         .get_or_insert_with(|| ReadBudget::new(config.large_write_budget));
+    // One pool for messages held in outbound QoS 1/2 windows (ADR-041).
+    connection
+        .inflight_budget
+        .get_or_insert_with(|| ReadBudget::new(config.inflight_budget));
+    // And one cap on concurrent handshakes (ADR-038), unless already set.
+    connection
+        .handshakes
+        .get_or_insert_with(|| HandshakeLimit::new(config.max_handshaking));
     let connection_config = Arc::new(connection);
     // A semaphore with N permits = "at most N at once". Each connection task
     // holds one permit; dropping it (when the task ends) frees the slot.
