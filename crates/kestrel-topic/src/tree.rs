@@ -222,6 +222,9 @@ fn steps(filter: &TopicFilter) -> (Vec<Step<'_>>, bool) {
 pub struct SubscriptionTree<V> {
     root: Node<V>,
     len: usize,
+    /// Nodes below the root. Shared prefixes count once: `a/b` and `a/c`
+    /// are three nodes (`a`, `b`, `c`). Lets the owner budget real memory.
+    nodes: usize,
 }
 
 impl<V> Default for SubscriptionTree<V> {
@@ -237,7 +240,15 @@ impl<V> SubscriptionTree<V> {
         Self {
             root: Node::default(),
             len: 0,
+            nodes: 0,
         }
+    }
+
+    /// Number of nodes in the tree (excluding the root). Each node costs a
+    /// roughly fixed amount of memory plus its level's bytes.
+    #[must_use]
+    pub fn node_count(&self) -> usize {
+        self.nodes
     }
 
     /// Number of stored values.
@@ -260,6 +271,9 @@ impl<V> SubscriptionTree<V> {
         // reference that moves one level deeper per step.
         let mut node = &mut self.root;
         for step in steps {
+            if node.child(step).is_none() {
+                self.nodes = self.nodes.saturating_add(1);
+            }
             node = match step {
                 Step::Literal(level) => node.literal_or_insert(level),
                 Step::Plus => node.plus.get_or_insert_with(Box::default),
@@ -342,6 +356,10 @@ impl<V> SubscriptionTree<V> {
             }
             if let Some(&step) = steps.get(depth.saturating_sub(1)) {
                 parent.remove_child(step);
+                // The removed branch is a single path from `depth` to the
+                // leaf (that's what made it deletable).
+                let removed_nodes = steps.len().saturating_add(1).saturating_sub(depth);
+                self.nodes = self.nodes.saturating_sub(removed_nodes);
             }
         }
         Some(removed)
@@ -450,6 +468,24 @@ mod tests {
         }
         assert!(tree.is_empty());
         assert!(tree.root.is_empty(), "every branch was pruned");
+        assert_eq!(tree.node_count(), 0);
+    }
+
+    #[test]
+    fn node_count_shares_prefixes() {
+        let mut tree = SubscriptionTree::new();
+        tree.insert(&f("a/b"), 1);
+        tree.insert(&f("a/c"), 2);
+        tree.insert(&f("a/b"), 3); // same filter: no new node
+        tree.insert(&f("a/+/#"), 4);
+        assert_eq!(tree.node_count(), 4, "a, b, c, +");
+        tree.remove_where(&f("a/c"), |_| true);
+        assert_eq!(tree.node_count(), 3);
+        tree.remove_where(&f("a/+/#"), |_| true);
+        tree.remove_where(&f("a/b"), |_| true);
+        assert_eq!(tree.node_count(), 2, "a/b still holds a value");
+        tree.remove_where(&f("a/b"), |_| true);
+        assert_eq!(tree.node_count(), 0);
     }
 
     #[test]

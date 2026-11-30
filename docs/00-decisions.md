@@ -292,7 +292,8 @@ mark as *Superseded* instead.
      per-connection outbox. If a limit is hit, the QoS 0 delivery is dropped
      and counted (`RouterStats::dropped_deliveries`).
   2. Each outbox is bounded by **messages** (default 1,000, docs/01 §6) and
-     **bytes** (default 1 MiB, by `Message::size`). One message larger than
+     **bytes** (default 1 MiB: `Message::size` plus each delivery's own
+     overhead, see ADR-029). One message larger than
      the byte limit is still accepted into an *empty* outbox, so every
      message can make progress.
   3. A **broker-wide byte budget** for everything queued (default 32 MiB,
@@ -304,9 +305,12 @@ mark as *Superseded* instead.
   4. Disconnect orders (takeover) use a separate control lane that the
      receiver checks first, so a full queue can't hold up `0x8E`.
 - **Why 32 MiB:** the same size as the retained store and Phase 2's
-  large-packet budget. Worst case for Phase 3's new state is then about
-  64 MiB on top of Phase 2's ~65 MB, ~130 MB in all, which leaves headroom
-  on a 256 MB gateway. Tunable down for smaller devices.
+  large-packet budget. *Correction (Phase 3 review):* the earlier claim
+  "~130 MB in all" was wrong. It left out the per-delivery overhead, the
+  router command channel, write buffers of stalled subscribers and stored
+  subscriptions, which the review pushed to 129–572 MB. ADR-028 to ADR-030
+  bound each of those; the measured worst cases after the fixes are in
+  ADR-029.
 - **Consequences:** under overload, QoS 0 subscribers lose messages instead
   of the broker running out of memory or slowing every client down. QoS 1/2
   (Phase 4) will need flow control instead of dropping (Receive Maximum,
@@ -321,10 +325,15 @@ mark as *Superseded* instead.
 - **Decision:**
   - Takeover: the old connection gets `Outbound::Disconnect(SessionTakenOver)`
     on its control lane; its subscriptions are removed (no sessions). Its
-    later `disconnect(old_connection, ..)` is ignored entirely, **including
-    its Will**: the client id is clearly alive, which is what a Will signals.
-    For a non-zero delay this is exactly the spec rule; for delay 0 the spec
-    is ambiguous and we choose not to publish.
+    later `disconnect(old_connection, ..)` doesn't touch the new connection.
+  - *Revised after the Phase 3 review (P7):* the old connection's Will **is
+    published** if its delay is 0. Spec 3.1.4 says the existing client's Will
+    "is published as described in section 3.1.2.5", and with Session Expiry
+    granted as 0 its session ends with it; Mosquitto behaves the same. A
+    Will with a delay > 0 is discarded: the client reconnected before the
+    delay elapsed, which cancels it (spec 3.1.3.2.2). The router remembers
+    taken-over connections (`taken_over`) until they report their
+    disconnect.
   - Delayed Wills wait in the router (timer inside the actor's `select!`),
     one per client id; reconnecting cancels it. Delay capped at
     `max_will_delay_secs` (default 1 day, docs/01 §6).
@@ -342,9 +351,8 @@ mark as *Superseded* instead.
   stay bounded and must not crash on hostile input.
 - **Decision:**
   - `kestrel_topic::SubscriptionTree<V>`: a trie over topic levels (literal
-    children in a `BTreeMap`, a `+` child, `#` values per node). `no_std`
-    (`BTreeMap` needs only `alloc`; it also can't be degraded by colliding
-    keys). Matching, removal **and dropping** are iterative: a recursive walk
+    children in a sorted `Vec`, see ADR-028; a `+` child; `#` values per
+    node). `no_std`, and binary search can't be degraded by colliding keys. Matching, removal **and dropping** are iterative: a recursive walk
     or the default recursive `Drop` overflowed the stack on a 30,000-level
     filter in testing, which would abort the broker. Property-tested against
     brute-force `matches()`.
@@ -354,14 +362,18 @@ mark as *Superseded* instead.
   - `RetainedStore` trait (Phase 9 adds disk) with `MemoryRetainedStore`:
     10,000 messages / 32 MiB. Over a limit the new message is refused *and*
     the topic's previous value removed, so subscribers never get a stale
-    value. Lookups scan the store (≤ 10,000 entries); an index can follow if
-    Phase 7 benchmarks ask for it. No Local doesn't apply to retained
+    value. Lookups walk a topic trie (ADR-030; originally a full scan, which
+    the review showed one client could use to slow everyone down). No Local doesn't apply to retained
     messages sent on SUBSCRIBE (stored state, not a forwarded publish).
   - Every subscription is granted QoS 0 in Phase 3; `$share/` filters are
     refused (`SharedNotSupported`) until Phase 4.
 - **Consequences:** fan-out cost depends on topic depth and matches, not on
-  the number of subscriptions. Retained expiry (Message Expiry Interval) is
-  not implemented yet (Phase 4).
+  the number of subscriptions.
+- **Known gap, Phase 4 (P8):** Message Expiry Interval is forwarded
+  unchanged. It is not decremented by the time a message spends queued in an
+  outbox or stored as retained [MQTT-3.3.2-6], and retained messages never
+  expire [MQTT-3.3.2-5]. Fixing it needs a publication timestamp on
+  `Message` and an expiry check on delivery and on retained lookup.
 
 ---
 
@@ -446,6 +458,119 @@ mark as *Superseded* instead.
   (content type, bridge identity, loop prevention). The full
   "protocol-neutral core" refactor planned for AMQP is no longer needed.
   Plan: [docs/08](08-future-protocols.md).
+
+---
+
+### ADR-028 — Topic limits and subscription memory (Phase 3 review P1)
+- **Context:** docs/01 §6 sets topic length ≤ 1 KiB and ≤ 16 levels, but
+  nothing enforced it. The router *stores* filters level by level, so one
+  client sending six 64 KiB filters of `/` characters (65,000 levels each)
+  took the broker to **517 MB** in 0.1 s.
+- **Decision:**
+  - `ConnectionConfig::max_topic_len` (1,024) and `max_topic_levels` (16),
+    checked by the session (kestrel-mqtt), not the codec: the codec follows
+    the protocol (65,535 bytes), the limits are this broker's policy.
+    Levels of a shared filter are counted after `$share/{group}/`.
+  - Refusals: a filter over a limit gets SUBACK / UNSUBACK `0x8F` Topic
+    Filter invalid (per filter; the others are processed). A PUBLISH topic
+    or Response Topic gets DISCONNECT `0x90` Topic Name invalid: QoS 0 has
+    no ack to carry a refusal, and a client sending kilobyte-long topics is
+    misbehaving, not making a mistake. A Will topic or Will Response Topic
+    gets CONNACK `0x90`.
+  - Subscription tree nodes keep their children in a **sorted `Vec`**
+    (binary search) instead of a `BTreeMap`: a `BTreeMap` allocates a whole
+    node (~1.2 KB) for its first key, and most trie nodes have one child.
+  - A broker-wide **subscription byte budget**
+    (`RouterConfig::max_subscription_bytes`, 48 MiB). Each subscription is
+    charged an estimate (filter bytes × 2 + 128) plus 160 bytes per tree
+    node; nodes are counted exactly by the tree (`node_count`), so filters
+    shared by many clients cost their nodes once. Over the budget: SUBACK
+    `0x97`. The budget check assumes every level is a new node, so it's a
+    safe upper bound.
+  - "Store each filter once" was **not** done. The filter is kept whole in
+    `Client::filters` and split into levels as tree keys; both copies are
+    counted in the estimate and bounded by the length limit and the budget,
+    which the coordinator accepted as sufficient.
+- **Measured** (1,000 clients unless noted): the original deep/long-filter
+  attacks now cost nothing (2–3 MB, refused with `0x8F`). The worst *allowed*
+  case (1,000 clients × 100 unique 1 KiB / 16-level filters) peaks at
+  **42 MB**: 7,242 subscriptions granted, the remaining 92,758 refused with
+  `0x97` (measured with the first default, 32 MiB). The re-review (N2)
+  showed 32 MiB refused 15% of docs/01 §6's normal load (1,000 × 100
+  filters unique per client, ~52 bytes, 6 levels: ~400 bytes each), so the
+  default is **48 MiB**: the normal load (~40 MB) fits with ~25% headroom.
+
+### ADR-029 — Every queued byte is budgeted (Phase 3 review P2–P4)
+- **Context:** the outbox budget counted each *message* once but nothing
+  else. The review found three uncounted paths, each over the 256 MB device:
+  per-delivery overhead (**572 MB** with 1,000 × 100 subscriptions with
+  identifiers), the router command channel bounded only by count
+  (**385–540 MB**), and encoded deliveries sitting in stalled subscribers'
+  write buffers (**129 MB** with 500 clients, ~260 MB projected at 1,000).
+- **Decision:**
+  1. **Per-delivery overhead (P2):** each queued delivery is charged its own
+     slot plus its subscription-identifier list (`delivery_overhead`), to
+     its outbox's `max_bytes` and to the broker-wide budget, on top of the
+     message's one-time charge. Released when the delivery is received or
+     the outbox dropped.
+  2. **In-flight publishes (P3):** `RouterHandle::publish` first takes the
+     message's size from a byte semaphore
+     (`RouterConfig::max_in_flight_publish_bytes`, 8 MiB), released when the
+     router has processed it. A publisher waits while the router is behind,
+     instead of queueing payloads. On the connection side, a large PUBLISH
+     (over `small_packet_limit`) keeps its large-packet reservation (ADR-020)
+     until the router has accepted it; one that arrived in a single read
+     reserves on completion. So waiting publishers are bounded by the 32 MiB
+     large-packet budget too. The router still never waits on a connection.
+  3. **Write buffers (P4):** a large delivery reserves its size from a
+     **separate write budget** (`BrokerConfig::large_write_budget`, 32 MiB)
+     while it is being written; the reservation is released after the write.
+     If the budget is full, the QoS 0 delivery is discarded (the same rule as
+     a full outbox). The first version shared the inbound large-packet budget;
+     the re-review (N1) reproduced ~200 slow subscribers of 200 KB messages
+     exhausting it and getting an *honest publisher* disconnected with
+     `0x97`. With separate pools, slow subscribers only lose their own
+     deliveries (as ADR-021 promises). Cost: up to 32 MiB more on paper.
+- **Measured after:** the bench (1,000 × 100 subscriptions with ids, 1,000
+  publishes) **572 → 51 MB**, queued bytes stop at exactly 32 MiB;
+  `stallflood` within the topic limits (5,000 retained 16-level topics,
+  4 router stallers, 50 publishers × 256 KiB) **385 → 39 MB**; `wbuf` 500
+  stalled subscribers × 6 × 256 KiB **129 → 48 MB**, 900 × 8 **106 → 52 MB**.
+  The in-process bench with 1,000 publisher tasks that each build a 256 KiB
+  message before calling `publish` still peaks at 305 MB. That memory is the
+  bench's own waiting messages, outside the router; in the broker those
+  messages are held under the large-packet reservation (point 2).
+- **Consequences:** the router's memory is now bounded by configured
+  budgets (outbox 32 MiB, in-flight 8 MiB, subscriptions 32 MiB, retained
+  32 MiB, large packets 32 MiB) plus per-connection buffers (ADR-020).
+  Under overload, QoS 0 deliveries are dropped and publishers slowed down,
+  instead of memory growing.
+
+### ADR-030 — Retained store as a topic trie, bounded walk (Phase 3 review P5, P6)
+- **Context:** retained lookups scanned all 10,000 entries per filter inside
+  the single router task, kept scanning after the subscriber's outbox was
+  full, and repeated for every re-SUBSCRIBE. 20 clients repeating SUBSCRIBE
+  raised everyone's delivery latency from 0.2 ms to **383 ms** (3.2 s with
+  deep topics). The store also kept each topic twice and counted it once.
+- **Decision:**
+  - `MemoryRetainedStore` stores topics in a trie (sorted-`Vec` children,
+    iterative walk and drop). The *filter* walks it: a literal level follows
+    one branch, `+` every branch, `#` the subtree; the `$` rule applies.
+  - `RetainedStore::for_each_matching` takes a `max_visits` cap
+    (`RouterConfig::max_retained_scan`, 20,000 nodes per filter) and a
+    callback that returns `false` to stop. The router stops at the first
+    delivery that doesn't fit (outbox or budget full).
+  - The store's bytes count `Message::size()` plus 96 bytes and the level
+    bytes per trie node on the topic's path (P6).
+  - Not done: rate-limiting repeated RH = 0 re-subscribes. With the early
+    stop and the visit cap, each SUBSCRIBE's router work is bounded, which
+    the measurement below shows is enough.
+- **Measured after:** probe latency under the same attack **383 → 12 ms**
+  median (20 attackers × 200 SUBSCRIBEs of 32 × `r/+` over 10,000 retained
+  messages); deep topics within the limits (5,000 × 16 levels, 8 attackers)
+  **3.2 s → 1.1 ms**. Memory stayed at 8–10 MB.
+- **Consequences:** a SUBSCRIBE's cost is bounded by what the subscriber can
+  receive and by the visit cap, not by the store's size.
 
 ---
 

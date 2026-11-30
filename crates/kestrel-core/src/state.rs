@@ -51,22 +51,32 @@ struct Client {
     filters: HashSet<TopicFilter>,
 }
 
-/// Estimated bytes one stored subscription costs (ADR-028): the filter's
-/// bytes twice (in `Client::filters` and, split into levels, as tree keys),
-/// one tree node per level, and the `Entry` + set slot. On the generous side,
-/// so the broker-wide limit is a real bound. Prefixes shared between filters
-/// cost less in reality; the estimate doesn't try to know that.
+/// Memory accounting for stored subscriptions (ADR-028), in two parts:
+///
+/// * per subscription ([`subscription_cost`]): the `Entry` in the tree, the
+///   `TopicFilter` copy in `Client::filters` and its hash-set slot, and the
+///   filter's bytes (stored twice: whole in the set, split into levels as
+///   tree keys, bounded by the same length);
+/// * per tree node ([`NODE_COST`] × `SubscriptionTree::node_count()`):
+///   nodes are shared between filters with a common prefix, so 1,000 clients
+///   subscribing to the same filter cost its nodes once.
+///
+/// Both estimates are on the generous side, so the broker-wide limit is a
+/// real bound. (The coordinator accepted this counted approach instead of
+/// de-duplicating the filter's bytes.)
 pub(crate) fn subscription_cost(filter: &TopicFilter) -> usize {
-    /// One tree node (sorted-`Vec` slot: `Box<str>` + node) plus slack.
-    const LEVEL_COST: usize = 128;
-    /// `Entry` in the tree, `TopicFilter` in the set, hash-set slot.
+    /// `Entry` (client `Arc` + options + id), `TopicFilter` header, set slot.
     const FIXED_COST: usize = 128;
-    let len = filter.as_str().len();
-    let levels = filter.levels().count();
-    len.saturating_mul(2)
-        .saturating_add(levels.saturating_mul(LEVEL_COST))
+    filter
+        .as_str()
+        .len()
+        .saturating_mul(2)
         .saturating_add(FIXED_COST)
 }
+
+/// One subscription-tree node: its `(Box<str>, Node)` slot in the parent's
+/// sorted `Vec` (16 + 80 bytes) plus allocator slack.
+pub(crate) const NODE_COST: usize = 160;
 
 /// Wills waiting for their Will Delay Interval.
 ///
@@ -140,8 +150,8 @@ pub(crate) struct RouterState {
     /// that was taken over is no longer in here.
     connections: HashMap<ConnectionId, ClientId>,
     tree: SubscriptionTree<Entry>,
-    /// Sum of `subscription_cost` over every stored subscription, capped by
-    /// `RouterConfig::max_subscription_bytes`.
+    /// Sum of `subscription_cost` over every stored subscription. Together
+    /// with the tree's nodes, capped by `RouterConfig::max_subscription_bytes`.
     subscription_bytes: usize,
     retained: Box<dyn RetainedStore>,
     wills: PendingWills,
@@ -243,13 +253,18 @@ impl RouterState {
             }
             let existed = client.filters.contains(&request.filter);
             let cost = subscription_cost(&request.filter);
+            // Worst case for this subscription: every level is a new node.
+            let projected = self
+                .subscription_bytes
+                .saturating_add(self.tree.node_count().saturating_mul(NODE_COST))
+                .saturating_add(cost)
+                .saturating_add(request.filter.levels().count().saturating_mul(NODE_COST));
             // Two caps: per client (docs/01 §6: 100), and broker-wide bytes
-            // (ADR-028), so 1,000 clients × 100 deep filters can't exhaust
-            // memory either.
+            // (ADR-028), so 1,000 clients × 100 long, deep filters can't
+            // exhaust memory either.
             if !existed
                 && (client.filters.len() >= self.config.max_subscriptions_per_client
-                    || self.subscription_bytes.saturating_add(cost)
-                        > self.config.max_subscription_bytes)
+                    || projected > self.config.max_subscription_bytes)
             {
                 outcomes.push(SubscribeOutcome::QuotaExceeded);
                 continue;
@@ -729,6 +744,39 @@ mod tests {
             s.subscribe(old, vec![sub("u")]),
             [SubscribeOutcome::QuotaExceeded]
         );
+    }
+
+    #[test]
+    fn subscription_byte_budget_refuses_and_frees() {
+        // Room for one 3-level filter (worst case: 3 new nodes) but not two.
+        let one = subscription_cost(&TopicFilter::parse("a/b/c").unwrap()) + 3 * NODE_COST;
+        let mut s = state_with(RouterConfig {
+            max_subscription_bytes: one + NODE_COST,
+            ..RouterConfig::default()
+        });
+        let (c, _rx) = join(&mut s, "c");
+        assert_eq!(
+            s.subscribe(c, vec![sub("a/b/c"), sub("x/y/z")]),
+            [
+                SubscribeOutcome::Granted(GRANTED_QOS),
+                SubscribeOutcome::QuotaExceeded
+            ]
+        );
+        // Unsubscribing gives the bytes back.
+        assert_eq!(
+            s.unsubscribe(c, vec![TopicFilter::parse("a/b/c").unwrap()]),
+            [true]
+        );
+        assert_eq!(s.subscription_bytes, 0);
+        assert_eq!(s.tree.node_count(), 0);
+        assert_eq!(
+            s.subscribe(c, vec![sub("x/y/z")]),
+            [SubscribeOutcome::Granted(GRANTED_QOS)]
+        );
+        // So does a disconnect.
+        s.disconnect(c, None, Instant::now());
+        assert_eq!(s.subscription_bytes, 0);
+        assert_eq!(s.tree.node_count(), 0);
     }
 
     #[test]
