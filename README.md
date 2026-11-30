@@ -1,9 +1,11 @@
 # Kestrel
 
 A small, secure MQTT 5 broker in Rust for embedded Linux gateways
-(256–512 MB RAM, armv7 / aarch64). Status: **Phase 2 in progress**: the broker
-runs and real MQTT 5 clients connect, ping and stay connected; routing
-messages between clients arrives in Phase 3 (pre-release).
+(256–512 MB RAM, armv7 / aarch64). Status: **Phase 2 done, Phase 3 in
+progress** (pre-release). The broker runs, real MQTT 5 clients connect, ping
+and stay connected, and every connection is memory- and time-bounded.
+Routing messages between clients is Phase 3: see the
+[Phase 3 plan](docs/10-phase-3-plan.md).
 
 The full handbook lives in [docs/](docs/README.md); the plan is
 [docs/03-roadmap.md](docs/03-roadmap.md). New to Rust? Read
@@ -35,15 +37,15 @@ scripts/interop.sh                                # automated check against mosq
 flowchart LR
     P0["Phase 0<br/>Topic names & filters"]:::done
     P1["Phase 1<br/>MQTT 5 codec"]:::done
-    P2["Phase 2<br/>First async server"]:::wip
-    P3["Phase 3<br/>Router, QoS 0"]:::todo
+    P2["Phase 2<br/>First async server"]:::done
+    P3["Phase 3<br/>Router, QoS 0"]:::wip
     P4["Phase 4<br/>Sessions, QoS 1/2"]:::todo
     P5["Phase 5<br/>CLI, config, logs"]:::todo
     P6["Phase 6<br/>Security"]:::todo
     P7["Phase 7<br/>Admin, bench"]:::todo
     P8["Phase 8<br/>v1.0 release"]:::todo
     P9["Phase 9<br/>Persistence"]:::todo
-    P10["Phase 10<br/>DDS / AMQP"]:::todo
+    P10["Phase 10<br/>MQTT ↔ DDS bridge"]:::todo
 
     P0 --> P1 --> P2 --> P3 --> P4 --> P5 --> P6 --> P7 --> P8 --> P9 --> P10
 
@@ -111,12 +113,12 @@ the ones above them.
 ```mermaid
 flowchart TD
     CLI["kestrel-cli<br/>the kestrel binary"]:::todo
-    BROKER["kestrel-broker<br/>accept loop, limits, main()"]:::wip
+    BROKER["kestrel-broker<br/>accept loop, limits, main()"]:::done
     CLIENT["kestrel-client<br/>no_std core + tokio adapter"]:::todo
-    MQTT["kestrel-mqtt<br/>MqttCodec, connection task"]:::wip
+    MQTT["kestrel-mqtt<br/>MqttCodec, connection task"]:::done
     AUTH["kestrel-auth<br/>passwords, ACLs"]:::todo
     TLS["kestrel-tls<br/>rustls config"]:::todo
-    CORE["kestrel-core<br/>Message, Router, stores"]:::todo
+    CORE["kestrel-core<br/>Message, Router, stores"]:::wip
     CODEC["kestrel-codec<br/>bytes ⇄ packets"]:::done
     TOPIC["kestrel-topic<br/>topic validation & matching"]:::done
 
@@ -126,7 +128,7 @@ flowchart TD
     BROKER --> TLS
     BROKER --> AUTH
     MQTT --> CODEC
-    MQTT -.->|"Phase 3"| CORE
+    MQTT -->|"Phase 3: RouterCmd"| CORE
     MQTT --> AUTH
     CLIENT --> CODEC
     CORE --> TOPIC
@@ -146,9 +148,9 @@ property test and fuzz, and can be reused by a future microcontroller client.
 | --- | --- | --- |
 | `kestrel-topic` | Phase 0 | 🟩 done |
 | `kestrel-codec` | Phase 1 | 🟩 all 15 packet types; golden-tested against Mosquitto clients **and** broker; fuzzed |
-| `kestrel-mqtt` | Phase 2 | 🟨 framing, CONNECT/CONNACK, keep-alive, protocol checks; routing stubs until Phase 3 |
-| `kestrel-broker` | Phase 2 | 🟨 accept loop, connection limit, runnable `kestrel-broker` binary |
-| `kestrel-core` | Phases 3–4 | ⬜ |
+| `kestrel-mqtt` | Phase 2 | 🟩 framing, CONNECT/CONNACK, keep-alive, protocol checks, memory bounds; routing stubs replaced in Phase 3 |
+| `kestrel-broker` | Phase 2 | 🟩 accept loop, connection limit, runnable `kestrel-broker` binary |
+| `kestrel-core` | Phases 3–4 | 🟨 router, subscriptions, retained messages, wills ([plan](docs/10-phase-3-plan.md)) |
 | `kestrel-client`, `kestrel-cli` | Phase 5 | ⬜ |
 | `kestrel-tls`, `kestrel-auth` | Phase 6 | ⬜ |
 
@@ -376,7 +378,7 @@ sequenceDiagram
 
 ---
 
-### 5.3 `kestrel-mqtt` and `kestrel-broker` (Phase 2, 🟨 in progress)
+### 5.3 `kestrel-mqtt` and `kestrel-broker` (Phase 2, 🟩 done)
 
 The first async code: a TCP listener, one tokio task per client, and the
 MQTT connection rules. No messages are routed between clients yet (Phase 3).

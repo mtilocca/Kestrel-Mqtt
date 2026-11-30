@@ -124,6 +124,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "kestrel-codec",
+ "kestrel-core",
  "kestrel-mqtt",
  "kestrel-topic",
  "tokio",
@@ -143,12 +144,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "kestrel-core"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "kestrel-codec",
+ "kestrel-topic",
+ "tokio",
+]
+
+[[package]]
 name = "kestrel-mqtt"
 version = "0.0.0"
 dependencies = [
  "bytes",
  "futures-util",
  "kestrel-codec",
+ "kestrel-core",
  "kestrel-topic",
  "thiserror",
  "tokio",

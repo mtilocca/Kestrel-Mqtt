@@ -1,0 +1,21 @@
+[package]
+name = "kestrel-core"
+description = "The router: subscriptions, fan-out, retained messages and wills"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+kestrel-codec.workspace = true
+kestrel-topic.workspace = true
+bytes = { workspace = true, features = ["std"] }
+tokio = { workspace = true, features = ["sync", "rt", "time", "macros"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["sync", "rt", "time", "macros", "test-util"] }

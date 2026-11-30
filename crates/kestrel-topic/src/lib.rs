@@ -33,11 +33,13 @@ mod error;
 mod filter;
 mod matching;
 mod name;
+mod tree;
 
 pub use error::TopicError;
 pub use filter::TopicFilter;
 pub use matching::matches;
 pub use name::TopicName;
+pub use tree::SubscriptionTree;
 
 /// Maximum length of a topic in bytes. MQTT encodes strings with a two-byte
 /// length prefix, so 65,535 is the protocol limit. The broker will enforce a

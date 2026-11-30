@@ -6,15 +6,16 @@
 //!  kestrel-broker   accept loop, limits, logging setup      (async, std)
 //!        │ spawns one task per TCP connection running ▼
 //!  kestrel-mqtt     handle_connection: CONNECT, keep-alive,  (async, std)
-//!                   packet rules (Session), MqttCodec
+//!                   packet rules (Session), MqttCodec ──► RouterHandle (kestrel-core)
 //!        │ uses ▼
 //!  kestrel-codec    bytes ⇄ Packet                           (no_std, sans-I/O)
 //!  kestrel-topic    topic names and filters                  (no_std)
 //! ```
 //!
-//! Phase 2 scope: connect, ping, keep-alive, protocol checks. Routing
-//! messages between clients is Phase 3; until then SUBSCRIBE/PUBLISH get
-//! honest stub answers (see the `session` module).
+//! Phase 3: SUBSCRIBE / UNSUBSCRIBE / PUBLISH go to the router
+//! (`kestrel-core`), and its deliveries come back through the connection's
+//! outbox and are sent as PUBLISH at QoS 0. Wills are handed to the router
+//! when the connection ends (see `connection` and `session`).
 
 mod budget;
 mod client_id;
