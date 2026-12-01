@@ -1370,6 +1370,22 @@ mark as *Superseded* instead.
   flags on the broker's host) works over TLS with authentication. Remote
   use needs `--cafile` (and credentials). Plain TCP is an explicit opt-in
   on both sides.
+- **Addendum (Phase 6 review, finding F2, Major):** the first version sent
+  the development admin password to any loopback server, also with
+  `--insecure` (no verification) or an operator `--cafile`. The Docker
+  HEALTHCHECK sent it every 10 s unverified: a local process squatting the
+  port during a broker restart could collect it. Each probe also cost the
+  broker an Argon2 hash and a failed-login record, and against a non-dev
+  broker it triggered the login backoff. Now:
+  - `kestrel health` **never sends credentials** and has no credential
+    flags (`TlsArgs`); any CONNACK, `0x86`/`0x87` included, still means
+    alive.
+  - `pub` / `sub` attach the development `admin` credentials only when the
+    server is verified against the **development CA itself**: no
+    `--cafile`, or one byte-identical to `<state_dir>/dev-ca.pem`. Not with
+    a different CA, and not with `--no-tls`. Otherwise they connect
+    anonymously unless `-u`/`-P`/`--password-file`/`KESTREL_PASSWORD` are
+    given. The quick start (no flags, dev broker) is unchanged.
 
 ### ADR-063 — TLS listener, mTLS and certificate identities
 - **Context:** docs/14 tasks 1–2 and exit criteria S2, S3, S6. ADR-056
@@ -1549,6 +1565,93 @@ mark as *Superseded* instead.
       counts).
   - **CI.** A `msrv` job runs `cargo +1.88 check`. The `package` smoke test
     checks TLS on 8883 and that the image's HEALTHCHECK reaches `healthy`.
+
+### ADR-068 — Phase 6 review fixes: login throttling, logging, systemd secrets
+- **Context:** the Phase 6 review found:
+  - F1: one failed login blocked every user from that address, and the
+    right password too.
+  - Per-user lockout: any address could lock out a user.
+  - M1: parallel guesses raced past the backoff.
+  - F3: backoff refusals were logged at debug as 0x9F.
+  - F4: refused PUBLISH and SUBSCRIBE were not logged.
+  - F5: the connection rate had no env override.
+  - M2: client-controlled log fields could contain newlines.
+  - M3: the shipped systemd unit (DynamicUser) couldn't read a root-owned
+    production key or password file.
+  - Minors: the hash permit was freed on auth timeout while the hash still
+    ran, and a fresh `connect_timeout` was used for each pre-CONNACK step.
+- **Decision (amends ADR-064..067):**
+  - **Login throttling** (`limits::LoginLimiter`). Failures are counted per
+    (address /64, username), per username and per address. Each key starts
+    blocking only at its threshold:
+
+    | Key | Blocks from |
+    | --- | --- |
+    | (address, user) | the 3rd failure |
+    | user, from any address | the 5th failure |
+    | address, any user | the 10th failure within a minute |
+
+    - The block then doubles from `auth.failure_backoff` up to
+      `failure_backoff_max`.
+    - A typo corrected at once works; other users from the address are
+      untouched.
+    - A key is forgotten a minute after its last failure, once any block is
+      over.
+  - **Race-free.** Each attempt is counted as a failure *before* the hash and
+    marked in flight. A second attempt for the same (address, user) during a
+    check is refused at once. Parallel attempts see the earlier counts, so 15
+    simultaneous guesses cost one Argon2 run from one address, or at most 5
+    across addresses. A success gives the counted failure back (fully for
+    the pair and the user, one count for the address). A connection dropped
+    mid-check still counts. Maps stay capped at 16,384 live entries.
+  - **On the wire:** a throttled login gets **0x86**, the same as a wrong
+    password. ADR-066's 0x9F is replaced, so a guess learns nothing about the
+    throttle.
+  - **In the log:** "login refused: backoff…" with what is blocked and the
+    remaining time, at INFO, at most once per username per 10 s (the rest at
+    debug). Failed logins are rate-limited the same way.
+  - **Denial logging (F4).**
+    - A PUBLISH or SUBSCRIBE refused by the ACL is logged at INFO with
+      principal and topic (escaped, truncated, never the payload), at most
+      once per connection per 10 s. The rest go to debug, with a count of
+      the suppressed ones.
+    - Deliveries and Wills the router dropped (`RouterStats`) are reported
+      at INFO once a minute when non-zero.
+    - kestrel-core is unchanged except `Debug for Principal`.
+  - **Connection rate (F5):** default **50/10s** (20 was too tight for
+    services restarting together or clients behind one NAT); env override
+    `KESTREL_MAX_CONNECTION_RATE_PER_IP`.
+  - **Log injection (M2).** Every client-controlled field is logged as
+    `?for_log(…)`: Debug escapes newlines and control characters, cut to 64
+    characters. This covers client id (span field), user name, certificate
+    identity, topics and decode errors. `Debug for Principal` (kestrel-core)
+    escapes and truncates its user name and client id the same way.
+  - **Argon2 memory.**
+    - The permit now moves into the `spawn_blocking` closure, so a timed-out
+      login keeps its slot until its hash really ends.
+    - Measured on macOS: RSS is 21 MB right after start (the dummy hash),
+      flat after 1 and after 11 logins. The allocator keeps one 19 MiB
+      buffer per concurrent hash. That is bounded by
+      `max_concurrent_hashes × 19 MiB`, which the memory summary already
+      counts; no buffer pool was added. On Linux, allocations this large are
+      unmapped when freed.
+    - `max_concurrent_hashes` stays **1**: with 2, the defaults reach ~221 MiB,
+      over `memory_target` (208 MiB) and `MemoryMax=220M`.
+  - **systemd secrets (M3).**
+    - The unit runs as a static user `kestrel` (`dist/kestrel.sysusers`)
+      instead of `DynamicUser`, so production secrets can be `root:kestrel
+      0640`.
+    - The key-permission check accepts 0600, or 0640 **only when root owns
+      the file** (only root can change it, only the group reads it); the
+      group must contain the broker's user alone. Everything else is refused.
+    - `kestrel admin passwd` gives the new file the old file's owner, group
+      and mode (`fchown` / `fchmod` before the rename), and fails rather than
+      silently changing them.
+    - Rejected: `LoadCredential=`. Credentials are copied only at service
+      start, so SIGHUP couldn't reload certificates or passwords.
+  - **Deadline (minor).** The handshake-slot wait and the authentication use
+    the accept-time CONNECT deadline, so TLS, CONNECT, slot and Argon2
+    together fit in `connect_timeout`.
 
 ---
 

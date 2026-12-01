@@ -11,7 +11,7 @@
 //! a new key is simply not tracked (the global limits still apply). An
 //! attacker with many addresses can't make the broker's memory grow.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -161,41 +161,46 @@ impl RateLimiter {
 }
 
 // ---------------------------------------------------------------------------
-// Backoff after failed logins
+// Backoff after failed logins (ADR-068)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
 struct Failures {
     count: u32,
     blocked_until: Instant,
+    last: Instant,
 }
 
-/// After each failed login, the key (an address or a username) is blocked
-/// for `base`, then 2 × `base`, 4 × … up to `max`. While blocked, a login
-/// attempt is refused at once (CONNACK 0x9F) **without** checking the
-/// password, so an attacker gets no answer about any guess and the broker
-/// spends no Argon2 time on it. A success forgets the key; so does a quiet
-/// period (10 × `max` after the block ended).
+/// Failures are counted per key (an address, a username, or both together).
+/// Below `threshold` failures nothing is blocked; from then on each failure
+/// blocks the key for `base`, 2 × `base`, 4 × … up to `max`. A key is
+/// forgotten once its block is over and it has been quiet for
+/// [`COUNT_WINDOW`] (so "10 failures" means roughly "10 in a minute").
 #[derive(Debug)]
 pub(crate) struct FailureBackoff<K> {
+    threshold: u32,
     base: Duration,
     max: Duration,
     entries: Mutex<HashMap<K, Failures>>,
 }
 
+/// How long a key's failures are remembered after its last one.
+const COUNT_WINDOW: Duration = Duration::from_secs(60);
+
 impl<K: Hash + Eq + Clone> FailureBackoff<K> {
     const MAX_TRACKED: usize = 16 * 1024;
 
-    pub(crate) fn new(base: Duration, max: Duration) -> Self {
+    pub(crate) fn new(threshold: u32, base: Duration, max: Duration) -> Self {
         Self {
+            threshold: threshold.max(1),
             base,
             max: max.max(base),
             entries: Mutex::new(HashMap::new()),
         }
     }
 
-    fn forget_after(&self) -> Duration {
-        self.max.saturating_mul(10)
+    fn forgotten(f: &Failures, now: Instant) -> bool {
+        now >= f.blocked_until.max(f.last + COUNT_WINDOW)
     }
 
     /// Still blocked? (`Some(remaining)`)
@@ -205,12 +210,12 @@ impl<K: Hash + Eq + Clone> FailureBackoff<K> {
         (now < failures.blocked_until).then(|| failures.blocked_until - now)
     }
 
-    /// Records a failed login; returns how long the key is blocked now.
+    /// Counts a failure; returns how long the key is blocked now (zero
+    /// below the threshold, or when the map is full of live entries).
     pub(crate) fn failure(&self, key: &K, now: Instant) -> Duration {
-        let forget = self.forget_after();
         let mut entries = lock(&self.entries);
         if entries.len() >= Self::MAX_TRACKED && !entries.contains_key(key) {
-            entries.retain(|_, f| now < f.blocked_until + forget);
+            entries.retain(|_, f| !Self::forgotten(f, now));
             if entries.len() >= Self::MAX_TRACKED {
                 return Duration::ZERO; // full of live entries: not tracked
             }
@@ -218,17 +223,34 @@ impl<K: Hash + Eq + Clone> FailureBackoff<K> {
         let failures = entries.entry(key.clone()).or_insert(Failures {
             count: 0,
             blocked_until: now,
+            last: now,
         });
-        if now >= failures.blocked_until + forget {
+        if Self::forgotten(failures, now) {
             failures.count = 0; // quiet long enough: start over
         }
         failures.count = failures.count.saturating_add(1);
-        // base × 2^(count - 1), computed without overflow: past 2^20 the cap
+        failures.last = now;
+        if failures.count < self.threshold {
+            return Duration::ZERO;
+        }
+        // base × 2^(count - threshold), without overflow: past 2^20 the cap
         // has long been reached anyway.
-        let doublings = failures.count.saturating_sub(1).min(20);
+        let doublings = (failures.count - self.threshold).min(20);
         let delay = self.base.saturating_mul(1 << doublings).min(self.max);
         failures.blocked_until = now + delay;
         delay
+    }
+
+    /// Takes back one counted failure (an attempt counted in advance that
+    /// turned out to be a success).
+    pub(crate) fn forgive(&self, key: &K) {
+        let mut entries = lock(&self.entries);
+        if let Some(failures) = entries.get_mut(key) {
+            failures.count = failures.count.saturating_sub(1);
+            if failures.count == 0 {
+                entries.remove(key);
+            }
+        }
     }
 
     /// A successful login: forget the key.
@@ -239,6 +261,159 @@ impl<K: Hash + Eq + Clone> FailureBackoff<K> {
     #[cfg(test)]
     pub(crate) fn tracked(&self) -> usize {
         lock(&self.entries).len()
+    }
+}
+
+/// Failures before a block starts, per key kind (ADR-068).
+/// * (address, username): a few typos are fine; a script guessing one
+///   user's password from one address is slowed down from the 3rd failure.
+/// * username, from any address: from the 5th failure, that user's logins
+///   are throttled everywhere (a distributed guess).
+/// * address, any username: from the 10th failure within a minute, a coarse
+///   throttle for the whole address (one host spraying many usernames).
+const PAIR_THRESHOLD: u32 = 3;
+const USER_THRESHOLD: u32 = 5;
+const ADDRESS_THRESHOLD: u32 = 10;
+
+/// Why a login wasn't even checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Refusal {
+    /// What is blocked: "user from this address", "user", "address", or a
+    /// check already running for this user from this address.
+    pub why: &'static str,
+    /// Until the block ends (zero for "already running").
+    pub remaining: Duration,
+}
+
+/// Decides whether a password login may be checked, and keeps the counts.
+///
+/// **Race-free (M1).** [`admit`](Self::admit) counts the attempt as a
+/// failure *before* the password is hashed and marks it "in flight":
+/// * a second attempt for the same user from the same address while the
+///   first is being checked is refused at once;
+/// * parallel attempts for one user from many addresses, or for many users
+///   from one address, see the counts of the ones before them, so at most
+///   `USER_THRESHOLD` / `ADDRESS_THRESHOLD` of them are ever hashed;
+/// * a connection dropped mid-check still counts as a failure.
+///
+/// A success gives the counted failure back.
+#[derive(Debug)]
+pub(crate) struct LoginLimiter {
+    pair: FailureBackoff<(Option<IpAddr>, String)>,
+    user: FailureBackoff<String>,
+    address: FailureBackoff<IpAddr>,
+    /// (address, user) pairs being checked right now. Bounded by the
+    /// connections in a handshake (`max_handshaking`).
+    in_flight: Mutex<HashSet<(Option<IpAddr>, String)>>,
+}
+
+/// One admitted login attempt. Dropping it ends the "in flight" mark;
+/// [`succeeded`](Self::succeeded) also gives back its counted failure.
+#[derive(Debug)]
+pub(crate) struct Attempt<'a> {
+    limiter: &'a LoginLimiter,
+    key: (Option<IpAddr>, String),
+}
+
+impl LoginLimiter {
+    pub(crate) fn new(base: Duration, max: Duration) -> Self {
+        Self {
+            pair: FailureBackoff::new(PAIR_THRESHOLD, base, max),
+            user: FailureBackoff::new(USER_THRESHOLD, base, max),
+            address: FailureBackoff::new(ADDRESS_THRESHOLD, base, max),
+            in_flight: Mutex::new(HashSet::new()),
+        }
+    }
+
+    /// May this login be checked now? If yes, it is already counted.
+    pub(crate) fn admit(
+        &self,
+        ip: Option<IpAddr>,
+        user: &str,
+        now: Instant,
+    ) -> Result<Attempt<'_>, Refusal> {
+        let ip = ip.map(ip_key);
+        let key = (ip, user.to_owned());
+        // One lock around check-and-mark: two attempts can't both pass.
+        let mut in_flight = lock(&self.in_flight);
+        if in_flight.contains(&key) {
+            return Err(Refusal {
+                why: "a check for this user from this address is running",
+                remaining: Duration::ZERO,
+            });
+        }
+        let blocked = [
+            ("user from this address", self.pair.blocked(&key, now)),
+            ("user", self.user.blocked(&key.1, now)),
+            ("address", ip.and_then(|a| self.address.blocked(&a, now))),
+        ];
+        if let Some((why, Some(remaining))) = blocked.into_iter().find(|(_, b)| b.is_some()) {
+            return Err(Refusal { why, remaining });
+        }
+        // Count it now (a pending failure); `succeeded` takes it back.
+        self.pair.failure(&key, now);
+        self.user.failure(&key.1, now);
+        if let Some(a) = ip {
+            self.address.failure(&a, now);
+        }
+        in_flight.insert(key.clone());
+        Ok(Attempt { limiter: self, key })
+    }
+}
+
+impl Attempt<'_> {
+    /// The password was right: forget this user's failures here and
+    /// everywhere, and take back the one counted for the address.
+    pub(crate) fn succeeded(self) {
+        self.limiter.pair.success(&self.key);
+        self.limiter.user.success(&self.key.1);
+        if let Some(a) = self.key.0 {
+            self.limiter.address.forgive(&a);
+        }
+    }
+}
+
+impl Drop for Attempt<'_> {
+    fn drop(&mut self) {
+        lock(&self.limiter.in_flight).remove(&self.key);
+    }
+}
+
+/// "At most one INFO line per key per period, the rest at debug": keeps an
+/// attacker from flooding the log. Bounded like the maps above.
+#[derive(Debug)]
+pub(crate) struct LogEvery<K> {
+    period: Duration,
+    last: Mutex<HashMap<K, Instant>>,
+}
+
+impl<K: Hash + Eq + Clone> LogEvery<K> {
+    const MAX: usize = 1024;
+
+    pub(crate) fn new(period: Duration) -> Self {
+        Self {
+            period,
+            last: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// `true` = log this one at INFO.
+    pub(crate) fn due(&self, key: &K, now: Instant) -> bool {
+        let mut last = lock(&self.last);
+        if let Some(at) = last.get(key)
+            && now.duration_since(*at) < self.period
+        {
+            return false;
+        }
+        if last.len() >= Self::MAX && !last.contains_key(key) {
+            let period = self.period;
+            last.retain(|_, at| now.duration_since(*at) < period);
+            if last.len() >= Self::MAX {
+                return false;
+            }
+        }
+        last.insert(key.clone(), now);
+        true
     }
 }
 
@@ -330,27 +505,35 @@ mod tests {
     }
 
     #[test]
-    fn backoff_doubles_up_to_the_cap_and_resets_on_success() {
-        let backoff = FailureBackoff::new(Duration::from_secs(1), Duration::from_secs(8));
+    fn backoff_starts_at_the_threshold_doubles_and_caps() {
+        let backoff = FailureBackoff::new(3, Duration::from_secs(1), Duration::from_secs(8));
         let t0 = Instant::now();
         let key = "alice".to_owned();
         assert_eq!(backoff.blocked(&key, t0), None);
-        let delays: Vec<u64> = (0..6)
+        let delays: Vec<u64> = (0..7)
             .map(|_| backoff.failure(&key, t0).as_secs())
             .collect();
-        assert_eq!(delays, [1, 2, 4, 8, 8, 8]);
+        assert_eq!(delays, [0, 0, 1, 2, 4, 8, 8], "nothing below the threshold");
         assert!(backoff.blocked(&key, t0 + Duration::from_secs(7)).is_some());
         assert!(backoff.blocked(&key, t0 + Duration::from_secs(8)).is_none());
         backoff.success(&key);
-        assert_eq!(backoff.failure(&key, t0).as_secs(), 1, "success forgot it");
-        // A long quiet period forgets it too.
-        let later = t0 + Duration::from_secs(1 + 80);
-        assert_eq!(backoff.failure(&key, later).as_secs(), 1);
+        assert_eq!(backoff.tracked(), 0, "success forgot it");
+        // Failures more than a minute apart don't add up.
+        let t1 = t0 + Duration::from_secs(100);
+        backoff.failure(&key, t1);
+        backoff.failure(&key, t1 + Duration::from_secs(30));
+        assert_eq!(
+            backoff.failure(&key, t1 + Duration::from_secs(120)),
+            Duration::ZERO
+        );
+        // `forgive` takes back exactly one.
+        backoff.forgive(&key);
+        assert_eq!(backoff.tracked(), 0);
     }
 
     #[test]
     fn backoff_map_is_bounded() {
-        let backoff = FailureBackoff::new(Duration::from_secs(1), Duration::from_secs(1));
+        let backoff = FailureBackoff::new(1, Duration::from_secs(1), Duration::from_secs(1));
         let t0 = Instant::now();
         for n in 0..FailureBackoff::<u32>::MAX_TRACKED {
             backoff.failure(&u32::try_from(n).unwrap(), t0);
@@ -361,11 +544,102 @@ mod tests {
             "full: not tracked"
         );
         assert_eq!(backoff.tracked(), FailureBackoff::<u32>::MAX_TRACKED);
-        // After the forget period, old entries make room.
+        // Once quiet for the counting window, old entries make room.
         assert_eq!(
-            backoff.failure(&u32::MAX, t0 + Duration::from_secs(12)),
+            backoff.failure(&u32::MAX, t0 + Duration::from_secs(61)),
             Duration::from_secs(1)
         );
         assert_eq!(backoff.tracked(), 1);
+    }
+
+    fn limiter() -> LoginLimiter {
+        LoginLimiter::new(Duration::from_secs(1), Duration::from_secs(60))
+    }
+
+    const IP_A: [u8; 4] = [10, 0, 0, 1];
+    const IP_B: [u8; 4] = [10, 0, 0, 2];
+
+    /// F1: one failure blocks nobody, a typo can be corrected at once.
+    #[test]
+    fn one_failure_blocks_nothing() {
+        let l = limiter();
+        let t0 = Instant::now();
+        drop(l.admit(Some(IP_A.into()), "alice", t0).unwrap()); // a wrong password
+        assert!(l.admit(Some(IP_A.into()), "bob", t0).is_ok(), "other users");
+        let retry = l.admit(Some(IP_A.into()), "alice", t0).unwrap();
+        retry.succeeded();
+        assert!(l.admit(Some(IP_A.into()), "alice", t0).is_ok());
+    }
+
+    #[test]
+    fn thresholds_per_pair_user_and_address() {
+        let l = limiter();
+        let t0 = Instant::now();
+        // 3 failures for alice from A: alice from A is blocked, alice from B
+        // and bob from A are not.
+        for _ in 0..3 {
+            drop(l.admit(Some(IP_A.into()), "alice", t0).unwrap());
+        }
+        assert_eq!(
+            l.admit(Some(IP_A.into()), "alice", t0).unwrap_err().why,
+            "user from this address"
+        );
+        assert!(l.admit(Some(IP_B.into()), "alice", t0).is_ok()); // 4th for alice
+        assert!(l.admit(Some(IP_A.into()), "bob", t0).is_ok());
+        // 5th failure for alice anywhere: alice is throttled everywhere.
+        drop(l.admit(Some([10, 0, 0, 3].into()), "alice", t0).unwrap());
+        assert_eq!(
+            l.admit(Some([10, 0, 0, 4].into()), "alice", t0)
+                .unwrap_err()
+                .why,
+            "user"
+        );
+        // An address spraying usernames: coarse throttle at the 10th.
+        let l = limiter();
+        for n in 0..10 {
+            drop(l.admit(Some(IP_B.into()), &format!("u{n}"), t0).unwrap());
+        }
+        assert_eq!(
+            l.admit(Some(IP_B.into()), "z", t0).unwrap_err().why,
+            "address"
+        );
+        assert!(
+            l.admit(Some(IP_A.into()), "z", t0).is_ok(),
+            "only that address"
+        );
+        // ...and it ends.
+        assert!(
+            l.admit(Some(IP_B.into()), "z", t0 + Duration::from_secs(2))
+                .is_ok()
+        );
+    }
+
+    /// M1: parallel guesses can't slip past the counts.
+    #[test]
+    fn parallel_attempts_are_bounded() {
+        let l = limiter();
+        let t0 = Instant::now();
+        // 15 at once for one user from one address: one is checked.
+        let same: Vec<_> = (0..15)
+            .filter_map(|_| l.admit(Some(IP_A.into()), "alice", t0).ok())
+            .collect();
+        assert_eq!(same.len(), 1);
+        drop(same);
+        // 15 at once for one user from 15 addresses: at most 5 (minus the 1
+        // above) before the per-user throttle.
+        let spread: Vec<_> = (0..15u8)
+            .filter_map(|n| l.admit(Some([10, 1, 0, n].into()), "alice", t0).ok())
+            .collect();
+        assert_eq!(spread.len(), 4);
+    }
+
+    #[test]
+    fn log_every_is_rate_limited_and_bounded() {
+        let log = LogEvery::new(Duration::from_secs(10));
+        let t0 = Instant::now();
+        assert!(log.due(&"a", t0));
+        assert!(!log.due(&"a", t0 + Duration::from_secs(9)));
+        assert!(log.due(&"b", t0));
+        assert!(log.due(&"a", t0 + Duration::from_secs(10)));
     }
 }

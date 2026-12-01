@@ -72,10 +72,10 @@ ENV KESTREL_STATE_DIR=/var/lib/kestrel
 VOLUME ["/var/lib/kestrel"]
 # Behind Docker's port publishing (userland proxy, or some NAT setups) every
 # client may reach the broker from the same IP (the bridge gateway), and the
-# per-IP limits (32 connections, 20 new ones per 10 s) then cap the *whole*
-# broker. Use host networking, raise the connection limit with
-# -e KESTREL_MAX_CONNECTIONS_PER_IP=1000, and the rate with
-# limits.max_connection_rate_per_ip in a mounted config (ADR-053, ADR-066).
+# per-IP limits (32 connections, 50 new ones per 10 s) then cap the *whole*
+# broker. Use host networking, or raise them with
+# -e KESTREL_MAX_CONNECTIONS_PER_IP=1000 and
+# -e KESTREL_MAX_CONNECTION_RATE_PER_IP=500/10s (ADR-053, ADR-066, ADR-068).
 EXPOSE 8883
 # `kestrel health` does a real TLS handshake and CONNECT; any CONNACK (even
 # "not authorized") proves the broker is alive, so it needs no password.

@@ -12,6 +12,7 @@ import os
 import shutil
 import signal
 import socket
+import ssl
 import subprocess
 import tempfile
 import threading
@@ -154,7 +155,12 @@ class Broker:
             [str(KESTREL), "health", "--no-tls", "-a", f"{HOST}:{self.port}",
              "--timeout", "1s", "-q"], check=False).returncode == 0
 
+    # Every broker started in this process, so scripts can stop them all
+    # even after a crash.
+    started: list["Broker"] = []
+
     def start(self) -> "Broker":
+        Broker.started.append(self)
         log = open(self.log_path, "wb")
         self.proc = subprocess.Popen(
             [str(KESTREL), "broker", "--config", str(self.config_path)],
@@ -229,7 +235,12 @@ class Client:
         if ca_file is not None:
             # TLS, verifying the broker's certificate against this CA (the
             # standard library's `ssl`, which Paho uses underneath).
-            self.c.tls_set(ca_certs=str(ca_file))
+            # Our own SSLContext (TLS 1.2+, certificate and hostname checks on)
+            # instead of Paho's `tls_set`, which uses `ssl.PROTOCOL_TLSv1_2`,
+            # removed in recent Pythons.
+            ctx = ssl.create_default_context(cafile=str(ca_file))
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            self.c.tls_set_context(ctx)
         if will is not None:
             topic, payload, qos, retain = will
             self.c.will_set(topic, payload, qos=qos, retain=retain)

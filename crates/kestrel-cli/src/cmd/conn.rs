@@ -111,28 +111,33 @@ impl SecurityArgs {
         if self.no_tls { PLAIN_PORT } else { TLS_PORT }
     }
 
-    /// Turns the flags into a transport and credentials for `host`.
+    /// Turns the flags into a transport and credentials for `host`
+    /// (`pub` / `sub`).
     ///
-    /// Explicit flags win. For a loopback `host` (`localhost`, `127.0.0.1`,
-    /// `::1`), what wasn't given comes from the broker's development
-    /// credentials (ADR-058): the dev CA when there's no `--cafile`, the
-    /// `admin` user when there's no `-u` / `-P` / `--password-file` /
-    /// `KESTREL_PASSWORD`. `insecure` (health only) skips server
-    /// certificate verification.
+    /// Explicit flags win. Development credentials (ADR-058) fill in what
+    /// wasn't given, for a loopback `host` (`localhost`, `127.0.0.1`,
+    /// `::1`) only:
+    ///
+    /// * the dev CA when there's no `--cafile`;
+    /// * the `admin` user, when there's no `-u` / `-P` / `--password-file`
+    ///   / `KESTREL_PASSWORD`, **and only when the server is verified
+    ///   against the dev CA itself** (no `--cafile`, or one byte-identical
+    ///   to the dev CA; not `--no-tls`). Otherwise the admin password would
+    ///   go to a server nobody vouched for: anyone listening on the port
+    ///   during a broker restart, or a production broker that would count
+    ///   a failed login (review finding F2, ADR-062 addendum).
     ///
     /// # Errors
     /// A usage error for unreadable or unusable files, TLS without any CA,
     /// TLS-only flags with `--no-tls`, or an `admin-password` file that
     /// others can read or another user owns.
-    pub fn resolve(&self, host: &str, insecure: bool, env: Env<'_>) -> anyhow::Result<Resolved> {
+    pub fn resolve(&self, host: &str, env: Env<'_>) -> anyhow::Result<Resolved> {
         let note = |message: String| {
             if self.debug {
                 eprintln!("kestrel: {message}");
             }
         };
-        let state_dir = is_loopback(host)
-            .then(|| dev_credentials::default_state_dir(env))
-            .flatten();
+        let (transport, trust) = self.transport(host, false, env, &note)?;
 
         // Credentials: -P, else --password-file, else $KESTREL_PASSWORD.
         let mut password = match (&self.password, &self.password_file) {
@@ -141,57 +146,29 @@ impl SecurityArgs {
             (None, None) => env("KESTREL_PASSWORD"),
         };
         let mut username = self.username.clone();
-        if username.is_none()
-            && password.is_none()
-            && let Some(dir) = &state_dir
-        {
-            let path = dir.join(dev_credentials::ADMIN_PASSWORD);
-            match read_private_secret(&path)? {
-                Some(secret) => {
-                    note(format!(
-                        "using development credentials from {}",
-                        path.display()
-                    ));
-                    username = Some(dev_credentials::ADMIN_USER.to_owned());
-                    password = Some(secret);
+        if username.is_none() && password.is_none() {
+            match trust {
+                Trust::DevCa(dir) => {
+                    let path = dir.join(dev_credentials::ADMIN_PASSWORD);
+                    match read_private_secret(&path)? {
+                        Some(secret) => {
+                            note(format!(
+                                "using development credentials from {}",
+                                path.display()
+                            ));
+                            username = Some(dev_credentials::ADMIN_USER.to_owned());
+                            password = Some(secret);
+                        }
+                        None => note(format!("no readable {}", path.display())),
+                    }
                 }
-                None => note(format!("no readable {}", path.display())),
+                Trust::Other => note(
+                    "no credentials: the server isn't verified by the development CA, \
+                     so the development admin password isn't sent"
+                        .to_owned(),
+                ),
             }
         }
-
-        let transport = if self.no_tls {
-            if self.cafile.is_some() || self.cert.is_some() || insecure {
-                return Err(usage(
-                    "--cafile, --cert, --key and --insecure need TLS (drop --no-tls)",
-                ));
-            }
-            note("plain TCP (--no-tls): nothing is encrypted".to_owned());
-            Transport::Tcp
-        } else {
-            let config = if insecure {
-                note("TLS without verifying the server certificate (--insecure)".to_owned());
-                insecure_tls_config()?
-            } else {
-                let ca = self.ca_pem(state_dir.as_deref(), &note)?;
-                let identity = match (&self.cert, &self.key) {
-                    (Some(cert), Some(key)) => Some((read_file(cert)?, read_file(key)?)),
-                    _ => None,
-                };
-                let identity = identity
-                    .as_ref()
-                    .map(|(cert, key)| (cert.as_slice(), key.as_slice()));
-                tls_config(&ca, identity).map_err(|err| usage(err.to_string()))?
-            };
-            Transport::Tls {
-                config,
-                // `[::1]` is how a user may write an IPv6 literal; the
-                // certificate check wants the bare address.
-                server_name: host
-                    .trim_start_matches('[')
-                    .trim_end_matches(']')
-                    .to_owned(),
-            }
-        };
         Ok(Resolved {
             transport,
             username,
@@ -199,23 +176,164 @@ impl SecurityArgs {
         })
     }
 
+    /// The transport alone, never with credentials (`health`). `insecure`
+    /// skips server certificate verification.
+    ///
+    /// # Errors
+    /// As [`resolve`](Self::resolve), minus the credential files.
+    pub fn resolve_transport(
+        &self,
+        host: &str,
+        insecure: bool,
+        env: Env<'_>,
+    ) -> anyhow::Result<Transport> {
+        let note = |message: String| {
+            if self.debug {
+                eprintln!("kestrel: {message}");
+            }
+        };
+        Ok(self.transport(host, insecure, env, &note)?.0)
+    }
+
+    /// TLS or TCP for `host`, and what vouches for the server.
+    fn transport(
+        &self,
+        host: &str,
+        insecure: bool,
+        env: Env<'_>,
+        note: &dyn Fn(String),
+    ) -> anyhow::Result<(Transport, Trust)> {
+        let state_dir = is_loopback(host)
+            .then(|| dev_credentials::default_state_dir(env))
+            .flatten();
+        if self.no_tls {
+            if self.cafile.is_some() || self.cert.is_some() || insecure {
+                return Err(usage(
+                    "--cafile, --cert, --key and --insecure need TLS (drop --no-tls)",
+                ));
+            }
+            note("plain TCP (--no-tls): nothing is encrypted".to_owned());
+            return Ok((Transport::Tcp, Trust::Other));
+        }
+        let (config, trust) = if insecure {
+            note("TLS without verifying the server certificate (--insecure)".to_owned());
+            (insecure_tls_config()?, Trust::Other)
+        } else {
+            let (ca, trust) = self.ca_pem(state_dir.as_deref(), note)?;
+            let identity = match (&self.cert, &self.key) {
+                (Some(cert), Some(key)) => Some((read_file(cert)?, read_file(key)?)),
+                _ => None,
+            };
+            let identity = identity
+                .as_ref()
+                .map(|(cert, key)| (cert.as_slice(), key.as_slice()));
+            let config = tls_config(&ca, identity).map_err(|err| usage(err.to_string()))?;
+            (config, trust)
+        };
+        let transport = Transport::Tls {
+            config,
+            // `[::1]` is how a user may write an IPv6 literal; the
+            // certificate check wants the bare address.
+            server_name: host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_owned(),
+        };
+        Ok((transport, trust))
+    }
+
     /// The CA certificates to trust: `--cafile`, else the dev CA for
-    /// loopback hosts.
-    fn ca_pem(&self, state_dir: Option<&Path>, note: &dyn Fn(String)) -> anyhow::Result<Vec<u8>> {
+    /// loopback hosts. Also says whether that *is* the dev CA.
+    fn ca_pem(
+        &self,
+        state_dir: Option<&Path>,
+        note: &dyn Fn(String),
+    ) -> anyhow::Result<(Vec<u8>, Trust)> {
+        let dev_ca = |dir: &Path| std::fs::read(dir.join(dev_credentials::CA_CERT)).ok();
         if let Some(path) = &self.cafile {
-            return read_file(path);
+            let pem = read_file(path)?;
+            // A copy of the dev CA is the dev CA: same bytes, same trust.
+            let trust = match state_dir {
+                Some(dir) if dev_ca(dir).is_some_and(|dev| dev == pem) => {
+                    Trust::DevCa(dir.to_path_buf())
+                }
+                _ => Trust::Other,
+            };
+            return Ok((pem, trust));
         }
         if let Some(dir) = state_dir {
-            let path = dir.join(dev_credentials::CA_CERT);
-            if let Ok(pem) = std::fs::read(&path) {
-                note(format!("trusting the development CA {}", path.display()));
-                return Ok(pem);
+            if let Some(pem) = dev_ca(dir) {
+                note(format!(
+                    "trusting the development CA {}",
+                    dir.join(dev_credentials::CA_CERT).display()
+                ));
+                return Ok((pem, Trust::DevCa(dir.to_path_buf())));
             }
-            note(format!("no readable {}", path.display()));
+            note(format!(
+                "no readable {}",
+                dir.join(dev_credentials::CA_CERT).display()
+            ));
         }
         Err(usage(
             "TLS needs a CA to verify the broker: pass --cafile (or --no-tls for a plain listener)",
         ))
+    }
+}
+
+/// What vouches for the server we connect to.
+#[derive(Debug, PartialEq, Eq)]
+enum Trust {
+    /// Verified against the development CA in this state directory: the
+    /// development credentials may be sent.
+    DevCa(PathBuf),
+    /// Anything else (another CA, `--insecure`, `--no-tls`): they may not.
+    Other,
+}
+
+/// TLS flags without credentials, for `kestrel health` (which never sends
+/// any: a CONNACK refusing them still proves the broker is up).
+#[derive(Args, Debug, Default)]
+pub struct TlsArgs {
+    /// Plain TCP instead of TLS (default port then 1883), for a broker's
+    /// `[listener.plain]`.
+    #[arg(long)]
+    pub no_tls: bool,
+    /// CA certificate(s) (PEM) to verify the broker with. Default for
+    /// localhost: the broker's development CA, if readable.
+    #[arg(long, value_name = "PEM")]
+    pub cafile: Option<PathBuf>,
+    /// Client certificate (PEM) for mutual TLS; needs `--key`.
+    #[arg(long, value_name = "PEM", requires = "key")]
+    pub cert: Option<PathBuf>,
+    /// Private key (PEM) of `--cert`.
+    #[arg(long, value_name = "PEM", requires = "cert")]
+    pub key: Option<PathBuf>,
+    /// Print which CA was used (to stderr).
+    #[arg(long)]
+    pub debug: bool,
+}
+
+impl TlsArgs {
+    /// The port to use when none was given.
+    #[must_use]
+    pub fn default_port(&self) -> u16 {
+        if self.no_tls { PLAIN_PORT } else { TLS_PORT }
+    }
+
+    /// The transport for `host`; see [`SecurityArgs::resolve_transport`].
+    ///
+    /// # Errors
+    /// As [`SecurityArgs::resolve_transport`].
+    pub fn resolve(&self, host: &str, insecure: bool, env: Env<'_>) -> anyhow::Result<Transport> {
+        SecurityArgs {
+            no_tls: self.no_tls,
+            cafile: self.cafile.clone(),
+            cert: self.cert.clone(),
+            key: self.key.clone(),
+            debug: self.debug,
+            ..SecurityArgs::default()
+        }
+        .resolve_transport(host, insecure, env)
     }
 }
 
@@ -357,7 +475,7 @@ impl ConnArgs {
         let mut options = self.options()?;
         let resolved = self
             .security
-            .resolve(&self.host, false, &|name| std::env::var(name).ok())?;
+            .resolve(&self.host, &|name| std::env::var(name).ok())?;
         options.username = resolved.username;
         options.password = resolved.password;
         let port = self.port();
@@ -572,7 +690,7 @@ mod tests {
             no_tls: true,
             ..SecurityArgs::default()
         }
-        .resolve("example.com", false, &|_| None)
+        .resolve("example.com", &|_| None)
         .unwrap();
         let shown = format!("{args:?} {resolved:?}");
         assert!(!shown.contains("hunter2"), "{shown}");
@@ -613,9 +731,7 @@ mod tests {
         write(&dir, dev_credentials::ADMIN_PASSWORD, "s3cret", 0o600);
         let env = env_for(&dir);
 
-        let local = SecurityArgs::default()
-            .resolve("localhost", false, &env)
-            .unwrap();
+        let local = SecurityArgs::default().resolve("localhost", &env).unwrap();
         assert_eq!(local.username.as_deref(), Some("admin"));
         assert_eq!(local.password.as_deref(), Some(&b"s3cret"[..]));
         assert!(
@@ -623,13 +739,13 @@ mod tests {
         );
 
         // Not for other hosts: no CA → a usage error, no credentials.
-        let remote = SecurityArgs::default().resolve("broker.example", false, &env);
+        let remote = SecurityArgs::default().resolve("broker.example", &env);
         assert!(remote.unwrap_err().is::<Usage>());
         let remote = SecurityArgs {
             no_tls: true,
             ..SecurityArgs::default()
         }
-        .resolve("broker.example", false, &env)
+        .resolve("broker.example", &env)
         .unwrap();
         assert_eq!(remote.username, None);
 
@@ -639,7 +755,7 @@ mod tests {
             password: Some("pw".into()),
             ..SecurityArgs::default()
         }
-        .resolve("localhost", false, &env)
+        .resolve("localhost", &env)
         .unwrap();
         assert_eq!(explicit.username.as_deref(), Some("alice"));
         assert_eq!(explicit.password.as_deref(), Some(&b"pw"[..]));
@@ -653,10 +769,57 @@ mod tests {
             }
         };
         let from_env = SecurityArgs::default()
-            .resolve("localhost", false, &with_env)
+            .resolve("localhost", &with_env)
             .unwrap();
         assert_eq!(from_env.username, None);
         assert_eq!(from_env.password.as_deref(), Some(&b"from-env"[..]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F2: the dev admin password goes only to a server verified by the
+    /// dev CA itself.
+    #[test]
+    fn development_credentials_only_with_the_development_ca() {
+        let dir = state_dir("trust");
+        let dev_ca = ca_pem();
+        write(&dir, dev_credentials::CA_CERT, &dev_ca, 0o644);
+        write(&dir, dev_credentials::ADMIN_PASSWORD, "s3cret", 0o600);
+        write(&dir, "operator-ca.pem", &ca_pem(), 0o644);
+        write(&dir, "copy-of-dev-ca.pem", &dev_ca, 0o644);
+        let env = env_for(&dir);
+        let with = |args: SecurityArgs| args.resolve("localhost", &env).unwrap();
+
+        // A foreign --cafile: anonymous.
+        let foreign = with(SecurityArgs {
+            cafile: Some(dir.join("operator-ca.pem")),
+            ..SecurityArgs::default()
+        });
+        assert_eq!(foreign.username, None);
+        assert_eq!(foreign.password, None);
+
+        // --no-tls: nothing verifies the server, anonymous.
+        let plain = with(SecurityArgs {
+            no_tls: true,
+            ..SecurityArgs::default()
+        });
+        assert_eq!(plain.username, None);
+        assert_eq!(plain.password, None);
+
+        // A byte-identical copy of the dev CA is the dev CA.
+        let copy = with(SecurityArgs {
+            cafile: Some(dir.join("copy-of-dev-ca.pem")),
+            ..SecurityArgs::default()
+        });
+        assert_eq!(copy.username.as_deref(), Some("admin"));
+
+        // No flags: the quick start keeps working.
+        let quick = with(SecurityArgs::default());
+        assert_eq!(quick.username.as_deref(), Some("admin"));
+        assert_eq!(quick.password.as_deref(), Some(&b"s3cret"[..]));
+
+        // `health` resolves a transport only; `--insecure` is accepted.
+        let health = TlsArgs::default().resolve("localhost", true, &env);
+        assert!(matches!(health, Ok(Transport::Tls { .. })));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -667,7 +830,7 @@ mod tests {
         write(&dir, dev_credentials::CA_CERT, &ca_pem(), 0o644);
         write(&dir, dev_credentials::ADMIN_PASSWORD, "s3cret", 0o640);
         let err = SecurityArgs::default()
-            .resolve("localhost", false, &env_for(&dir))
+            .resolve("localhost", &env_for(&dir))
             .unwrap_err();
         assert!(err.is::<Usage>());
         assert!(err.to_string().contains("readable by other users"), "{err}");
@@ -684,7 +847,7 @@ mod tests {
             no_tls: true,
             ..SecurityArgs::default()
         }
-        .resolve("example.com", false, &|_| None)
+        .resolve("example.com", &|_| None)
         .unwrap();
         assert_eq!(resolved.password.as_deref(), Some(&b"line-one"[..]));
 
@@ -693,13 +856,13 @@ mod tests {
             cafile: Some(dir.join("pw")),
             ..SecurityArgs::default()
         }
-        .resolve("example.com", false, &|_| None);
+        .resolve("example.com", &|_| None);
         assert!(tls_flag_without_tls.unwrap_err().is::<Usage>());
         let missing = SecurityArgs {
             cafile: Some(dir.join("absent.pem")),
             ..SecurityArgs::default()
         }
-        .resolve("example.com", false, &|_| None);
+        .resolve("example.com", &|_| None);
         assert!(missing.unwrap_err().is::<Usage>());
         let _ = std::fs::remove_dir_all(&dir);
     }

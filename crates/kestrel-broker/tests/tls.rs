@@ -365,10 +365,22 @@ async fn password_login_over_tls() {
         try_login(b.addr, &opts, with_password("a2", "alice", b"nope")).await,
         Some(ReasonCode::BadUserNameOrPassword)
     );
-    // Backoff: right after a failure, even the right password gets 0x9F.
+    // One failure blocks nothing (ADR-068): the corrected password works.
     assert_eq!(
         try_login(b.addr, &opts, with_password("a3", "alice", b"wonderland")).await,
-        Some(ReasonCode::ConnectionRateExceeded)
+        Some(ReasonCode::Success)
+    );
+    // Three failures for alice from this address: then even the right
+    // password gets 0x86 (the backoff isn't revealed on the wire).
+    for id in ["a4", "a5", "a6"] {
+        assert_eq!(
+            try_login(b.addr, &opts, with_password(id, "alice", b"nope")).await,
+            Some(ReasonCode::BadUserNameOrPassword)
+        );
+    }
+    assert_eq!(
+        try_login(b.addr, &opts, with_password("a7", "alice", b"wonderland")).await,
+        Some(ReasonCode::BadUserNameOrPassword)
     );
     // Anonymous: refused (no allow_insecure_anonymous).
     assert_eq!(

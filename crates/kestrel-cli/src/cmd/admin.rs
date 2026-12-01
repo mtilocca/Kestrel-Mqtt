@@ -195,6 +195,11 @@ fn load_or_empty(path: &Path) -> Result<PasswordFile, String> {
 /// Writes `entries` to a new file next to `path` (mode 0600, created
 /// exclusively) and renames it over `path`: readers see the old file or
 /// the new one, never half of one.
+///
+/// If `path` exists, the new file gets its owner, group and mode first
+/// (`fchown` / `fchmod` on the open file, before the rename), so a
+/// `root:kestrel 0640` file stays readable by the broker (ADR-068). If that
+/// isn't allowed (not root, not the owner), nothing is changed.
 fn save(path: &Path, entries: &PasswordFile) -> Result<(), String> {
     let dir = path
         .parent()
@@ -211,9 +216,13 @@ fn save(path: &Path, entries: &PasswordFile) -> Result<(), String> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
+    let original = std::fs::metadata(path).ok();
     let result = options
         .open(&tmp)
         .and_then(|mut f| {
+            if let Some(meta) = &original {
+                keep_owner_and_mode(&f, meta)?;
+            }
             f.write_all(entries.render().as_bytes())?;
             f.sync_all()
         })
@@ -222,6 +231,19 @@ fn save(path: &Path, entries: &PasswordFile) -> Result<(), String> {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("can't write {}: {err}", path.display()));
     }
+    Ok(())
+}
+
+/// Gives the open file `meta`'s owner, group and permission bits.
+#[cfg(unix)]
+fn keep_owner_and_mode(file: &std::fs::File, meta: &std::fs::Metadata) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    std::os::unix::fs::fchown(file, Some(meta.uid()), Some(meta.gid()))?;
+    file.set_permissions(std::fs::Permissions::from_mode(meta.mode() & 0o777))
+}
+
+#[cfg(not(unix))]
+fn keep_owner_and_mode(_file: &std::fs::File, _meta: &std::fs::Metadata) -> std::io::Result<()> {
     Ok(())
 }
 

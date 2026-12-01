@@ -169,9 +169,11 @@ impl Default for SecuritySettings {
     }
 }
 
-/// Default `limits.max_connection_rate_per_ip`: 20 new connections per 10 s.
+/// Default `limits.max_connection_rate_per_ip`: 50 new connections per 10 s
+/// (ADR-068; 20 was too tight for a gateway's local services restarting
+/// together, or several clients behind one NAT).
 pub const DEFAULT_CONNECTION_RATE: ConnectionRate = ConnectionRate {
-    max: 20,
+    max: 50,
     per: Duration::from_secs(10),
 };
 

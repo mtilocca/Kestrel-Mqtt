@@ -21,6 +21,7 @@
 #   KESTREL_LOG_FORMAT       log.format
 #   KESTREL_WORKER_THREADS   runtime.worker_threads
 #   KESTREL_MAX_CONNECTIONS  limits.max_connections
+#   KESTREL_MAX_CONNECTION_RATE_PER_IP  limits.max_connection_rate_per_ip
 #
 # Values that would make memory unbounded (a 0 budget, no keep-alive cap,
 # a packet size above MQTT's 256 MiB limit) are refused, not accepted as
@@ -109,7 +110,7 @@
 # New connections per address per period, checked before the TLS handshake
 # (IPv6: per /64, like max_connections_per_ip). "count/period": count
 # 1..=100000, period 1s..=1h.
-#max_connection_rate_per_ip = "20/10s"
+#max_connection_rate_per_ip = "50/10s"
 
 [memory]
 # Broker-wide budgets: shared by all clients, so many clients together can't
@@ -193,8 +194,9 @@
 
 [tls]
 # Server certificate chain and private key (PEM). Both, or neither (=
-# development credentials). The key file must not be readable by group or
-# others (chmod 600), or the broker refuses to start.
+# development credentials). The key file must be mode 0600 (owned by the
+# broker's user), or 0640 owned by root with a group only the broker is in
+# (the systemd unit: root:kestrel); anything else refuses to start.
 # cert_file = "/etc/kestrel/server.pem"
 # key_file = "/etc/kestrel/server-key.pem"
 # Oldest TLS version: "1.2" or "1.3". TLS 1.0/1.1 are never offered.
@@ -219,7 +221,9 @@
 [auth]
 # The password file: `user:$argon2id$...` lines, managed with
 #   kestrel admin passwd add|delete|list
-# Default with development credentials: <state_dir>/passwd.
+# Default with development credentials: <state_dir>/passwd. With the
+# systemd unit: root:kestrel 0640 (`kestrel admin passwd`, run as root,
+# keeps owner, group and mode).
 # password_file = "/etc/kestrel/passwd"
 # Let clients without credentials in (anonymous, with acl.anonymous_roles).
 # WARN at every start. For tests only.
@@ -227,9 +231,12 @@
 # Password checks (Argon2id, ~19 MiB each) running at once; the rest wait
 # (inside connect_timeout). Counted in the memory total. 1..=64.
 #max_concurrent_hashes = 1
-# After a failed login the address and the username are blocked for this
-# long, doubling per failure up to failure_backoff_max (CONNACK 0x9F,
-# password not checked meanwhile). 10ms..=10m and up to 1h.
+# Failed logins are counted per (address, user), per user and per address
+# (ADR-068). From the 3rd failure for a user from one address, the 5th for a
+# user from anywhere, or the 10th from one address within a minute, that key
+# is blocked for failure_backoff, doubling per further failure up to
+# failure_backoff_max. Blocked logins get the same CONNACK 0x86 as a wrong
+# password, without the password being checked. 10ms..=10m and up to 1h.
 #failure_backoff = "1s"
 #failure_backoff_max = "60s"
 
