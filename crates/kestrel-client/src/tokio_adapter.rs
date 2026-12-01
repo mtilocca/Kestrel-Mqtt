@@ -94,6 +94,11 @@ impl AsyncClient {
     ) -> Result<(Self, Messages), ClientError> {
         let limit = std::time::Duration::from_millis(options.connect_timeout_ms);
         let open = async {
+            // When `addr` resolves to several addresses (`localhost` →
+            // `::1`, `127.0.0.1`), tokio tries them in order until one
+            // accepts the TCP connection. Only TCP failures move on to the
+            // next address: a TLS failure below is final, never a reason
+            // to try another server.
             let tcp = TcpStream::connect(addr).await.map_err(io_error)?;
             // MQTT packets are small and latency matters more than batching.
             let _ = tcp.set_nodelay(true);
@@ -110,14 +115,17 @@ impl AsyncClient {
             } => {
                 let name = ServerName::try_from(server_name.clone())
                     .map_err(|err| ClientError::Tls(format!("{server_name:?}: {err}")))?;
+                // Which of the resolved addresses answered, for the error
+                // message ("localhost" may be ::1 or 127.0.0.1).
+                let peer = tcp
+                    .peer_addr()
+                    .map_or_else(|_| "?".to_owned(), |addr| addr.to_string());
                 let handshake =
                     TlsConnector::from(std::sync::Arc::clone(config)).connect(name, tcp);
-                // A handshake error comes back as an `io::Error` wrapping
-                // the rustls error ("invalid peer certificate: …").
                 let tls = tokio::time::timeout(limit, handshake)
                     .await
                     .map_err(|_| ClientError::ConnectTimeout)?
-                    .map_err(|err| ClientError::Tls(err.to_string()))?;
+                    .map_err(|err| crate::tls::handshake_error(peer, &err))?;
                 Self::start(tls, options).await
             }
         }

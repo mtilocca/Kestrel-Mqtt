@@ -32,7 +32,7 @@ wait_healthy() {  # address, extra health flags...
   return 1
 }
 
-[ -x "$K" ] || { echo "no $K: run 'cargo build --release -p kestrel-cli'"; exit 2; }
+[ -x "$K" ] || { echo "no $K: run 'cargo build --release -p kestrel-mqtt'"; exit 2; }
 command -v openssl >/dev/null || { echo "openssl is needed"; exit 2; }
 HAVE_MOSQ=1; command -v mosquitto_pub >/dev/null || HAVE_MOSQ=0
 # Never touch the user's real state directory (~/.local/state/kestrel).
@@ -131,11 +131,11 @@ wait_healthy "$B" $CA; check "broker up with our own certificate (health --cafil
 H="-H localhost -p $PB $CA"
 "$K" sub $H -u dashboard -P pw-dashboard -t 'sensors/#' -v -C 2 -W 5 > "$WORK/dash.out" & SP=$!
 sleep 0.5
-"$K" pub $H -u sensor-1 -P pw-sensor-1 -t sensors/sensor-1/temp -m 20.5 -q 1; check "sensor-1 publishes its own topic" "$?" "0"
+"$K" pub $H -u sensor-1 -P pw-sensor-1 -t sensors/sensor-1/temp -m SECRET-20.5 -q 1; check "sensor-1 publishes its own topic" "$?" "0"
 "$K" pub $H -u sensor-1 -P pw-sensor-1 -t sensors/sensor-2/temp -m FORGED -q 1 2>/dev/null; refused "sensor-1 refused on sensor-2's topic (PUBACK 0x87)" $?
 "$K" pub $H -u dashboard -P pw-dashboard -t sensors/sensor-1/temp -m FORGED -q 1 2>/dev/null; refused "dashboard (read-only) refused to publish" $?
 "$K" pub $H -u sensor-2 -P pw-sensor-2 -t sensors/sensor-2/temp -m 19.0 -q 1
-wait $SP; check "dashboard got exactly the two genuine readings" "$(tr '\n' '|' < "$WORK/dash.out")" "sensors/sensor-1/temp 20.5|sensors/sensor-2/temp 19.0|"
+wait $SP; check "dashboard got exactly the two genuine readings" "$(tr '\n' '|' < "$WORK/dash.out")" "sensors/sensor-1/temp SECRET-20.5|sensors/sensor-2/temp 19.0|"
 "$K" sub $H -u sensor-1 -P pw-sensor-1 -t 'sensors/#' -C 1 -W 2 >/dev/null 2>&1; refused "sensor-1 can't read everyone's data (SUBACK 0x87)" $?
 "$K" pub $H -t sensors/x -m y 2>/dev/null; refused "anonymous refused" $?
 "$K" pub -H 127.0.0.1 -p "$PB" --no-tls -t sensors/x -m y 2>/dev/null; refused "plain TCP refused" $?
@@ -162,7 +162,8 @@ echo "== C. mistakes"
 head -c 70000 /dev/zero | tr '\0' x > "$WORK/big"
 "$K" pub $H -u sensor-1 -P pw-sensor-1 -t sensors/sensor-1/big -f "$WORK/big" 2>/dev/null; refused "70 KB message over the 64 KiB limit" $?
 "$K" health -a "$B" $CA -q; check "broker still healthy" "$?" "0"
-if grep -q "20.5\|FORGED\|pw-sensor\|pw-dashboard" "$WORK/broker.log"; then bad "payload or password in the log"; else ok "no payloads or passwords in the log"; fi
+# Fixed strings (-F): as a pattern, "20.5" would also match timestamps like 10:20:53.
+if grep -qF -e SECRET-20.5 -e FORGED -e pw-sensor -e pw-dashboard "$WORK/broker.log"; then bad "payload or password in the log"; else ok "no payloads or passwords in the log"; fi
 # Last: a wrong password puts this address into a short backoff.
 "$K" pub $H -u sensor-1 -P wrong -t sensors/sensor-1/x -m y 2>/dev/null; refused "wrong password refused" $?
 

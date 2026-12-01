@@ -1,0 +1,53 @@
+# syntax=docker/dockerfile:1
+#
+# The release image (ADR-070): the SAME static musl binaries as the release
+# tarballs, built once by cargo-zigbuild, copied into `scratch`. Nothing is
+# compiled here, so a multi-arch build needs no emulation (QEMU) at all.
+# dist/Dockerfile (builds from source) is for local use and CI checks.
+#
+#   # context: a directory holding bin/<platform>/kestrel, e.g.
+#   #   bin/linux/amd64/kestrel  bin/linux/arm64/kestrel  bin/linux/arm/v7/kestrel
+#   docker buildx build -f dist/Dockerfile.release \
+#     --platform linux/amd64,linux/arm64,linux/arm/v7 -t kestrel <context>
+#
+# Runtime behaviour is identical to dist/Dockerfile: see the comments there.
+
+# --- Stage 1: the root filesystem (runs on the build machine) ----------------
+# `--platform=$BUILDPLATFORM`: this stage only makes directories and a text
+# file, so it runs natively once, whatever the target platform.
+FROM --platform=$BUILDPLATFORM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f AS rootfs
+RUN mkdir -p /rootfs/var/lib/kestrel /rootfs/etc/kestrel \
+    && chown 10001:10001 /rootfs/var/lib/kestrel \
+    && chmod 0700 /rootfs/var/lib/kestrel
+RUN printf '%s\n' \
+    '# Kestrel in Docker: development defaults. Mount your own file here' \
+    '# (tls.cert_file, tls.key_file, auth.password_file, [acl]) for production.' \
+    '[listener]' \
+    'bind = "0.0.0.0:8883"' \
+    '[tls]' \
+    'allow_insecure_dev_credentials = true' \
+    > /rootfs/etc/kestrel/kestrel.toml
+
+# --- Stage 2: run -------------------------------------------------------------
+FROM scratch
+# Set by buildx per platform: linux/amd64, linux/arm64, linux/arm/v7.
+ARG TARGETPLATFORM
+COPY --chmod=0755 bin/${TARGETPLATFORM}/kestrel /kestrel
+COPY --from=rootfs /rootfs/ /
+# Links the GHCR package to the repository (and shows these on its page).
+LABEL org.opencontainers.image.source="https://github.com/mtilocca/kestrel-mqtt" \
+      org.opencontainers.image.description="Kestrel: a lightweight, secure-by-default MQTT 5 broker" \
+      org.opencontainers.image.licenses="Apache-2.0"
+USER 10001:10001
+ENV KESTREL_CONFIG=/etc/kestrel/kestrel.toml
+ENV KESTREL_STATE_DIR=/var/lib/kestrel
+VOLUME ["/var/lib/kestrel"]
+EXPOSE 8883
+HEALTHCHECK --interval=10s --timeout=5s --start-period=5s --retries=3 \
+    CMD ["/kestrel", "health", "--insecure", "--quiet", "--timeout", "3s"]
+STOPSIGNAL SIGTERM
+# `docker run IMAGE` runs the broker; arguments replace CMD, so
+# `docker run IMAGE broker --config /path` and `docker run IMAGE health`
+# work too.
+ENTRYPOINT ["/kestrel"]
+CMD ["broker", "run"]

@@ -1,0 +1,11 @@
+#!/bin/sh
+# kestrel .deb: after removal. `purge` also deletes the state directory
+# (development credentials: a local CA key and the generated admin
+# password). The `kestrel` user stays, as Debian policy asks.
+set -e
+
+#DEBHELPER#
+
+if [ "$1" = "purge" ]; then
+    rm -rf /var/lib/kestrel
+fi

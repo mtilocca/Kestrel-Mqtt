@@ -35,7 +35,7 @@ tests and examples, which Cargo compiles into small programs with their own
 flowchart TD
     WS["Workspace<br/>Cargo.toml (root)"] --> T["crate: kestrel-topic"]
     WS --> C["crate: kestrel-codec"]
-    WS -.-> CLI["crate: kestrel-cli (Phase 5)"]
+    WS -.-> CLI["crate: kestrel-mqtt (Phase 5)"]
 
     T --> TL["src/lib.rs → library"]
     T --> TT["tests/properties.rs → test binary"]
@@ -55,7 +55,7 @@ flowchart TD
   has a `main`. Try it:
   `cargo run -p kestrel-codec --example decode_hex -- e0 01 8e`
 * **Phase 2:** the first async server needs a program to start (`#[tokio::main] async fn main()`).
-* **Phase 5:** `crates/kestrel-cli/src/main.rs` becomes the `kestrel` binary,
+* **Phase 5:** `crates/kestrel-mqtt/src/main.rs` becomes the `kestrel` binary,
   and it is deliberately *thin*: parse arguments, then call the libraries.
   All the logic stays in libraries, where it is easy to test.
 
@@ -500,7 +500,7 @@ apart from functions.
 
 ---
 
-## 15. Async Rust (Phase 2: `kestrel-mqtt`, `kestrel-broker`)
+## 15. Async Rust (Phase 2: `kestrel-session`, `kestrel-broker`)
 
 The broker handles thousands of connections with a few threads. Rust does
 this with `async`/`await` on the **tokio** runtime.
@@ -527,15 +527,15 @@ Four things that surprise newcomers:
    because partially read bytes stay in `Framed`'s buffer.
 4. **`Drop` releases resources, always.** A connection's slot
    (`OwnedSemaphorePermit` in `kestrel-broker`) and its share of the
-   large-packet budget (`kestrel-mqtt/src/budget.rs`) are values whose `Drop`
+   large-packet budget (`kestrel-session/src/budget.rs`) are values whose `Drop`
    gives them back, whether the task ends normally, errors, panics or is
    cancelled. No `defer`, no `finally`: the compiler inserts the drop.
 
 Read in this order: `kestrel-broker/src/main.rs` (runtime setup, no
 `#[tokio::main]` magic) → `kestrel-broker/src/lib.rs` (`serve`, the accept
-loop) → `kestrel-mqtt/src/connection.rs` (`handle_connection`, `select!`) →
-`kestrel-mqtt/src/session.rs` (the rules, plain sync code).
+loop) → `kestrel-session/src/connection.rs` (`handle_connection`, `select!`) →
+`kestrel-session/src/session.rs` (the rules, plain sync code).
 
 Tests use `#[tokio::test(start_paused = true)]`: tokio's clock stands still and
 jumps to the next timer whenever all tasks are waiting, so timeout tests are
-instant and deterministic (`kestrel-mqtt/tests/connection.rs`).
+instant and deterministic (`kestrel-session/tests/connection.rs`).

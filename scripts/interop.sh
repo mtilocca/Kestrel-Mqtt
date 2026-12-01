@@ -42,7 +42,7 @@ bind = "127.0.0.1:$PORT"
 max_connection_rate_per_ip = "1000/1s"
 EOF
 
-cargo build -q -p kestrel-cli || exit 1
+cargo build -q -p kestrel-mqtt || exit 1
 KESTREL_STATE_DIR="$STATE" KESTREL_LOG=debug target/debug/kestrel broker -c "$CONFIG" >"$LOG" 2>&1 &
 BROKER=$!
 trap 'kill $BROKER 2>/dev/null; wait $BROKER 2>/dev/null; rm -rf "$STATE"' EXIT

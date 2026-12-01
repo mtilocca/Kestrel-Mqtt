@@ -1,0 +1,17 @@
+#!/bin/sh
+# kestrel .deb: after unpacking (ADR-070).
+# Creates the system user `kestrel` (the same user as dist/kestrel-sysusers.conf
+# for tarball installs; useradd works with or without systemd, e.g. in
+# containers) and the state directory. Debian never removes system users.
+set -e
+
+if [ "$1" = "configure" ]; then
+    if ! getent passwd kestrel >/dev/null; then
+        useradd --system --user-group --home-dir /var/lib/kestrel \
+            --no-create-home --shell /usr/sbin/nologin kestrel
+    fi
+    # Development credentials live here when no certificate is configured.
+    install -d -m 0700 -o kestrel -g kestrel /var/lib/kestrel
+fi
+
+#DEBHELPER#

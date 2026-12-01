@@ -26,7 +26,7 @@ use kestrel_codec::{
     ReasonCode, Subscribe, SubscribeAck, SubscribeProperties, Subscription, SubscriptionOptions,
 };
 use kestrel_core::{RouterConfig, RouterHandle, spawn_router};
-use kestrel_mqtt::{Closed, ConnectionConfig, MqttCodec, ReadBudget, handle_connection};
+use kestrel_session::{Closed, ConnectionConfig, MqttCodec, ReadBudget, handle_connection};
 use kestrel_topic::{TopicFilter, TopicName};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::task::JoinHandle;
@@ -715,7 +715,7 @@ async fn session_expiry_is_granted_up_to_the_maximum() {
 /// connect timeout, then gets CONNACK 0x89 Server busy.
 #[tokio::test(start_paused = true)]
 async fn handshake_slots_are_bounded() {
-    let limit = kestrel_mqtt::HandshakeLimit::new(1);
+    let limit = kestrel_session::HandshakeLimit::new(1);
     let config = ConnectionConfig {
         handshakes: Some(limit.clone()),
         // Longer than the connect timeout, so the blocked CONNACK below keeps
@@ -752,7 +752,7 @@ async fn handshake_slots_are_bounded() {
 /// The handshake slot is given back once CONNACK is out.
 #[tokio::test(start_paused = true)]
 async fn handshake_slot_is_released_after_connack() {
-    let limit = kestrel_mqtt::HandshakeLimit::new(1);
+    let limit = kestrel_session::HandshakeLimit::new(1);
     let (mut client, _task) = start(ConnectionConfig {
         handshakes: Some(limit.clone()),
         ..ConnectionConfig::default()
@@ -792,7 +792,7 @@ async fn never_sends_more_than_the_client_accepts() {
     );
     assert!(matches!(
         task.await.unwrap(),
-        Closed::Write(kestrel_mqtt::WriteError::TooLargeForPeer { max: 10, .. })
+        Closed::Write(kestrel_session::WriteError::TooLargeForPeer { max: 10, .. })
     ));
 
     // Limit 64: everything we send fits.

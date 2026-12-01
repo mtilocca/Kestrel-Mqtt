@@ -65,7 +65,7 @@ as ADRs after the Phase 4 merge. Remaining open questions in §8.
 
 ## 4. Debian package (`.deb`)
 
-* Built with `cargo-deb` from `crates/kestrel-cli` (Phase 5 binary).
+* Built with `cargo-deb` from `crates/kestrel-mqtt` (Phase 5 binary).
 * **Installs:** `/usr/bin/kestrel`, `/etc/kestrel/kestrel.toml`
   (a *conffile*: user changes survive upgrades), the systemd unit,
   `/usr/share/doc/kestrel/` (licenses, changelog).
@@ -155,8 +155,8 @@ built and tested in CI, but not published.
 | Release | After | Contents | Who can use it |
 | --- | --- | --- | --- |
 | *(internal builds)* | Phase 5 | CI builds tarballs and the Docker image on every merge; not published | us |
-| **0.1.0** (first public) | Phase 6 (TLS, auth, ACLs) | tarballs, Docker image, `.deb` with systemd; getting-started, configuration and security guides; embedded SDK 0.1 (Rust core + ESP32 example) | first release safe to expose on a network |
-| 0.2.0 | Phase 7 (admin, `$SYS`, bench) | + operations guide, metrics | |
+| **0.1.0** (first public) | Phase 6 (TLS, auth, ACLs) | tarballs, Docker image, `.deb` with systemd, crates.io; signed (cosign); getting-started, configuration, security and deployment guides; the `no_std` client core (`kestrel-client`) as an SDK preview | first release safe to expose on a network |
+| 0.2.0 | Phase 7 (admin, `$SYS`, bench) + SDK | + operations guide, metrics; **embedded SDK**: embassy-net / ESP-IDF adapters, ESP32 example, then C API + STM32 example (needs Q17: the boards) | |
 | **1.0.0** | Phase 8 (cross-compiled, sized, soak-tested, signed, SBOM) | all channels signed, APT repository, SDK C API + STM32 example | production |
 | DDS bridge | Phase 10 (spike earlier) | `dds` feature in the packages | |
 

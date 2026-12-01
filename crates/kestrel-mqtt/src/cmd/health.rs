@@ -142,13 +142,13 @@ fn probe_options(timeout: std::time::Duration) -> ClientOptions {
 
 async fn check(args: &HealthArgs) -> Result<String, String> {
     let (host, port) = target(args)?;
-    let transport = args
+    let (transport, expected_ca) = args
         .tls
         .resolve(&host, args.insecure, &|name| std::env::var(name).ok())
         .map_err(|err| format!("{err:#}"))?;
     let options = probe_options(args.timeout.0);
 
-    let at = format!("{host}:{port}");
+    let at = conn::host_port(&host, port);
     // The CONNACK wait is bounded by `connect_timeout_ms` inside the
     // client; this outer timeout also covers DNS and anything else.
     let attempt = AsyncClient::connect_with((host.as_str(), port), &transport, options);
@@ -166,7 +166,16 @@ async fn check(args: &HealthArgs) -> Result<String, String> {
         )) => Ok(format!(
             "broker at {at} answered (CONNACK {code:?}: it is up, but refused our credentials)"
         )),
-        Err(err) => Err(format!("{at}: {:#}", conn::explain(err))),
+        Err(err) => {
+            let other = format!("-a 127.0.0.1:{port}");
+            let target = conn::Target {
+                host: &host,
+                port,
+                expected_ca: expected_ca.as_deref(),
+                other_address: &other,
+            };
+            Err(format!("{:#}", conn::explain(err, &target)))
+        }
     }
 }
 

@@ -335,21 +335,18 @@ async fn serve(settings: Settings, common: CommonArgs) -> ExitCode {
     }
 
     let mut listeners = Vec::new();
-    match tokio::net::TcpListener::bind(config.bind).await {
-        Ok(tcp) => listeners.push(Listener::tls(tcp, Arc::clone(&security.tls))),
-        Err(err) => {
-            error!(%err, address = %config.bind, "could not listen");
-            return ExitCode::FAILURE;
-        }
-    }
+    let Some(tls) = listen(config.bind, "listener").await else {
+        return ExitCode::FAILURE;
+    };
+    listeners.extend(
+        tls.into_iter()
+            .map(|tcp| Listener::tls(tcp, Arc::clone(&security.tls))),
+    );
     if let Some(plain) = settings.security.plain_bind {
-        match tokio::net::TcpListener::bind(plain).await {
-            Ok(tcp) => listeners.push(Listener::plain(tcp)),
-            Err(err) => {
-                error!(%err, address = %plain, "could not listen (listener.plain)");
-                return ExitCode::FAILURE;
-            }
-        }
+        let Some(plain) = listen(plain, "listener.plain").await else {
+            return ExitCode::FAILURE;
+        };
+        listeners.extend(plain.into_iter().map(Listener::plain));
     }
     info!(
         address = %config.bind,
@@ -362,6 +359,40 @@ async fn serve(settings: Settings, common: CommonArgs) -> ExitCode {
     kestrel_broker::serve_listeners(listeners, config, shutdown).await;
     info!("Kestrel stopped");
     ExitCode::SUCCESS
+}
+
+/// Binds one configured listener address (ADR-070): `127.0.0.1:PORT` also
+/// gets `[::1]:PORT`, because `localhost` resolves to `::1` first on many
+/// systems. Before binding, probes the loopback addresses: whoever answers
+/// is another program, and clients using `localhost` may reach it instead
+/// of Kestrel (WARN, never fatal). `None` = the address itself can't be
+/// bound (logged).
+async fn listen(addr: SocketAddr, what: &'static str) -> Option<Vec<tokio::net::TcpListener>> {
+    let others = kestrel_broker::bind::probe_loopback(addr.port()).await;
+    if !others.is_empty() {
+        let found: Vec<String> = others.iter().map(ToString::to_string).collect();
+        warn!(
+            port = addr.port(),
+            answering = %found.join(", "),
+            "another process is also listening on port {}: clients using `localhost` may \
+             reach it instead of Kestrel (find it with `lsof -i :{}`)",
+            addr.port(),
+            addr.port()
+        );
+    }
+    match kestrel_broker::bind::bind(addr).await {
+        Ok(bound) => {
+            if let Some(err) = bound.ipv6_loopback_failed {
+                warn!(%err, port = addr.port(), "{what}: could not also listen on [::1] \
+                    (IPv6 disabled or address taken); serving IPv4 loopback only");
+            }
+            Some(bound.listeners)
+        }
+        Err(err) => {
+            error!(%err, address = %addr, "could not listen ({what})");
+            None
+        }
+    }
 }
 
 /// SIGHUP → reload certificates, CRLs, password file and ACL (ADR-067).

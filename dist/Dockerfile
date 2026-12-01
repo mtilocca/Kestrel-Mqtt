@@ -38,7 +38,7 @@ ENV KESTREL_GIT_HASH=${KESTREL_GIT_HASH}
 # Cache mounts: re-builds reuse downloaded crates and compiled dependencies.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked -p kestrel-cli \
+    cargo build --release --locked -p kestrel-mqtt \
     && cp target/release/kestrel /kestrel
 # The state directory, owned by the runtime user, mode 0700: `scratch` has
 # no `mkdir`, so it is prepared here and copied over. A new named volume
@@ -87,5 +87,8 @@ HEALTHCHECK --interval=10s --timeout=5s --start-period=5s --retries=3 \
 # 5 s grace. docker stop waits 10 s by default before SIGKILL.
 # SIGHUP (docker kill -s HUP) reloads certificates, passwords and the ACL.
 STOPSIGNAL SIGTERM
-ENTRYPOINT ["/kestrel", "broker"]
-CMD ["run"]
+# `docker run IMAGE` runs the broker; arguments replace CMD, so
+# `docker run IMAGE broker --config /path` and `docker run IMAGE health`
+# work too.
+ENTRYPOINT ["/kestrel"]
+CMD ["broker", "run"]

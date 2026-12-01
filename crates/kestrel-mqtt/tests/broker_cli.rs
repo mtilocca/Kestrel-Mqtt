@@ -30,7 +30,7 @@ const KESTREL: &str = env!("CARGO_BIN_EXE_kestrel");
 
 /// A directory of its own for one test.
 fn test_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("kestrel-cli-test-{}-{name}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("kestrel-mqtt-test-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -663,4 +663,53 @@ fn admin_passwd_keeps_the_file_mode() {
     add_user(&dir, &passwd, "bob", "bob-password-123");
     let mode = std::fs::metadata(&passwd).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o640);
+}
+
+/// Release polish 1 (ADR-070): another program already listening on the
+/// port (here on `[::1]`, like a Mosquitto on `*:8883`) is reported, and
+/// the broker still serves IPv4 loopback.
+#[cfg(unix)]
+#[test]
+fn another_listener_on_the_port_is_reported() {
+    let dir = test_dir("port-taken");
+    let Ok(other) = TcpListener::bind("[::1]:0") else {
+        return; // no IPv6 loopback on this machine: nothing to test
+    };
+    let port = other.local_addr().unwrap().port();
+    let plain = format!("127.0.0.1:{}", free_port());
+    let config = write_file(
+        &dir,
+        "broker.toml",
+        &format!(
+            "[listener]\nbind = \"127.0.0.1:{port}\"\n\
+             [listener.plain]\nbind = \"{plain}\"\nallow_insecure_plain = true\n"
+        ),
+    );
+    let mut child = kestrel(&dir, &["broker", "-c", config.to_str().unwrap()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while TcpStream::connect(&plain).is_err() {
+        assert!(Instant::now() < deadline, "broker did not start");
+        assert!(child.try_wait().unwrap().is_none(), "broker exited");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        TcpStream::connect(("127.0.0.1", port)).is_ok(),
+        "IPv4 loopback still served"
+    );
+    let _ = child.kill();
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("another process is also listening on port"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("could not also listen on [::1]"),
+        "{stderr}"
+    );
+    drop(other);
 }

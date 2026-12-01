@@ -6,12 +6,14 @@
 //!            │ no
 //!   username? ──no──► allow_insecure_anonymous? ──yes──► anonymous
 //!            │ yes                       └──no──► CONNACK 0x87
-//!   (address, user), user or address throttled, or this user's check from
-//!   this address already running? ──yes──► CONNACK 0x86 (password not checked)
-//!            │ no: the attempt is counted as a failure *now* (ADR-068)
+//!   (address, user), user or address blocked by earlier failed logins?
+//!            ──yes──► CONNACK 0x86 (password not checked)
+//!            │ no: counted as a *pending* attempt; if failures + pending
+//!            │ would pass a threshold, wait for earlier attempts (ADR-068)
 //!   Argon2id check (blocking thread, ≤ max_concurrent_hashes at once;
 //!   unknown user = same work on a dummy hash)
-//!      ok ──► Password principal, failure taken back     wrong ──► CONNACK 0x86
+//!      ok ──► Password principal (user's failures forgotten)
+//!      wrong ──► failure counted, CONNACK 0x86
 //! ```
 
 use std::sync::Arc;
@@ -20,7 +22,7 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use kestrel_codec::ReasonCode;
 use kestrel_core::{AuthMethod, Principal};
-use kestrel_mqtt::{AuthDecision, AuthFuture, AuthRequest, Authenticator, for_log};
+use kestrel_session::{AuthDecision, AuthFuture, AuthRequest, Authenticator, for_log};
 use secrecy::{ExposeSecret, SecretSlice};
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
@@ -78,6 +80,9 @@ pub struct BrokerAuthenticator {
     logins: LoginLimiter,
     /// At most one INFO line per username per 10 s for refusals.
     log: LogEvery<String>,
+    /// Argon2 checks run so far (tests check how many guesses got hashed).
+    #[cfg(test)]
+    hashes: std::sync::atomic::AtomicUsize,
 }
 
 /// How often one username may produce an INFO line about refused logins.
@@ -104,6 +109,8 @@ impl BrokerAuthenticator {
             hashing: Arc::new(Semaphore::new(settings.max_concurrent_hashes.max(1))),
             logins: LoginLimiter::new(settings.failure_backoff, settings.failure_backoff_max),
             log: LogEvery::new(LOG_EVERY),
+            #[cfg(test)]
+            hashes: std::sync::atomic::AtomicUsize::new(0),
             passwords: ArcSwap::from_pointee(passwords),
             dummy_hash,
             settings,
@@ -133,6 +140,9 @@ impl BrokerAuthenticator {
         let Ok(permit) = Arc::clone(&self.hashing).acquire_owned().await else {
             return false;
         };
+        #[cfg(test)]
+        self.hashes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // `spawn_blocking` runs the closure on tokio's pool of blocking
         // threads: a 50 ms CPU-bound hash on an async worker thread would
         // stall every connection scheduled on it. `move` hands the closure
@@ -177,21 +187,23 @@ impl BrokerAuthenticator {
                 AuthDecision::Refuse(ReasonCode::NotAuthorized)
             };
         };
-        // 3. Username + password, unless throttled (ADR-068). The attempt is
-        // counted before hashing, so parallel guesses can't slip past.
-        let now = Instant::now();
+        // 3. Username + password, unless throttled (ADR-068). Attempts being
+        // checked count as pending failures, so parallel guesses can't slip
+        // past a threshold; honest parallel logins wait their turn instead.
         let address = request.peer.addr.map(|a| a.ip());
-        let attempt = match self.logins.admit(address, &user, now) {
+        let attempt = match self.logins.admit(address, &user).await {
             Ok(attempt) => attempt,
             Err(refusal) => {
                 // On the wire the same 0x86 as a wrong password: a guesser
                 // learns nothing about the throttle. In the log, the truth.
-                if self.log.due(&user, now) {
-                    info!(user = ?for_log(&user), blocked = refusal.why, remaining = ?refusal.remaining,
-                        "login refused: backoff after failed attempts (password not checked; more for this user in the next 10 s at debug)");
+                let failures = refusal.failures;
+                if self.log.due(&user, Instant::now()) {
+                    info!(user = ?for_log(&user), throttled = refusal.what, failures, remaining = ?refusal.remaining,
+                        "login refused: throttled after {failures} failed logins for {} (password not checked; more for this user in the next 10 s at debug)",
+                        refusal.what);
                 } else {
-                    debug!(user = ?for_log(&user), blocked = refusal.why, remaining = ?refusal.remaining,
-                        "login refused: backoff after failed attempts");
+                    debug!(user = ?for_log(&user), throttled = refusal.what, failures, remaining = ?refusal.remaining,
+                        "login refused: throttled after {failures} failed logins for {}", refusal.what);
                 }
                 return AuthDecision::Refuse(ReasonCode::BadUserNameOrPassword);
             }
@@ -200,15 +212,14 @@ impl BrokerAuthenticator {
             Some(password) => self.check_password(&user, password).await,
             None => false,
         };
+        attempt.finish(ok);
         if ok {
-            attempt.succeeded();
             return AuthDecision::Allow(Principal {
                 username: Some(Arc::from(user)),
                 method: AuthMethod::Password,
                 client_id,
             });
         }
-        drop(attempt);
         // Usernames are not secret (but are attacker-controlled: escaped and
         // truncated); passwords never appear in logs.
         if self.log.due(&user, Instant::now()) {
@@ -229,7 +240,7 @@ impl Authenticator for BrokerAuthenticator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kestrel_mqtt::PeerInfo;
+    use kestrel_session::PeerInfo;
 
     const FAST: HashParams = HashParams {
         memory_kib: 64,
@@ -381,14 +392,38 @@ mod tests {
                 AuthDecision::Refuse(ReasonCode::BadUserNameOrPassword)
             );
         }
-        // At most one counted check for the pair, so alice isn't throttled
-        // everywhere (that needs 5): another address still gets in.
+        // Only PAIR_THRESHOLD (3) of the 15 were hashed: the rest waited and
+        // were refused once those 3 failed.
+        let hashes = auth.hashes.load(std::sync::atomic::Ordering::Relaxed);
+        assert!((1..=3).contains(&hashes), "{hashes} guesses hashed");
+        // Alice isn't throttled everywhere (that needs 5): another address
+        // still gets in.
         let mut elsewhere = request(Some("alice"), Some(b"wonderland"));
         elsewhere.peer.addr = Some(([198, 51, 100, 9], 1).into());
         assert!(matches!(
             auth.authenticate(elsewhere).await,
             AuthDecision::Allow(_)
         ));
+    }
+
+    /// The e2e bug (ADR-068): simultaneous CORRECT logins of one user from
+    /// one address (a service opening several connections, devices behind
+    /// one NAT after a restart) must all succeed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn parallel_correct_logins_all_succeed() {
+        let auth = Arc::new(authenticator(AuthSettings::default()));
+        let logins: Vec<_> = (0..10)
+            .map(|_| {
+                let auth = Arc::clone(&auth);
+                tokio::spawn(async move {
+                    auth.authenticate(request(Some("alice"), Some(b"wonderland")))
+                        .await
+                })
+            })
+            .collect();
+        for login in logins {
+            assert!(matches!(login.await.unwrap(), AuthDecision::Allow(_)));
+        }
     }
 
     #[tokio::test]

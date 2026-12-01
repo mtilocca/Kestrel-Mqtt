@@ -1,0 +1,375 @@
+# Release pipeline (ADR-069, ADR-070; docs/15-release-0.1.0-plan.md).
+#
+# A tag vX.Y.Z builds, tests, signs and publishes everything, from CI only:
+#   static musl binaries (x86_64, aarch64, armv7), tarballs, .deb packages,
+#   a multi-arch image on GHCR, SHA256SUMS + CycloneDX SBOM, cosign keyless
+#   signatures, build-provenance attestations, the GitHub Release, crates.io.
+#
+# Run it by hand first (Actions > Release > Run workflow, dry_run = true):
+# a dry run builds and tests everything and publishes NOTHING (no release,
+# no image push, no signatures in the transparency log, no crates.io); the
+# would-be release files are kept as a workflow artifact. Publishing happens
+# only for a tag ref, and only when it isn't a dry run.
+#
+#   jobs:  meta ─► build (×3 targets) ─┬─► deb-test (2 images × 3 arches)
+#                                      ├─► docker ────────────────┐
+#                                      └─► release ◄── deb-test ◄─┘ ─► crates
+#
+# Security: no caches (a poisoned cache must not reach a release); every
+# action pinned to a full commit SHA (resolved from each action's latest
+# release tag on 2026-12-01); `permissions: {}` at the top and the least
+# each job needs; checkouts don't keep the token.
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run: build and test everything, publish nothing"
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  IMAGE: ghcr.io/mtilocca/kestrel-mqtt
+  # Zig, the C toolchain cargo-zigbuild cross-compiles with (from PyPI).
+  ZIG_VERSION: "0.17.1"
+
+jobs:
+  # Version, "publish or not", and the release notes from CHANGELOG.md.
+  meta:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      publish: ${{ steps.meta.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: meta
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          publish=false
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+              echo "::error::tag $GITHUB_REF_NAME doesn't match the workspace version $version"
+              exit 1
+            fi
+            # A tag push publishes; a manual run on a tag publishes only with dry_run off.
+            if [ "$GITHUB_EVENT_NAME" = push ] || [ "$DRY_RUN" = false ]; then publish=true; fi
+          elif [ "$DRY_RUN" = false ]; then
+            echo "::warning::not a tag: running as a dry run anyway"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "Kestrel $version, publish=$publish" >> "$GITHUB_STEP_SUMMARY"
+      - name: Release notes (CHANGELOG.md section + how to verify)
+        run: scripts/release-notes.sh "${{ steps.meta.outputs.version }}" > release-notes.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-notes
+          path: release-notes.md
+
+  # Static musl binaries with cargo-zigbuild (ADR-070), audit data embedded
+  # by cargo-auditable; then the tarball and the .deb from that binary.
+  build:
+    needs: meta
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-musl, platform: linux/amd64 }
+          - { target: aarch64-unknown-linux-musl, platform: linux/arm64 }
+          - { target: armv7-unknown-linux-musleabihf, platform: linux/arm/v7 }
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust target and Zig
+        run: |
+          rustup show active-toolchain
+          rustup target add "$TARGET"
+          python3 -m pip install --user "ziglang==$ZIG_VERSION"
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-zigbuild,cargo-auditable,cargo-deb
+      - name: Build (cargo auditable zigbuild)
+        run: |
+          KESTREL_GIT_HASH="${GITHUB_SHA::12}" \
+            cargo auditable zigbuild --release --locked -p kestrel-mqtt --target "$TARGET"
+      - name: Check the binary (static, audit data present)
+        run: |
+          BIN="target/$TARGET/release/kestrel"
+          file "$BIN"
+          file "$BIN" | grep -q 'statically linked'
+          readelf -S "$BIN" | grep -q '\.dep-v0' || { echo "no cargo-auditable data"; exit 1; }
+          if [ "$TARGET" = x86_64-unknown-linux-musl ]; then "$BIN" broker version; fi
+      - name: Tarball
+        run: |
+          NAME="kestrel-$VERSION-$TARGET"
+          mkdir -p "pkg/$NAME" out
+          cp "target/$TARGET/release/kestrel" "pkg/$NAME/"
+          cp LICENSE README.md CHANGELOG.md "pkg/$NAME/"
+          cp dist/kestrel.toml dist/kestrel.service dist/kestrel-sysusers.conf "pkg/$NAME/"
+          # Same bytes for the same commit: fixed order, owner and time.
+          tar --sort=name --owner=0 --group=0 --numeric-owner \
+              --mtime="@$(git log -1 --format=%ct)" \
+              -C pkg -czf "out/$NAME.tar.gz" "$NAME"
+          tar -tzvf "out/$NAME.tar.gz"
+      - name: .deb
+        run: |
+          cargo deb -p kestrel-mqtt --target "$TARGET" --no-build --no-strip --output out/
+          ls -l out/*.deb
+      - name: Binary for the Docker image
+        run: install -D -m 0755 "target/$TARGET/release/kestrel" "image/bin/${{ matrix.platform }}/kestrel"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.target }}
+          path: out/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ matrix.target }}
+          path: image/
+          if-no-files-found: error
+
+  # Exit criterion R3: the .deb installs, runs and purges cleanly.
+  deb-test:
+    needs: [meta, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["debian:12", "ubuntu:24.04"]
+        arch:
+          - { deb: amd64, platform: linux/amd64, target: x86_64-unknown-linux-musl }
+          - { deb: arm64, platform: linux/arm64, target: aarch64-unknown-linux-musl }
+          - { deb: armhf, platform: linux/arm/v7, target: armv7-unknown-linux-musleabihf }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-${{ matrix.arch.target }}
+          path: debs
+      - if: matrix.arch.deb != 'amd64'
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - name: Install, run, health check, purge (${{ matrix.image }} ${{ matrix.arch.deb }})
+        run: |
+          deb="$(cd debs && ls kestrel_*_${{ matrix.arch.deb }}.deb)"
+          docker run --rm --platform "${{ matrix.arch.platform }}" \
+            -v "$PWD/debs:/debs:ro" -v "$PWD/scripts:/s:ro" \
+            "${{ matrix.image }}" sh /s/deb-install-test.sh "/debs/$deb"
+
+  # Multi-arch image from the same binaries (no compiling under QEMU), smoke
+  # test, then (publish only) push, cosign signature and provenance.
+  docker:
+    needs: [meta, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-*
+          path: image
+          merge-multiple: true
+      - run: chmod -R a+rX image && find image -type f
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: "Smoke test (amd64): non-root, healthy, < 5 MB"
+        run: |
+          docker buildx build -f dist/Dockerfile.release --platform linux/amd64 --load -t kestrel:smoke image
+          user="$(docker image inspect -f '{{.Config.User}}' kestrel:smoke)"
+          size="$(docker image inspect -f '{{.Size}}' kestrel:smoke)"
+          echo "user=$user size=$size"
+          test "$user" = "10001:10001"
+          test "$size" -lt 5000000
+          docker run -d --name smoke kestrel:smoke
+          for _ in $(seq 1 30); do
+            [ "$(docker inspect -f '{{.State.Health.Status}}' smoke)" = healthy ] && break
+            sleep 1
+          done
+          test "$(docker inspect -f '{{.State.Health.Status}}' smoke)" = healthy
+          docker stop smoke
+          docker logs smoke
+          test "$(docker inspect -f '{{.State.ExitCode}}' smoke)" = 0
+      - name: Build all platforms (no push)
+        if: needs.meta.outputs.publish != 'true'
+        run: |
+          docker buildx build -f dist/Dockerfile.release \
+            --platform linux/amd64,linux/arm64,linux/arm/v7 image
+      - if: needs.meta.outputs.publish == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - if: needs.meta.outputs.publish == 'true'
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: image
+          file: dist/Dockerfile.release
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ env.VERSION }}
+            ${{ env.IMAGE }}:latest
+      - if: needs.meta.outputs.publish == 'true'
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Sign the image (cosign keyless)
+        if: needs.meta.outputs.publish == 'true'
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: cosign sign --yes "$IMAGE@$DIGEST"
+      - if: needs.meta.outputs.publish == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+  # SBOM, SHA256SUMS, signatures, attestations, the GitHub Release.
+  release:
+    needs: [meta, build, deb-test, docker]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: release
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-notes
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-cyclonedx
+      - name: SBOM (CycloneDX, the `kestrel` binary's dependency tree)
+        run: |
+          cargo cyclonedx --manifest-path crates/kestrel-mqtt/Cargo.toml --format json \
+            --spec-version 1.5 --target x86_64-unknown-linux-musl --override-filename kestrel-sbom
+          mv crates/kestrel-mqtt/kestrel-sbom.json "release/kestrel-$VERSION.cdx.json"
+      - name: SHA256SUMS
+        working-directory: release
+        run: |
+          sha256sum -- * > ../SHA256SUMS
+          mv ../SHA256SUMS .
+          cat SHA256SUMS
+      - if: needs.meta.outputs.publish == 'true'
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Sign SHA256SUMS and the SBOM (cosign keyless)
+        if: needs.meta.outputs.publish == 'true'
+        working-directory: release
+        run: |
+          cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
+          cosign sign-blob --yes --bundle "kestrel-$VERSION.cdx.json.sigstore.json" "kestrel-$VERSION.cdx.json"
+      - if: needs.meta.outputs.publish == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            release/*.tar.gz
+            release/*.deb
+            release/*.cdx.json
+      - name: Create the GitHub Release
+        if: needs.meta.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Kestrel $TAG" --notes-file release-notes.md release/*
+      - name: Dry run summary
+        if: needs.meta.outputs.publish != 'true'
+        run: |
+          {
+            echo "## Dry run: nothing was published"
+            echo '```'
+            ls -l release
+            echo '```'
+            cat release-notes.md
+          } >> "$GITHUB_STEP_SUMMARY"
+      - if: needs.meta.outputs.publish != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dry-run
+          path: |
+            release/
+            release-notes.md
+
+  # crates.io via Trusted Publishing (no token stored anywhere), in
+  # dependency order. `cargo publish` waits until each crate is in the index
+  # before returning, so the next one can depend on it. A dry run packages
+  # the whole workspace instead.
+  crates:
+    needs: [meta, release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Package every crate (dry run)
+        if: needs.meta.outputs.publish != 'true'
+        run: cargo package --workspace --locked
+      - if: needs.meta.outputs.publish == 'true'
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Publish in dependency order
+        if: needs.meta.outputs.publish == 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          # kestrel-client's tests use kestrel-broker (a dev-dependency), so
+          # the broker goes first; kestrel-mqtt (the `kestrel` binary) last.
+          for crate in kestrel-topic kestrel-codec kestrel-core kestrel-session \
+                       kestrel-broker kestrel-client kestrel-mqtt; do
+            # Sparse index path for names of 4+ characters: ab/cd/name.
+            path="${crate:0:2}/${crate:2:2}/$crate"
+            if curl -fsS "https://index.crates.io/$path" 2>/dev/null | grep -q "\"vers\":\"$VERSION\""; then
+              echo "$crate $VERSION is already on crates.io: skipped"
+              continue
+            fi
+            cargo publish --locked -p "$crate"
+          done

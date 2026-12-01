@@ -176,3 +176,130 @@ impl ServerCertVerifier for NoServerVerification {
 pub(crate) fn tls_error(err: rustls::Error) -> ClientError {
     ClientError::Tls(err.to_string())
 }
+
+/// Turns a failed handshake with `peer` into [`ClientError::TlsHandshake`]:
+/// a short plain-English reason, the raw error kept in brackets.
+///
+/// tokio-rustls reports handshake failures as an `io::Error` that wraps
+/// the `rustls::Error`; `get_ref` + `downcast_ref` get the typed error
+/// back (`downcast_ref` returns `None` if it is some other error type).
+pub(crate) fn handshake_error(peer: String, err: &std::io::Error) -> ClientError {
+    let tls = err
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>());
+    let (sentence, certificate) = match tls {
+        Some(rustls::Error::InvalidCertificate(cert)) => (certificate_problem(cert), true),
+        Some(rustls::Error::NoApplicationProtocol) => (
+            "the server doesn't speak MQTT over TLS (no ALPN \"mqtt\")",
+            false,
+        ),
+        _ => ("the TLS handshake failed", false),
+    };
+    ClientError::TlsHandshake {
+        peer,
+        reason: format!("{sentence} [{err}]"),
+        certificate,
+    }
+}
+
+/// One sentence per common certificate problem.
+fn certificate_problem(err: &rustls::CertificateError) -> &'static str {
+    use rustls::CertificateError as E;
+    match err {
+        E::UnknownIssuer => "the server's certificate isn't signed by the CA we trust",
+        E::NotValidForName | E::NotValidForNameContext { .. } => {
+            "the server's certificate isn't valid for this host name"
+        }
+        E::Expired | E::ExpiredContext { .. } => "the server's certificate has expired",
+        E::NotValidYet | E::NotValidYetContext { .. } => {
+            "the server's certificate isn't valid yet (check the clock)"
+        }
+        E::BadSignature => "the server's certificate has a bad signature",
+        E::Revoked => "the server's certificate has been revoked",
+        // webpki reports this one as `Other`; its name is in the text.
+        E::Other(other) if other.to_string().contains("CaUsedAsEndEntity") => {
+            "the server presented a CA certificate as its own (typical of a \
+             self-signed test certificate), so it isn't the broker we expect"
+        }
+        _ => "the server's certificate was rejected",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::CertificateError as E;
+
+    fn reason(cert: rustls::CertificateError) -> (String, bool) {
+        let io = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            rustls::Error::InvalidCertificate(cert),
+        );
+        match handshake_error("[::1]:8883".into(), &io) {
+            ClientError::TlsHandshake {
+                peer,
+                reason,
+                certificate,
+            } => {
+                assert_eq!(peer, "[::1]:8883");
+                (reason, certificate)
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn common_certificate_errors_get_plain_sentences() {
+        let cases = [
+            (
+                E::UnknownIssuer,
+                "isn't signed by the CA we trust",
+                "UnknownIssuer",
+            ),
+            (
+                E::NotValidForName,
+                "isn't valid for this host name",
+                "NotValidForName",
+            ),
+            (E::Expired, "has expired", "Expired"),
+            (E::BadSignature, "bad signature", "BadSignature"),
+        ];
+        for (cert, sentence, raw) in cases {
+            let (reason, certificate) = reason(cert);
+            assert!(certificate);
+            assert!(reason.contains(sentence), "{reason}");
+            // The raw error stays, in brackets at the end.
+            assert!(reason.ends_with(']') && reason.contains(raw), "{reason}");
+        }
+    }
+
+    #[test]
+    fn ca_used_as_end_entity_is_explained() {
+        #[derive(Debug)]
+        struct CaUsedAsEndEntity;
+        impl std::fmt::Display for CaUsedAsEndEntity {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("CaUsedAsEndEntity")
+            }
+        }
+        impl std::error::Error for CaUsedAsEndEntity {}
+        let other = rustls::OtherError(Arc::new(CaUsedAsEndEntity));
+        let (reason, certificate) = reason(E::Other(other));
+        assert!(certificate);
+        assert!(reason.contains("CA certificate as its own"), "{reason}");
+        assert!(reason.contains("[invalid peer certificate"), "{reason}");
+    }
+
+    #[test]
+    fn other_failures_are_not_certificate_problems() {
+        let io = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset");
+        let err = handshake_error("127.0.0.1:8883".into(), &io);
+        assert!(matches!(
+            err,
+            ClientError::TlsHandshake {
+                certificate: false,
+                ..
+            }
+        ));
+    }
+}

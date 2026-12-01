@@ -2,7 +2,19 @@
 
 ## Supported versions
 
-Kestrel is pre-release. Only the latest commit on `main` is supported until v1.0.
+| Version | Supported |
+| --- | --- |
+| latest `0.x` release (now 0.1.x) | yes: security fixes ship as a new patch or minor release |
+| older `0.x` releases | no: upgrade to the latest |
+| `main` | best effort |
+
+While Kestrel is `0.x`, only the newest release gets security fixes. From
+1.0, each minor release will be supported for at least 12 months; the exact
+policy will be published with 1.0. Fixes are announced in the
+[changelog](CHANGELOG.md) and as GitHub security advisories.
+
+Release artifacts are signed: see
+[verifying a download](docs/guide/security.md#verifying-a-download).
 
 ## Reporting a vulnerability
 

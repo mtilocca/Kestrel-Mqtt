@@ -11,7 +11,7 @@
 //! a new key is simply not tracked (the global limits still apply). An
 //! attacker with many addresses can't make the broker's memory grow.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::Hash;
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -203,13 +203,6 @@ impl<K: Hash + Eq + Clone> FailureBackoff<K> {
         now >= f.blocked_until.max(f.last + COUNT_WINDOW)
     }
 
-    /// Still blocked? (`Some(remaining)`)
-    pub(crate) fn blocked(&self, key: &K, now: Instant) -> Option<Duration> {
-        let entries = lock(&self.entries);
-        let failures = entries.get(key)?;
-        (now < failures.blocked_until).then(|| failures.blocked_until - now)
-    }
-
     /// Counts a failure; returns how long the key is blocked now (zero
     /// below the threshold, or when the map is full of live entries).
     pub(crate) fn failure(&self, key: &K, now: Instant) -> Duration {
@@ -241,15 +234,16 @@ impl<K: Hash + Eq + Clone> FailureBackoff<K> {
         delay
     }
 
-    /// Takes back one counted failure (an attempt counted in advance that
-    /// turned out to be a success).
-    pub(crate) fn forgive(&self, key: &K) {
-        let mut entries = lock(&self.entries);
-        if let Some(failures) = entries.get_mut(key) {
-            failures.count = failures.count.saturating_sub(1);
-            if failures.count == 0 {
-                entries.remove(key);
-            }
+    /// Completed failures counted for the key (0 once forgotten), and how
+    /// long it is still blocked, if it is.
+    pub(crate) fn state(&self, key: &K, now: Instant) -> (u32, Option<Duration>) {
+        let entries = lock(&self.entries);
+        match entries.get(key) {
+            Some(f) if !Self::forgotten(f, now) => (
+                f.count,
+                (now < f.blocked_until).then(|| f.blocked_until - now),
+            ),
+            _ => (0, None),
         }
     }
 
@@ -275,44 +269,80 @@ const PAIR_THRESHOLD: u32 = 3;
 const USER_THRESHOLD: u32 = 5;
 const ADDRESS_THRESHOLD: u32 = 10;
 
-/// Why a login wasn't even checked.
+/// Why a login wasn't even checked: earlier attempts really failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Refusal {
-    /// What is blocked: "user from this address", "user", "address", or a
-    /// check already running for this user from this address.
-    pub why: &'static str,
-    /// Until the block ends (zero for "already running").
+    /// What is throttled: "this user from this address", "this user" or
+    /// "this address".
+    pub what: &'static str,
+    /// Failed attempts counted for it (in the counting window).
+    pub failures: u32,
+    /// Until the block ends.
     pub remaining: Duration,
+}
+
+type PairKey = (Option<IpAddr>, String);
+
+/// Attempts being checked right now, per key. Entries go away at zero, so
+/// the maps are bounded by the connections in a handshake.
+#[derive(Debug, Default)]
+struct Pending {
+    pair: HashMap<PairKey, u32>,
+    user: HashMap<String, u32>,
+    address: HashMap<IpAddr, u32>,
+}
+
+fn pending_of<K: Hash + Eq>(map: &HashMap<K, u32>, key: &K) -> u32 {
+    map.get(key).copied().unwrap_or(0)
+}
+
+fn add_pending<K: Hash + Eq + Clone>(map: &mut HashMap<K, u32>, key: &K) {
+    *map.entry(key.clone()).or_insert(0) += 1;
+}
+
+fn remove_pending<K: Hash + Eq>(map: &mut HashMap<K, u32>, key: &K) {
+    if let Some(n) = map.get_mut(key) {
+        *n = n.saturating_sub(1);
+        if *n == 0 {
+            map.remove(key);
+        }
+    }
 }
 
 /// Decides whether a password login may be checked, and keeps the counts.
 ///
-/// **Race-free (M1).** [`admit`](Self::admit) counts the attempt as a
-/// failure *before* the password is hashed and marks it "in flight":
-/// * a second attempt for the same user from the same address while the
-///   first is being checked is refused at once;
-/// * parallel attempts for one user from many addresses, or for many users
-///   from one address, see the counts of the ones before them, so at most
-///   `USER_THRESHOLD` / `ADDRESS_THRESHOLD` of them are ever hashed;
-/// * a connection dropped mid-check still counts as a failure.
+/// **Race-free (M1), without refusing honest logins (ADR-068).** An
+/// attempt being checked counts as a *pending failure*: a new attempt is
+/// checked at once only while "completed failures + pending attempts" stay
+/// below each key's threshold, so even if every pending one turns out
+/// wrong, no key overshoots. Otherwise the new attempt **waits** (bounded
+/// by the connection's CONNECT deadline) until an earlier one finishes:
+/// * if the earlier ones were right, their pending counts go away and the
+///   waiting login is checked: 10 simultaneous correct logins of one user
+///   from one address all succeed, a few at a time;
+/// * if they were wrong, their failures are recorded, the key is blocked,
+///   and the waiting login is refused without hashing: 15 simultaneous
+///   wrong guesses cost at most `PAIR_THRESHOLD` Argon2 runs.
 ///
-/// A success gives the counted failure back.
+/// Only completed failures refuse a login, so the refusal is always true.
+/// A connection dropped mid-check counts as a failure.
 #[derive(Debug)]
 pub(crate) struct LoginLimiter {
-    pair: FailureBackoff<(Option<IpAddr>, String)>,
+    pair: FailureBackoff<PairKey>,
     user: FailureBackoff<String>,
     address: FailureBackoff<IpAddr>,
-    /// (address, user) pairs being checked right now. Bounded by the
-    /// connections in a handshake (`max_handshaking`).
-    in_flight: Mutex<HashSet<(Option<IpAddr>, String)>>,
+    pending: Mutex<Pending>,
+    /// Woken whenever an attempt finishes.
+    finished: tokio::sync::Notify,
 }
 
-/// One admitted login attempt. Dropping it ends the "in flight" mark;
-/// [`succeeded`](Self::succeeded) also gives back its counted failure.
+/// One admitted login attempt. [`finish`](Self::finish) records its result;
+/// dropped without it (the connection gave up), it counts as a failure.
 #[derive(Debug)]
 pub(crate) struct Attempt<'a> {
     limiter: &'a LoginLimiter,
-    key: (Option<IpAddr>, String),
+    key: PairKey,
+    succeeded: bool,
 }
 
 impl LoginLimiter {
@@ -321,61 +351,118 @@ impl LoginLimiter {
             pair: FailureBackoff::new(PAIR_THRESHOLD, base, max),
             user: FailureBackoff::new(USER_THRESHOLD, base, max),
             address: FailureBackoff::new(ADDRESS_THRESHOLD, base, max),
-            in_flight: Mutex::new(HashSet::new()),
+            pending: Mutex::new(Pending::default()),
+            finished: tokio::sync::Notify::new(),
         }
     }
 
-    /// May this login be checked now? If yes, it is already counted.
-    pub(crate) fn admit(
+    /// Room for one more pending attempt on a key with `failures` completed
+    /// failures and `pending` running ones? Below the threshold: as many as
+    /// keep the total under it. At or past it (its block is over): one at a
+    /// time, whose failure blocks it again for twice as long.
+    fn room(threshold: u32, failures: u32, pending: u32) -> bool {
+        let allowed = if failures >= threshold {
+            1
+        } else {
+            threshold - failures
+        };
+        pending < allowed
+    }
+
+    /// Waits until this login may be checked (counted as pending), or
+    /// refuses it because earlier attempts failed. The caller bounds the
+    /// wait (the authentication runs inside the CONNECT deadline).
+    pub(crate) async fn admit(
         &self,
         ip: Option<IpAddr>,
         user: &str,
-        now: Instant,
     ) -> Result<Attempt<'_>, Refusal> {
         let ip = ip.map(ip_key);
         let key = (ip, user.to_owned());
-        // One lock around check-and-mark: two attempts can't both pass.
-        let mut in_flight = lock(&self.in_flight);
-        if in_flight.contains(&key) {
-            return Err(Refusal {
-                why: "a check for this user from this address is running",
-                remaining: Duration::ZERO,
-            });
+        loop {
+            // Register for the wake-up *before* checking, so an attempt
+            // finishing in between can't be missed.
+            let notified = self.finished.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let now = Instant::now();
+                let mut pending = lock(&self.pending);
+                let pair = self.pair.state(&key, now);
+                let user = self.user.state(&key.1, now);
+                let address = ip.map(|a| self.address.state(&a, now));
+                for (what, state) in [
+                    ("this user from this address", Some(pair)),
+                    ("this user", Some(user)),
+                    ("this address", address),
+                ] {
+                    if let Some((failures, Some(remaining))) = state {
+                        return Err(Refusal {
+                            what,
+                            failures,
+                            remaining,
+                        });
+                    }
+                }
+                let fits = Self::room(PAIR_THRESHOLD, pair.0, pending_of(&pending.pair, &key))
+                    && Self::room(USER_THRESHOLD, user.0, pending_of(&pending.user, &key.1))
+                    && ip.zip(address).is_none_or(|(a, (failures, _))| {
+                        Self::room(
+                            ADDRESS_THRESHOLD,
+                            failures,
+                            pending_of(&pending.address, &a),
+                        )
+                    });
+                if fits {
+                    add_pending(&mut pending.pair, &key);
+                    add_pending(&mut pending.user, &key.1);
+                    if let Some(a) = ip {
+                        add_pending(&mut pending.address, &a);
+                    }
+                    return Ok(Attempt {
+                        limiter: self,
+                        key,
+                        succeeded: false,
+                    });
+                }
+            }
+            notified.await; // an earlier attempt finished: look again
         }
-        let blocked = [
-            ("user from this address", self.pair.blocked(&key, now)),
-            ("user", self.user.blocked(&key.1, now)),
-            ("address", ip.and_then(|a| self.address.blocked(&a, now))),
-        ];
-        if let Some((why, Some(remaining))) = blocked.into_iter().find(|(_, b)| b.is_some()) {
-            return Err(Refusal { why, remaining });
-        }
-        // Count it now (a pending failure); `succeeded` takes it back.
-        self.pair.failure(&key, now);
-        self.user.failure(&key.1, now);
-        if let Some(a) = ip {
-            self.address.failure(&a, now);
-        }
-        in_flight.insert(key.clone());
-        Ok(Attempt { limiter: self, key })
     }
 }
 
 impl Attempt<'_> {
-    /// The password was right: forget this user's failures here and
-    /// everywhere, and take back the one counted for the address.
-    pub(crate) fn succeeded(self) {
-        self.limiter.pair.success(&self.key);
-        self.limiter.user.success(&self.key.1);
-        if let Some(a) = self.key.0 {
-            self.limiter.address.forgive(&a);
-        }
+    /// Records the result: a success forgets this user's failures (here and
+    /// everywhere; the address keeps its own), a failure counts everywhere.
+    pub(crate) fn finish(mut self, ok: bool) {
+        self.succeeded = ok;
+        // Drop does the rest.
     }
 }
 
 impl Drop for Attempt<'_> {
     fn drop(&mut self) {
-        lock(&self.limiter.in_flight).remove(&self.key);
+        let limiter = self.limiter;
+        let now = Instant::now();
+        {
+            let mut pending = lock(&limiter.pending);
+            if self.succeeded {
+                limiter.pair.success(&self.key);
+                limiter.user.success(&self.key.1);
+            } else {
+                limiter.pair.failure(&self.key, now);
+                limiter.user.failure(&self.key.1, now);
+                if let Some(a) = self.key.0 {
+                    limiter.address.failure(&a, now);
+                }
+            }
+            remove_pending(&mut pending.pair, &self.key);
+            remove_pending(&mut pending.user, &self.key.1);
+            if let Some(a) = self.key.0 {
+                remove_pending(&mut pending.address, &a);
+            }
+        }
+        limiter.finished.notify_waiters();
     }
 }
 
@@ -509,13 +596,16 @@ mod tests {
         let backoff = FailureBackoff::new(3, Duration::from_secs(1), Duration::from_secs(8));
         let t0 = Instant::now();
         let key = "alice".to_owned();
-        assert_eq!(backoff.blocked(&key, t0), None);
+        assert_eq!(backoff.state(&key, t0), (0, None));
         let delays: Vec<u64> = (0..7)
             .map(|_| backoff.failure(&key, t0).as_secs())
             .collect();
         assert_eq!(delays, [0, 0, 1, 2, 4, 8, 8], "nothing below the threshold");
-        assert!(backoff.blocked(&key, t0 + Duration::from_secs(7)).is_some());
-        assert!(backoff.blocked(&key, t0 + Duration::from_secs(8)).is_none());
+        assert_eq!(
+            backoff.state(&key, t0 + Duration::from_secs(7)),
+            (7, Some(Duration::from_secs(1)))
+        );
+        assert_eq!(backoff.state(&key, t0 + Duration::from_secs(8)), (7, None));
         backoff.success(&key);
         assert_eq!(backoff.tracked(), 0, "success forgot it");
         // Failures more than a minute apart don't add up.
@@ -526,9 +616,7 @@ mod tests {
             backoff.failure(&key, t1 + Duration::from_secs(120)),
             Duration::ZERO
         );
-        // `forgive` takes back exactly one.
-        backoff.forgive(&key);
-        assert_eq!(backoff.tracked(), 0);
+        assert_eq!(backoff.state(&key, t1 + Duration::from_secs(120)).0, 1);
     }
 
     #[test]
@@ -559,78 +647,124 @@ mod tests {
     const IP_A: [u8; 4] = [10, 0, 0, 1];
     const IP_B: [u8; 4] = [10, 0, 0, 2];
 
-    /// F1: one failure blocks nobody, a typo can be corrected at once.
-    #[test]
-    fn one_failure_blocks_nothing() {
-        let l = limiter();
-        let t0 = Instant::now();
-        drop(l.admit(Some(IP_A.into()), "alice", t0).unwrap()); // a wrong password
-        assert!(l.admit(Some(IP_A.into()), "bob", t0).is_ok(), "other users");
-        let retry = l.admit(Some(IP_A.into()), "alice", t0).unwrap();
-        retry.succeeded();
-        assert!(l.admit(Some(IP_A.into()), "alice", t0).is_ok());
+    async fn fail(l: &LoginLimiter, ip: [u8; 4], user: &str) {
+        l.admit(Some(ip.into()), user).await.unwrap().finish(false);
     }
 
-    #[test]
-    fn thresholds_per_pair_user_and_address() {
+    /// F1: one failure blocks nobody, a typo can be corrected at once.
+    #[tokio::test]
+    async fn one_failure_blocks_nothing() {
         let l = limiter();
-        let t0 = Instant::now();
+        fail(&l, IP_A, "alice").await; // a wrong password
+        assert!(
+            l.admit(Some(IP_A.into()), "bob").await.is_ok(),
+            "other users"
+        );
+        l.admit(Some(IP_A.into()), "alice")
+            .await
+            .unwrap()
+            .finish(true);
+        assert!(l.admit(Some(IP_A.into()), "alice").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn thresholds_per_pair_user_and_address() {
+        let l = limiter();
         // 3 failures for alice from A: alice from A is blocked, alice from B
         // and bob from A are not.
         for _ in 0..3 {
-            drop(l.admit(Some(IP_A.into()), "alice", t0).unwrap());
+            fail(&l, IP_A, "alice").await;
         }
-        assert_eq!(
-            l.admit(Some(IP_A.into()), "alice", t0).unwrap_err().why,
-            "user from this address"
-        );
-        assert!(l.admit(Some(IP_B.into()), "alice", t0).is_ok()); // 4th for alice
-        assert!(l.admit(Some(IP_A.into()), "bob", t0).is_ok());
+        let refusal = l.admit(Some(IP_A.into()), "alice").await.unwrap_err();
+        assert_eq!(refusal.what, "this user from this address");
+        assert_eq!(refusal.failures, 3);
+        fail(&l, IP_B, "alice").await; // 4th for alice
+        assert!(l.admit(Some(IP_A.into()), "bob").await.is_ok());
         // 5th failure for alice anywhere: alice is throttled everywhere.
-        drop(l.admit(Some([10, 0, 0, 3].into()), "alice", t0).unwrap());
-        assert_eq!(
-            l.admit(Some([10, 0, 0, 4].into()), "alice", t0)
-                .unwrap_err()
-                .why,
-            "user"
-        );
+        fail(&l, [10, 0, 0, 3], "alice").await;
+        let refusal = l
+            .admit(Some([10, 0, 0, 4].into()), "alice")
+            .await
+            .unwrap_err();
+        assert_eq!((refusal.what, refusal.failures), ("this user", 5));
         // An address spraying usernames: coarse throttle at the 10th.
         let l = limiter();
         for n in 0..10 {
-            drop(l.admit(Some(IP_B.into()), &format!("u{n}"), t0).unwrap());
+            fail(&l, IP_B, &format!("u{n}")).await;
         }
         assert_eq!(
-            l.admit(Some(IP_B.into()), "z", t0).unwrap_err().why,
-            "address"
+            l.admit(Some(IP_B.into()), "z").await.unwrap_err().what,
+            "this address"
         );
         assert!(
-            l.admit(Some(IP_A.into()), "z", t0).is_ok(),
+            l.admit(Some(IP_A.into()), "z").await.is_ok(),
             "only that address"
-        );
-        // ...and it ends.
-        assert!(
-            l.admit(Some(IP_B.into()), "z", t0 + Duration::from_secs(2))
-                .is_ok()
         );
     }
 
-    /// M1: parallel guesses can't slip past the counts.
-    #[test]
-    fn parallel_attempts_are_bounded() {
+    #[tokio::test(start_paused = true)]
+    async fn after_the_block_one_attempt_at_a_time() {
         let l = limiter();
-        let t0 = Instant::now();
-        // 15 at once for one user from one address: one is checked.
-        let same: Vec<_> = (0..15)
-            .filter_map(|_| l.admit(Some(IP_A.into()), "alice", t0).ok())
-            .collect();
-        assert_eq!(same.len(), 1);
-        drop(same);
-        // 15 at once for one user from 15 addresses: at most 5 (minus the 1
-        // above) before the per-user throttle.
-        let spread: Vec<_> = (0..15u8)
-            .filter_map(|n| l.admit(Some([10, 1, 0, n].into()), "alice", t0).ok())
-            .collect();
-        assert_eq!(spread.len(), 4);
+        for _ in 0..3 {
+            fail(&l, IP_A, "alice").await;
+        }
+        tokio::time::advance(Duration::from_secs(2)).await; // 1 s block over
+        let one = l.admit(Some(IP_A.into()), "alice").await.unwrap();
+        let second = tokio::time::timeout(
+            Duration::from_millis(10),
+            l.admit(Some(IP_A.into()), "alice"),
+        )
+        .await;
+        assert!(second.is_err(), "a second one waits for the first");
+        one.finish(false); // blocked again, now for 2 s
+        assert_eq!(
+            l.admit(Some(IP_A.into()), "alice")
+                .await
+                .unwrap_err()
+                .remaining,
+            Duration::from_secs(2)
+        );
+    }
+
+    /// M1 without refusing honest logins: over the threshold, new attempts
+    /// wait for the pending ones; their results decide.
+    #[tokio::test]
+    async fn pending_attempts_make_the_rest_wait() {
+        let l = limiter();
+        let ip = Some(IP_A.into());
+        let pending: Vec<_> = [
+            l.admit(ip, "alice").await.unwrap(),
+            l.admit(ip, "alice").await.unwrap(),
+            l.admit(ip, "alice").await.unwrap(),
+        ]
+        .into();
+        // A 4th waits (3 pending could all be failures).
+        let waiting = tokio::time::timeout(Duration::from_millis(20), l.admit(ip, "alice")).await;
+        assert!(waiting.is_err(), "the 4th waits");
+
+        // Right passwords: the waiting login goes ahead.
+        let mut pending = pending.into_iter();
+        let fourth = l.admit(ip, "alice");
+        tokio::pin!(fourth);
+        assert!(futures_poll_pending(fourth.as_mut()).await);
+        pending.next().unwrap().finish(true);
+        let fourth = fourth.await.unwrap();
+        // Wrong passwords: once the threshold is really reached, refused.
+        for attempt in pending {
+            attempt.finish(false);
+        }
+        fourth.finish(false);
+        assert_eq!(
+            l.admit(ip, "alice").await.unwrap_err().what,
+            "this user from this address"
+        );
+    }
+
+    /// `true` if the future isn't ready after a short wait.
+    async fn futures_poll_pending<F: std::future::Future>(f: std::pin::Pin<&mut F>) -> bool {
+        tokio::time::timeout(Duration::from_millis(20), f)
+            .await
+            .is_err()
     }
 
     #[test]

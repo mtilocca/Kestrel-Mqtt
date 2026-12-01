@@ -1,7 +1,7 @@
 //! Who a client is ([`Principal`]) and what it may do ([`Authorizer`]).
 //!
 //! **Contract (docs/14-phase-6-plan.md §4, ADR-044, ADR-059):** shared by both
-//! Phase 6 writers. Writer B (kestrel-mqtt / kestrel-broker) *authenticates*
+//! Phase 6 writers. Writer B (kestrel-session / kestrel-broker) *authenticates*
 //! a connection and puts the resulting [`Principal`] into
 //! [`SessionRequest::principal`](crate::SessionRequest). Writer A
 //! (kestrel-core) *authorises*: the router calls one

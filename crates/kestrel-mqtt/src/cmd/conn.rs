@@ -90,6 +90,10 @@ pub struct Resolved {
     pub username: Option<String>,
     /// CONNECT password.
     pub password: Option<Bytes>,
+    /// What the server's certificate must chain to, in words ("the
+    /// development CA at …", "the CA in …"), for error messages. `None`
+    /// without verification (`--no-tls`).
+    pub expected_ca: Option<String>,
 }
 
 impl fmt::Debug for Resolved {
@@ -137,7 +141,7 @@ impl SecurityArgs {
                 eprintln!("kestrel: {message}");
             }
         };
-        let (transport, trust) = self.transport(host, false, env, &note)?;
+        let (transport, trust, expected_ca) = self.transport(host, false, env, &note)?;
 
         // Credentials: -P, else --password-file, else $KESTREL_PASSWORD.
         let mut password = match (&self.password, &self.password_file) {
@@ -173,10 +177,12 @@ impl SecurityArgs {
             transport,
             username,
             password: password.map(Bytes::from),
+            expected_ca,
         })
     }
 
-    /// The transport alone, never with credentials (`health`). `insecure`
+    /// The transport alone, never with credentials (`health`), and the
+    /// expected CA in words (see [`Resolved::expected_ca`]). `insecure`
     /// skips server certificate verification.
     ///
     /// # Errors
@@ -186,13 +192,14 @@ impl SecurityArgs {
         host: &str,
         insecure: bool,
         env: Env<'_>,
-    ) -> anyhow::Result<Transport> {
+    ) -> anyhow::Result<(Transport, Option<String>)> {
         let note = |message: String| {
             if self.debug {
                 eprintln!("kestrel: {message}");
             }
         };
-        Ok(self.transport(host, insecure, env, &note)?.0)
+        let (transport, _trust, expected_ca) = self.transport(host, insecure, env, &note)?;
+        Ok((transport, expected_ca))
     }
 
     /// TLS or TCP for `host`, and what vouches for the server.
@@ -202,7 +209,7 @@ impl SecurityArgs {
         insecure: bool,
         env: Env<'_>,
         note: &dyn Fn(String),
-    ) -> anyhow::Result<(Transport, Trust)> {
+    ) -> anyhow::Result<(Transport, Trust, Option<String>)> {
         let state_dir = is_loopback(host)
             .then(|| dev_credentials::default_state_dir(env))
             .flatten();
@@ -213,13 +220,22 @@ impl SecurityArgs {
                 ));
             }
             note("plain TCP (--no-tls): nothing is encrypted".to_owned());
-            return Ok((Transport::Tcp, Trust::Other));
+            return Ok((Transport::Tcp, Trust::Other, None));
         }
-        let (config, trust) = if insecure {
+        let (config, trust, expected_ca) = if insecure {
             note("TLS without verifying the server certificate (--insecure)".to_owned());
-            (insecure_tls_config()?, Trust::Other)
+            (insecure_tls_config()?, Trust::Other, None)
         } else {
             let (ca, trust) = self.ca_pem(state_dir.as_deref(), note)?;
+            let expected_ca = match (&self.cafile, &trust) {
+                (Some(path), Trust::Other) => format!("the CA in {}", path.display()),
+                (_, Trust::DevCa(dir)) => format!(
+                    "the development CA at {}",
+                    dir.join(dev_credentials::CA_CERT).display()
+                ),
+                // `ca_pem` returns `Other` only for an explicit --cafile.
+                (None, Trust::Other) => "the given CA".to_owned(),
+            };
             let identity = match (&self.cert, &self.key) {
                 (Some(cert), Some(key)) => Some((read_file(cert)?, read_file(key)?)),
                 _ => None,
@@ -228,7 +244,7 @@ impl SecurityArgs {
                 .as_ref()
                 .map(|(cert, key)| (cert.as_slice(), key.as_slice()));
             let config = tls_config(&ca, identity).map_err(|err| usage(err.to_string()))?;
-            (config, trust)
+            (config, trust, Some(expected_ca))
         };
         let transport = Transport::Tls {
             config,
@@ -239,7 +255,7 @@ impl SecurityArgs {
                 .trim_end_matches(']')
                 .to_owned(),
         };
-        Ok((transport, trust))
+        Ok((transport, trust, expected_ca))
     }
 
     /// The CA certificates to trust: `--cafile`, else the dev CA for
@@ -262,17 +278,23 @@ impl SecurityArgs {
             return Ok((pem, trust));
         }
         if let Some(dir) = state_dir {
-            if let Some(pem) = dev_ca(dir) {
-                note(format!(
-                    "trusting the development CA {}",
-                    dir.join(dev_credentials::CA_CERT).display()
-                ));
-                return Ok((pem, Trust::DevCa(dir.to_path_buf())));
-            }
-            note(format!(
-                "no readable {}",
-                dir.join(dev_credentials::CA_CERT).display()
-            ));
+            let path = dir.join(dev_credentials::CA_CERT);
+            return match std::fs::read(&path) {
+                Ok(pem) => {
+                    note(format!("trusting the development CA {}", path.display()));
+                    Ok((pem, Trust::DevCa(dir.to_path_buf())))
+                }
+                // The usual first-run mistake: the client before the broker.
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(usage(format!(
+                    "no development credentials found in {}: start `kestrel broker` first \
+                     (it creates them), or pass --cafile",
+                    dir.display()
+                ))),
+                Err(err) => Err(usage(format!(
+                    "cannot read the development CA {} ({err}): pass --cafile",
+                    path.display()
+                ))),
+            };
         }
         Err(usage(
             "TLS needs a CA to verify the broker: pass --cafile (or --no-tls for a plain listener)",
@@ -324,7 +346,12 @@ impl TlsArgs {
     ///
     /// # Errors
     /// As [`SecurityArgs::resolve_transport`].
-    pub fn resolve(&self, host: &str, insecure: bool, env: Env<'_>) -> anyhow::Result<Transport> {
+    pub fn resolve(
+        &self,
+        host: &str,
+        insecure: bool,
+        env: Env<'_>,
+    ) -> anyhow::Result<(Transport, Option<String>)> {
         SecurityArgs {
             no_tls: self.no_tls,
             cafile: self.cafile.clone(),
@@ -479,32 +506,96 @@ impl ConnArgs {
         options.username = resolved.username;
         options.password = resolved.password;
         let port = self.port();
+        let target = Target {
+            host: &self.host,
+            port,
+            expected_ca: resolved.expected_ca.as_deref(),
+            other_address: "-H 127.0.0.1",
+        };
         AsyncClient::connect_with((self.host.as_str(), port), &resolved.transport, options)
             .await
-            .map_err(explain)
-            .with_context(|| format!("cannot connect to {}:{port}", self.host))
+            .map_err(|err| explain(err, &target))
     }
 }
 
-/// Adds a hint to the errors users hit most.
-#[allow(clippy::needless_pass_by_value, reason = "used as `map_err(explain)`")]
-pub fn explain(err: ClientError) -> anyhow::Error {
-    let hint = match &err {
-        ClientError::Tls(text) if text.contains("UnknownIssuer") => {
-            " (the broker's certificate isn't signed by a trusted CA: pass --cafile)"
+/// Where we tried to connect, for [`explain`].
+#[derive(Debug, Clone, Copy)]
+pub struct Target<'a> {
+    /// As given (`localhost`).
+    pub host: &'a str,
+    /// The port.
+    pub port: u16,
+    /// What the certificate must chain to, in words.
+    pub expected_ca: Option<&'a str>,
+    /// How to point the command at 127.0.0.1 (`-H 127.0.0.1` for pub/sub,
+    /// `-a 127.0.0.1:8883` for health).
+    pub other_address: &'a str,
+}
+
+/// Turns a connection failure into a message for people: which address
+/// answered, what went wrong in words, and what to do about it.
+///
+/// ```text
+/// cannot connect to localhost:8883 ([::1]:8883): the server presented a CA
+/// certificate as its own (…) [invalid peer certificate: …]. Expected a
+/// certificate from the development CA at …/dev-ca.pem. Another server may be
+/// listening on this port: check `lsof -i :8883` (macOS/Linux) or use -H 127.0.0.1
+/// ```
+#[allow(clippy::needless_pass_by_value, reason = "used in `map_err`")]
+pub fn explain(err: ClientError, target: &Target<'_>) -> anyhow::Error {
+    let Target {
+        host,
+        port,
+        expected_ca,
+        other_address,
+    } = *target;
+    let at = host_port(host, port);
+    match &err {
+        ClientError::TlsHandshake {
+            peer,
+            reason,
+            certificate: true,
+        } => {
+            let expected = expected_ca.map_or_else(String::new, |ca| {
+                format!(". Expected a certificate from {ca}")
+            });
+            let hint = if is_loopback(host) {
+                format!(
+                    ". Another server may be listening on this port: check `lsof -i :{port}` \
+                     (macOS/Linux) or use {other_address}"
+                )
+            } else {
+                format!(". Check that {at} is the broker you mean")
+            };
+            anyhow::anyhow!("cannot connect to {at} ({peer}): {reason}{expected}{hint}")
         }
-        ClientError::Tls(text) if text.contains("NotValidForName") => {
-            " (the certificate isn't valid for this host name: connect by the name it was issued for)"
+        ClientError::TlsHandshake { peer, reason, .. } => {
+            anyhow::anyhow!("cannot connect to {at} ({peer}): {reason}")
         }
-        ClientError::ConnectRefused(kestrel_client::ReasonCode::BadUserNameOrPassword) => {
-            " (check -u/-P, --password-file or KESTREL_PASSWORD)"
+        _ => {
+            let hint = match &err {
+                ClientError::ConnectRefused(kestrel_client::ReasonCode::BadUserNameOrPassword) => {
+                    " (check -u/-P, --password-file or KESTREL_PASSWORD)"
+                }
+                ClientError::ConnectRefused(kestrel_client::ReasonCode::NotAuthorized) => {
+                    " (this user may not connect, or the client id belongs to another user)"
+                }
+                _ => "",
+            };
+            anyhow::anyhow!("cannot connect to {at}: {err}{hint}")
         }
-        ClientError::ConnectRefused(kestrel_client::ReasonCode::NotAuthorized) => {
-            " (this user may not connect, or the client id belongs to another user)"
-        }
-        _ => "",
-    };
-    anyhow::anyhow!("{err}{hint}")
+    }
+}
+
+/// `host:port`, with an IPv6 address in brackets (`[::1]:8883`), as in
+/// URLs: `::1:8883` would be ambiguous.
+#[must_use]
+pub fn host_port(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
 }
 
 /// A usage error: wrong flags, exit code 2.
@@ -819,7 +910,106 @@ mod tests {
 
         // `health` resolves a transport only; `--insecure` is accepted.
         let health = TlsArgs::default().resolve("localhost", true, &env);
-        assert!(matches!(health, Ok(Transport::Tls { .. })));
+        // No verification with --insecure, so no CA to name in errors.
+        assert!(matches!(health, Ok((Transport::Tls { .. }, None))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The user's case: `localhost` reached another server on `::1`.
+    #[test]
+    fn certificate_failures_name_the_address_the_expected_ca_and_a_way_out() {
+        let err = ClientError::TlsHandshake {
+            peer: "[::1]:8883".into(),
+            reason: "the server presented a CA certificate as its own \
+                     [invalid peer certificate: Other(OtherError(CaUsedAsEndEntity))]"
+                .into(),
+            certificate: true,
+        };
+        let target = Target {
+            host: "localhost",
+            port: 8883,
+            expected_ca: Some("the development CA at /state/dev-ca.pem"),
+            other_address: "-H 127.0.0.1",
+        };
+        let text = explain(err.clone(), &target).to_string();
+        for part in [
+            "cannot connect to localhost:8883 ([::1]:8883): ",
+            "a CA certificate as its own",
+            "[invalid peer certificate: Other(OtherError(CaUsedAsEndEntity))]",
+            "Expected a certificate from the development CA at /state/dev-ca.pem",
+            "another server may be listening on this port",
+            "check `lsof -i :8883` (macOS/Linux) or use -H 127.0.0.1",
+        ] {
+            assert!(
+                text.to_lowercase().contains(&part.to_lowercase()),
+                "{part:?} in {text}"
+            );
+        }
+
+        // A remote host: no lsof hint, but still which address answered.
+        let remote = Target {
+            host: "broker.example",
+            expected_ca: Some("the CA in ca.pem"),
+            ..target
+        };
+        let text = explain(err.clone(), &remote).to_string();
+        assert!(text.contains("broker.example:8883 ([::1]:8883)"), "{text}");
+        assert!(
+            text.contains("Expected a certificate from the CA in ca.pem"),
+            "{text}"
+        );
+        assert!(!text.contains("lsof"), "{text}");
+
+        // An IPv6 literal is bracketed, never `::1:8883`.
+        let v6 = Target {
+            host: "::1",
+            ..target
+        };
+        let text = explain(err.clone(), &v6).to_string();
+        assert!(
+            text.starts_with("cannot connect to [::1]:8883 ([::1]:8883): "),
+            "{text}"
+        );
+        assert_eq!(host_port("[::1]", 1), "[::1]:1");
+        assert_eq!(host_port("localhost", 1), "localhost:1");
+
+        // Not a certificate problem: no CA or lsof talk.
+        let other = ClientError::TlsHandshake {
+            peer: "127.0.0.1:8883".into(),
+            reason: "the TLS handshake failed [reset]".into(),
+            certificate: false,
+        };
+        let text = explain(other, &target).to_string();
+        assert_eq!(
+            text,
+            "cannot connect to localhost:8883 (127.0.0.1:8883): the TLS handshake failed [reset]"
+        );
+    }
+
+    /// Client started before the broker: say so, not "pass --cafile".
+    #[test]
+    fn missing_development_credentials_say_start_the_broker() {
+        let dir = state_dir("empty");
+        let err = SecurityArgs::default()
+            .resolve("localhost", &env_for(&dir))
+            .unwrap_err();
+        assert!(err.is::<Usage>());
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "no development credentials found in {}: start `kestrel broker` first \
+                 (it creates them), or pass --cafile",
+                dir.display()
+            )
+        );
+        // The dev CA is named in later errors once it exists.
+        write(&dir, dev_credentials::CA_CERT, &ca_pem(), 0o644);
+        let resolved = SecurityArgs::default()
+            .resolve("localhost", &env_for(&dir))
+            .unwrap();
+        let expected = resolved.expected_ca.unwrap();
+        assert!(expected.starts_with("the development CA at "), "{expected}");
+        assert!(expected.ends_with("dev-ca.pem"), "{expected}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

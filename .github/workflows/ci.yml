@@ -76,7 +76,7 @@ jobs:
       - name: Build the static musl binary
         run: |
           KESTREL_GIT_HASH="${GITHUB_SHA::12}" \
-            cargo build --release --locked -p kestrel-cli --target "$TARGET"
+            cargo build --release --locked -p kestrel-mqtt --target "$TARGET"
           BIN="target/$TARGET/release/kestrel"
           file "$BIN"
           # A static binary has no dynamic loader: `ldd` must say so.

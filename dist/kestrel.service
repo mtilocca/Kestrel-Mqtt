@@ -1,8 +1,8 @@
 # systemd unit for the Kestrel MQTT 5 broker.
 #
 # Install:
-#   install -m 0755 kestrel /usr/local/bin/kestrel
-#   install -m 0644 dist/kestrel.sysusers /usr/lib/sysusers.d/kestrel.conf
+#   install -m 0755 kestrel /usr/bin/kestrel
+#   install -m 0644 dist/kestrel-sysusers.conf /usr/lib/sysusers.d/kestrel.conf
 #   systemd-sysusers                                  # creates user + group `kestrel`
 #   install -D -m 0644 dist/kestrel.toml /etc/kestrel/kestrel.toml
 #   install -m 0644 dist/kestrel.service /etc/systemd/system/kestrel.service
@@ -28,8 +28,8 @@ Wants=network-online.target
 [Service]
 Type=exec
 # Refuse to start on a bad config (exit 2 = configuration error).
-ExecStartPre=/usr/local/bin/kestrel broker check-config --config /etc/kestrel/kestrel.toml
-ExecStart=/usr/local/bin/kestrel broker run --config /etc/kestrel/kestrel.toml
+ExecStartPre=/usr/bin/kestrel broker check-config --config /etc/kestrel/kestrel.toml
+ExecStart=/usr/bin/kestrel broker run --config /etc/kestrel/kestrel.toml
 # `systemctl reload kestrel`: certificates, CRLs, password file and [acl]
 # are re-read; a broken file keeps the previous ones (ADR-067).
 ExecReload=/bin/kill -HUP $MAINPID
@@ -43,7 +43,7 @@ RestartSec=2
 # Exit 2 = bad configuration: restarting won't fix it.
 RestartPreventExitStatus=2
 
-# --- Identity: an unprivileged system user (dist/kestrel.sysusers) ---
+# --- Identity: an unprivileged system user (dist/kestrel-sysusers.conf) ---
 # A static user, not DynamicUser=: its group must be able to read
 # root-owned secrets in /etc/kestrel (a dynamic user's ids change).
 User=kestrel
