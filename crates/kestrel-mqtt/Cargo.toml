@@ -56,3 +56,33 @@ zeroize = { workspace = true }
 kestrel-topic.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "time", "macros"] }
 # --- end Writer B ---
+
+# `.deb` packages, built by the release workflow with cargo-deb from the
+# static musl binaries (ADR-070): `cargo deb -p kestrel-mqtt --target T
+# --no-build --no-strip`. Files under /etc are conffiles (kept on upgrade);
+# the unit comes from `systemd-units` (enable, no start). The user is made
+# by dist/debian/postinst with useradd (cargo-deb would call systemd-sysusers
+# unconditionally for a sysusers.d file, which fails where systemd is absent).
+# The service is enabled but not started on install: configure it, then
+# `systemctl start kestrel` (with the shipped config it starts loopback-only
+# with development credentials, ADR-058).
+[package.metadata.deb]
+name = "kestrel"
+maintainer = "Kestrel contributors <https://github.com/mtilocca/kestrel-mqtt/issues>"
+copyright = "Kestrel contributors"
+license-file = ["../../LICENSE", "0"]
+section = "net"
+priority = "optional"
+depends = ""
+extended-description = """\
+A lightweight, secure-by-default MQTT 5 broker for edge gateways: TLS 1.2/1.3 \
+and authentication always on, Argon2id passwords or client certificates, \
+deny-by-default ACLs, bounded memory. One static binary, `kestrel`, with the \
+broker and command-line tools (pub, sub, health, admin)."""
+assets = [
+    ["target/release/kestrel", "usr/bin/", "755"],
+    ["../../dist/kestrel.toml", "etc/kestrel/kestrel.toml", "644"],
+    ["../../README.md", "usr/share/doc/kestrel/README.md", "644"],
+]
+maintainer-scripts = "../../dist/debian/"
+systemd-units = { unit-name = "kestrel", unit-scripts = "../../dist/", enable = true, start = false }

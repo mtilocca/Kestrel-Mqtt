@@ -83,4 +83,18 @@ pub enum ClientError {
     /// adapter; the `no_std` core never does TLS itself.
     #[error("TLS error: {0}")]
     Tls(String),
+    /// The TLS handshake with `peer` failed. `reason` is a plain-English
+    /// sentence ending with the raw TLS error in brackets;
+    /// `certificate` is true when the server's certificate didn't verify
+    /// (as opposed to, say, a protocol or ALPN failure).
+    #[error("{peer}: {reason}")]
+    TlsHandshake {
+        /// The socket address actually connected to (`[::1]:8883`): with
+        /// a name like `localhost`, it says *which* server answered.
+        peer: String,
+        /// What went wrong, for people.
+        reason: String,
+        /// The server's certificate was rejected.
+        certificate: bool,
+    },
 }

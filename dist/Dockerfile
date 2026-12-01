@@ -87,5 +87,8 @@ HEALTHCHECK --interval=10s --timeout=5s --start-period=5s --retries=3 \
 # 5 s grace. docker stop waits 10 s by default before SIGKILL.
 # SIGHUP (docker kill -s HUP) reloads certificates, passwords and the ACL.
 STOPSIGNAL SIGTERM
-ENTRYPOINT ["/kestrel", "broker"]
-CMD ["run"]
+# `docker run IMAGE` runs the broker; arguments replace CMD, so
+# `docker run IMAGE broker --config /path` and `docker run IMAGE health`
+# work too.
+ENTRYPOINT ["/kestrel"]
+CMD ["broker", "run"]

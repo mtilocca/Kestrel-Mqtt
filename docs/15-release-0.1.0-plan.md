@@ -43,10 +43,41 @@ package contains), [14-phase-6-plan.md](14-phase-6-plan.md) (what's in it).
 | 6 | me + you | history rewrite (backup, show, force-push on your go), then **you** tag `v0.1.0` and push the tag |
 | 7 | me | post-release checks: R2–R5 against the published artifacts |
 
-**Your one-time setup before step 6** (I'll give exact steps): GitHub
-Packages (GHCR) visibility public, crates.io account plus the first manual
-`cargo publish` per crate (or the crates published as placeholders), and
-Trusted Publishing configured for this repository's release workflow.
+**Your one-time setup before step 6** (ADR-070). Do these once, before
+pushing the tag `v0.1.0`:
+
+1. **Dry run first.** On GitHub: Actions › Release › Run workflow, on the
+   release branch, with `dry_run` ticked (the default). It must be green. It
+   publishes nothing; the would-be release files are in the run's
+   `release-dry-run` artifact.
+2. **crates.io: claim the names.** Trusted Publishing can only be configured
+   on a crate that already exists, and the real 0.1.0 must come from CI
+   (R1). So publish a **placeholder** `0.0.0` of each name from your laptop,
+   once:
+   - log in at crates.io with GitHub, verify your e-mail, and create an API
+     token with the "publish-new" scope;
+   - for each of `kestrel-topic`, `kestrel-codec`, `kestrel-core`,
+     `kestrel-session`, `kestrel-broker`, `kestrel-client`, `kestrel-mqtt`:
+     `cargo new --lib <name>`, then set `version = "0.0.0"`, `description =
+     "Placeholder: the real crate is published from CI"`, `license =
+     "Apache-2.0"` and `repository = "https://github.com/mtilocca/kestrel-mqtt"`
+     in its Cargo.toml, and run `cargo publish` in that directory;
+   - then `cargo yank --version 0.0.0 <name>` for each, and **revoke the
+     token**.
+3. **crates.io: Trusted Publishing.** For each of the seven crates: crate
+   page › Settings › Trusted Publishing › Add › GitHub, with owner
+   `mtilocca`, repository `kestrel-mqtt`, workflow `release.yml`, and the
+   environment left empty.
+4. **Protect the tags** (recommended). Repository › Settings › Rules ›
+   Rulesets: a tag ruleset for `v*` that only you may create, and that
+   can't be deleted or moved.
+5. **Push the tag.** `git tag -s v0.1.0` (or `-a`), then `git push origin
+   v0.1.0`. The workflow publishes everything.
+6. **GHCR: make the image public** (after the first run). The first push
+   creates `ghcr.io/mtilocca/kestrel-mqtt` as a **private** package. Go to
+   github.com › your profile › Packages › kestrel-mqtt › Package settings
+   and set Visibility to Public. The image's
+   `org.opencontainers.image.source` label links it to the repository.
 
 ## 4. Not in 0.1.0
 

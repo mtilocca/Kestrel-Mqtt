@@ -1597,17 +1597,32 @@ mark as *Superseded* instead.
       untouched.
     - A key is forgotten a minute after its last failure, once any block is
       over.
-  - **Race-free.** Each attempt is counted as a failure *before* the hash and
-    marked in flight. A second attempt for the same (address, user) during a
-    check is refused at once. Parallel attempts see the earlier counts, so 15
-    simultaneous guesses cost one Argon2 run from one address, or at most 5
-    across addresses. A success gives the counted failure back (fully for
-    the pair and the user, one count for the address). A connection dropped
-    mid-check still counts. Maps stay capped at 16,384 live entries.
+  - **Race-free, without refusing honest logins.** An attempt being checked
+    counts as a *pending failure*. A new attempt is checked at once only
+    while completed failures + pending attempts stay below each key's
+    threshold. Otherwise it **waits** (inside the CONNECT deadline) for
+    earlier attempts to finish:
+    - if they were right, their pending counts go away and the waiting login
+      is checked, so 10 simultaneous correct logins of one user from one
+      address all succeed, a few at a time;
+    - if they were wrong, their failures block the key and the waiting
+      login is refused without hashing, so 15 simultaneous wrong guesses from
+      one address cost at most 3 Argon2 runs.
+
+    Only completed failures refuse a login. After a block ends, one attempt
+    at a time is checked; its failure blocks the key again for twice as long.
+    A success forgets the user's failures, both for that address and
+    everywhere; the address keeps its own count. A connection dropped
+    mid-check counts as a failure. Maps stay capped at 16,384 live entries.
+    *Amended after the e2e run:* the first version refused any second
+    simultaneous attempt for the same (address, user) outright, which
+    refused correct parallel logins (a service with several connections, or
+    devices behind one NAT reconnecting at once).
   - **On the wire:** a throttled login gets **0x86**, the same as a wrong
     password. ADR-066's 0x9F is replaced, so a guess learns nothing about the
     throttle.
-  - **In the log:** "login refused: backoff…" with what is blocked and the
+  - **In the log:** "login refused: throttled after N failed logins for
+    this user from this address / this user / this address", with the
     remaining time, at INFO, at most once per username per 10 s (the rest at
     debug). Failed logins are rate-limited the same way.
   - **Denial logging (F4).**
@@ -1638,7 +1653,7 @@ mark as *Superseded* instead.
     - `max_concurrent_hashes` stays **1**: with 2, the defaults reach ~221 MiB,
       over `memory_target` (208 MiB) and `MemoryMax=220M`.
   - **systemd secrets (M3).**
-    - The unit runs as a static user `kestrel` (`dist/kestrel.sysusers`)
+    - The unit runs as a static user `kestrel` (`dist/kestrel-sysusers.conf`)
       instead of `DynamicUser`, so production secrets can be `root:kestrel
       0640`.
     - The key-permission check accepts 0600, or 0640 **only when root owns
@@ -1682,6 +1697,103 @@ mark as *Superseded* instead.
   `.deb`/Docker/tarballs are unaffected. The name "Kestrel" also belongs to
   ASP.NET's web server: searchability suffers, but there is no clash in
   MQTT/IoT.
+
+### ADR-070 — Release pipeline; loopback listener on both families
+- **Context:** release 0.1.0 (ADR-069, docs/15). Everything must be built,
+  signed and published by CI from a tag. The user's manual test also showed
+  that `localhost` can reach another broker on the same port.
+- **Decision:**
+  - **Workflow.** `.github/workflows/release.yml` runs on tags `vX.Y.Z` and
+    by hand (`workflow_dispatch`, input `dry_run`, default `true`).
+    - It publishes only for a tag ref and only when it isn't a dry run.
+    - A dry run builds and tests everything and keeps the would-be release
+      files as a workflow artifact. It publishes nothing: no GitHub Release,
+      no image push, no cosign signature (it would land in the public Rekor
+      log), no attestation, no crates.io.
+    - Hardening: `permissions: {}` at the top, and each job gets only what
+      it needs. `contents: write` only in `release`. `packages: write`,
+      `id-token: write` and `attestations: write` only where they are used.
+    - Hardening: no caches, so a poisoned cache can't reach a release.
+    - Hardening: every action is pinned to the full commit SHA of its latest
+      release tag (resolved on 2026-12-01; the tag is kept in a comment), and
+      checkouts don't keep the token.
+  - **Cross builds: cargo-zigbuild, not `cross`.**
+    - Zig serves as the C cross-linker for musl. One Ubuntu runner builds
+      all three targets (x86_64, aarch64, armv7 musl) natively, with no
+      Docker-in-Docker and no third-party build images to trust.
+    - `cargo auditable zigbuild` composes, because cargo-auditable wraps any
+      cargo subcommand.
+    - Verified locally: static ELF binaries for all three targets, with the
+      `.dep-v0` audit section.
+    - Zig comes from PyPI (`ziglang`, pinned) and the cargo tools from
+      `taiki-e/install-action`.
+    - `KESTREL_GIT_HASH` is the tag commit.
+  - **Tarballs.** `kestrel-X.Y.Z-<target>.tar.gz` holds the binary, LICENSE,
+    README.md, CHANGELOG.md, `kestrel.toml`, `kestrel.service` and
+    `kestrel-sysusers.conf`. Order, owner and mtime are fixed (the commit
+    time), so the same commit gives the same bytes.
+  - **.deb** (cargo-deb, `[package.metadata.deb]` in kestrel-mqtt), built
+    from the same musl binaries.
+    - Contents: `/usr/bin/kestrel`; `/etc/kestrel/kestrel.toml` as a
+      conffile; the systemd unit, **enabled but not started** (configure
+      first; with the shipped config it would start loopback-only with
+      development credentials).
+    - User: the postinst creates system user `kestrel` with `useradd`.
+      cargo-deb would run `systemd-sysusers` unconditionally for a
+      sysusers.d file, which fails in containers.
+    - The postinst creates `/var/lib/kestrel` (0700). `purge` removes it;
+      the user stays.
+    - The unit now uses `/usr/bin/kestrel` for both the .deb and tarball
+      installs, and `dist/kestrel.sysusers` was renamed
+      `dist/kestrel-sysusers.conf`.
+    - CI runs `scripts/deb-install-test.sh` (install, conffile, user,
+      check-config, broker plus `kestrel health --insecure`, purge) on
+      debian:12 and ubuntu:24.04 for amd64, arm64 and armhf (via QEMU).
+  - **Docker.** `dist/Dockerfile.release` copies the prebuilt binary per
+    platform into `scratch`, so nothing is compiled under QEMU.
+    - The image is pushed to `ghcr.io/mtilocca/kestrel-mqtt:{X.Y.Z,latest}`
+      for amd64, arm64 and arm/v7.
+    - It is signed with `cosign sign` (keyless) by digest and gets a
+      provenance attestation pushed to the registry.
+    - The amd64 smoke test checks user 10001, size under 5 MB, `healthy`,
+      and exit 0 on stop.
+    - Both Dockerfiles now use `ENTRYPOINT ["/kestrel"]` and
+      `CMD ["broker", "run"]`, so `docker run IMAGE broker --config …` and
+      `docker run IMAGE health` work.
+  - **Checksums and signatures.**
+    - `SHA256SUMS` covers the tarballs, the .debs and the SBOM
+      (`kestrel-X.Y.Z.cdx.json`, CycloneDX 1.5 from cargo-cyclonedx).
+    - `SHA256SUMS.sigstore.json` and `kestrel-X.Y.Z.cdx.json.sigstore.json`
+      are cosign keyless bundles. The certificate identity is
+      `https://github.com/mtilocca/kestrel-mqtt/.github/workflows/release.yml@refs/tags/vX.Y.Z`,
+      the issuer `https://token.actions.githubusercontent.com`.
+    - Tarballs, .debs and the SBOM get build-provenance attestations
+      (`gh attestation verify`).
+  - **GitHub Release.** Title "Kestrel vX.Y.Z". The notes come from
+    `scripts/release-notes.sh`: the `## [X.Y.Z]` section of CHANGELOG.md (a
+    missing section fails the run, dry runs included), a "0.x: preview" line
+    for 0.x versions, the download table, and the exact verify commands.
+    It is a normal release, not a pre-release.
+  - **crates.io.** Trusted Publishing (`rust-lang/crates-io-auth-action`,
+    no stored token), in dependency order: topic, codec, core, session,
+    broker, client, mqtt.
+    - The broker comes before the client because the client's tests depend
+      on it.
+    - `cargo publish` waits until each crate is in the index; a version
+      already on crates.io is skipped, so a re-run can resume.
+    - A dry run runs `cargo package --workspace --locked` instead.
+  - **Loopback listener (release polish 1).**
+    - A listener bound to `127.0.0.1:PORT` also binds `[::1]:PORT`. If that
+      fails (IPv6 off, or the address is taken), it logs a WARN and serves
+      IPv4 only. `bind` stays a single address in the config.
+    - Before binding, the broker connects to `127.0.0.1:PORT` and
+      `[::1]:PORT`. Anything that answers is another process, and a WARN
+      names it and suggests `lsof -i :PORT`. The check is best effort,
+      300 ms per probe, never fatal.
+    - No `SO_EXCLUSIVEADDRUSE`: it exists only on Windows.
+- **Consequences:** a tag is the only way to publish; the dry run proves
+  the whole pipeline first. What only GitHub can prove: OIDC signing,
+  attestations, the GHCR push and crates.io Trusted Publishing.
 
 ---
 
