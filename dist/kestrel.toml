@@ -43,7 +43,11 @@
 
 [listener]
 # Address and port of the TLS listener. "0.0.0.0:8883" listens on every
-# interface (needs a real certificate, see [tls]).
+# interface (needs a real certificate, see [tls]). A 127.0.0.1 address also
+# listens on [::1] (same port; `localhost` often resolves to ::1 first),
+# which is skipped with a WARN if IPv6 is off. At startup the broker warns if
+# another program already answers on the port (`lsof -i :8883` finds it).
+# The same applies to [listener.plain].
 #bind = "127.0.0.1:8883"
 
 # An extra listener WITHOUT TLS, for tests and legacy devices on a trusted

@@ -176,15 +176,39 @@ async fn untrusted_ca_and_wrong_host_name_are_refused() {
     let pki = pki();
     let (addr, _) = start(&pki, false).await;
 
-    let other_ca = ca().pem();
+    // A different CA *with a different name*: with the same (default) name,
+    // webpki would take it for the issuer and report a bad signature.
+    let other_ca = {
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "some other CA");
+        CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap())
+            .unwrap()
+            .pem()
+    };
     let wrong_ca = tls(tls_config(other_ca.as_bytes(), None).unwrap(), "localhost");
     let err = AsyncClient::connect_with(addr, &wrong_ca, ClientOptions::new("x"))
         .await
         .unwrap_err();
-    assert!(
-        matches!(&err, ClientError::Tls(text) if text.contains("certificate")),
-        "{err}"
-    );
+    // The error names the address that answered and says why, in words.
+    match &err {
+        ClientError::TlsHandshake {
+            peer,
+            reason,
+            certificate,
+        } => {
+            assert_eq!(peer, &addr.to_string());
+            assert!(certificate);
+            assert!(
+                reason.contains("isn't signed by the CA we trust"),
+                "{reason}"
+            );
+            assert!(reason.contains("[invalid peer certificate"), "{reason}");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
 
     let wrong_name = tls(
         tls_config(pki.ca.as_bytes(), None).unwrap(),
@@ -193,7 +217,11 @@ async fn untrusted_ca_and_wrong_host_name_are_refused() {
     let err = AsyncClient::connect_with(addr, &wrong_name, ClientOptions::new("x"))
         .await
         .unwrap_err();
-    assert!(matches!(err, ClientError::Tls(_)), "{err}");
+    assert!(
+        matches!(&err, ClientError::TlsHandshake { reason, certificate: true, .. }
+            if reason.contains("isn't valid for this host name")),
+        "{err}"
+    );
 
     // An IP address works when the certificate has it as a SAN.
     let by_ip = tls(tls_config(pki.ca.as_bytes(), None).unwrap(), "127.0.0.1");
@@ -234,6 +262,24 @@ async fn insecure_config_skips_verification() {
     let (client, _) = AsyncClient::connect_with(addr, &transport, ClientOptions::new("h"))
         .await
         .unwrap();
+    client.disconnect().await.unwrap();
+}
+
+/// Several addresses (like `localhost` → `::1`, `127.0.0.1`): one refusing
+/// TCP is skipped, the next one used.
+#[tokio::test]
+async fn a_refused_address_falls_through_to_the_next() {
+    let pki = pki();
+    let (addr, _) = start(&pki, false).await;
+    let closed = {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        listener.local_addr().unwrap()
+    }; // dropped: nothing listens there now
+    let transport = tls(tls_config(pki.ca.as_bytes(), None).unwrap(), "localhost");
+    let (client, _) =
+        AsyncClient::connect_with(&[closed, addr][..], &transport, ClientOptions::new("he"))
+            .await
+            .unwrap();
     client.disconnect().await.unwrap();
 }
 

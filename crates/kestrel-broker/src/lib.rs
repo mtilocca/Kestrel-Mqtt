@@ -20,6 +20,7 @@
 //! this crate takes a ready [`BrokerConfig`] and listeners.
 
 pub mod authn;
+pub mod bind;
 pub mod limits;
 pub mod password;
 pub mod tls;

@@ -189,7 +189,9 @@ def main() -> int:
     act_threads = []
     for a in range(ACTUATORS):
         ready = threading.Event()
-        t = threading.Thread(target=actuator_loop, args=(broker, a, ready, stop_act, handled))
+        # daemon: if the scenario crashes, these threads must not keep it alive.
+        t = threading.Thread(target=actuator_loop, args=(broker, a, ready, stop_act, handled),
+                             daemon=True)
         t.start()
         ready.wait(5)
         act_threads.append(t)
@@ -198,7 +200,8 @@ def main() -> int:
     print(f"== {SENSORS} sensors publish for {args.seconds:.0f} s; the dashboard drops off and comes back")
     stop = threading.Event()
     sent: dict = {}
-    threads = [threading.Thread(target=sensor_loop, args=(broker, s, stop, sent)) for s in range(SENSORS)]
+    threads = [threading.Thread(target=sensor_loop, args=(broker, s, stop, sent), daemon=True)
+               for s in range(SENSORS)]
     for t in threads:
         t.start()
 
