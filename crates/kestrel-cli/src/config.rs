@@ -27,7 +27,7 @@
 
 mod security;
 
-pub use security::{SecuritySettings, render_rate};
+pub use security::{SecuritySettings, parse_rate, render_rate};
 
 use std::fmt;
 use std::ops::Range;
@@ -1088,6 +1088,10 @@ pub const ENV_VARS: &[(&str, &str)] = &[
     ),
     ("KESTREL_MAX_CONNECTIONS", "limits.max_connections"),
     (
+        "KESTREL_MAX_CONNECTION_RATE_PER_IP",
+        "limits.max_connection_rate_per_ip, e.g. 50/10s",
+    ),
+    (
         "KESTREL_MAX_CONNECTIONS_PER_IP",
         "limits.max_connections_per_ip (e.g. behind Docker port publishing)",
     ),
@@ -1141,6 +1145,11 @@ pub fn apply_env(
             })?;
         settings.broker.max_connections = n;
         settings.broker.max_connections_per_ip = settings.broker.max_connections_per_ip.min(n);
+    }
+    if let Some(v) = get("KESTREL_MAX_CONNECTION_RATE_PER_IP") {
+        let rate =
+            parse_rate(v.trim()).map_err(|m| err("KESTREL_MAX_CONNECTION_RATE_PER_IP", m))?;
+        settings.broker.max_connection_rate_per_ip = Some(rate);
     }
     if let Some(v) = get("KESTREL_MAX_CONNECTIONS_PER_IP") {
         let max = settings.broker.max_connections;

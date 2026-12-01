@@ -6,27 +6,27 @@
 //!            │ no
 //!   username? ──no──► allow_insecure_anonymous? ──yes──► anonymous
 //!            │ yes                       └──no──► CONNACK 0x87
-//!   address or user in backoff? ──yes──► CONNACK 0x9F (password not checked)
-//!            │ no
+//!   (address, user), user or address throttled, or this user's check from
+//!   this address already running? ──yes──► CONNACK 0x86 (password not checked)
+//!            │ no: the attempt is counted as a failure *now* (ADR-068)
 //!   Argon2id check (blocking thread, ≤ max_concurrent_hashes at once;
 //!   unknown user = same work on a dummy hash)
-//!      ok ──► Password principal        wrong ──► backoff++, CONNACK 0x86
+//!      ok ──► Password principal, failure taken back     wrong ──► CONNACK 0x86
 //! ```
 
-use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use kestrel_codec::ReasonCode;
 use kestrel_core::{AuthMethod, Principal};
-use kestrel_mqtt::{AuthDecision, AuthFuture, AuthRequest, Authenticator};
+use kestrel_mqtt::{AuthDecision, AuthFuture, AuthRequest, Authenticator, for_log};
 use secrecy::{ExposeSecret, SecretSlice};
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use tracing::{debug, info};
 
-use crate::limits::{FailureBackoff, ip_key};
+use crate::limits::{LogEvery, LoginLimiter};
 use crate::password::{self, HashParams, PasswordFile};
 
 /// Authentication policy (the `[auth]` config section, plus one `[tls]` key).
@@ -74,9 +74,14 @@ pub struct BrokerAuthenticator {
     /// Unknown users are checked against it, so they take as long as known
     /// ones and a timing difference can't reveal which usernames exist.
     dummy_hash: String,
-    by_address: FailureBackoff<IpAddr>,
-    by_user: FailureBackoff<String>,
+    /// Failed-login throttling per (address, user), user and address.
+    logins: LoginLimiter,
+    /// At most one INFO line per username per 10 s for refusals.
+    log: LogEvery<String>,
 }
+
+/// How often one username may produce an INFO line about refused logins.
+const LOG_EVERY: Duration = Duration::from_secs(10);
 
 impl BrokerAuthenticator {
     /// Builds it; computes the dummy hash (one Argon2 run, ~50 ms).
@@ -97,8 +102,8 @@ impl BrokerAuthenticator {
         let dummy_hash = password::hash_password(&random, params)?;
         Ok(Self {
             hashing: Arc::new(Semaphore::new(settings.max_concurrent_hashes.max(1))),
-            by_address: FailureBackoff::new(settings.failure_backoff, settings.failure_backoff_max),
-            by_user: FailureBackoff::new(settings.failure_backoff, settings.failure_backoff_max),
+            logins: LoginLimiter::new(settings.failure_backoff, settings.failure_backoff_max),
+            log: LogEvery::new(LOG_EVERY),
             passwords: ArcSwap::from_pointee(passwords),
             dummy_hash,
             settings,
@@ -125,17 +130,23 @@ impl BrokerAuthenticator {
         let phc = stored.unwrap_or_else(|| self.dummy_hash.clone());
         // Waits while N checks run. The connection's auth timeout bounds
         // the wait; if the semaphore were closed we'd simply refuse.
-        let Ok(_permit) = Arc::clone(&self.hashing).acquire_owned().await else {
+        let Ok(permit) = Arc::clone(&self.hashing).acquire_owned().await else {
             return false;
         };
         // `spawn_blocking` runs the closure on tokio's pool of blocking
         // threads: a 50 ms CPU-bound hash on an async worker thread would
         // stall every connection scheduled on it. `move` hands the closure
         // its own copies; the secret is wiped when the closure drops it.
-        let matched =
-            tokio::task::spawn_blocking(move || password::verify(&phc, password.expose_secret()))
-                .await
-                .unwrap_or(false);
+        // The permit moves *into* the closure: if the connection gives up
+        // (auth timeout) while the hash still runs, the slot stays taken
+        // until the hash is really done, so at most N run at once.
+        let matched = tokio::task::spawn_blocking(move || {
+            let matched = password::verify(&phc, password.expose_secret());
+            drop(permit);
+            matched
+        })
+        .await
+        .unwrap_or(false);
         // `&` (not `&&`): both sides are always evaluated, no early exit.
         matched & known
     }
@@ -145,7 +156,7 @@ impl BrokerAuthenticator {
         // 1. A verified client certificate (mTLS) is the identity.
         if let Some(identity) = request.peer.certificate_identity {
             if self.settings.require_identity_matches_client_id && *identity != *client_id {
-                debug!(%identity, "client id differs from the certificate identity");
+                debug!(identity = ?for_log(&identity), "client id differs from the certificate identity");
                 return AuthDecision::Refuse(ReasonCode::ClientIdentifierNotValid);
             }
             return AuthDecision::Allow(Principal {
@@ -166,38 +177,45 @@ impl BrokerAuthenticator {
                 AuthDecision::Refuse(ReasonCode::NotAuthorized)
             };
         };
-        // 3. Username + password, unless this address or user is cooling down.
+        // 3. Username + password, unless throttled (ADR-068). The attempt is
+        // counted before hashing, so parallel guesses can't slip past.
         let now = Instant::now();
-        let address = request.peer.addr.map(|a| ip_key(a.ip()));
-        let blocked = address
-            .and_then(|a| self.by_address.blocked(&a, now))
-            .or_else(|| self.by_user.blocked(&user, now));
-        if let Some(remaining) = blocked {
-            debug!(?remaining, "login refused: backoff after failed attempts");
-            return AuthDecision::Refuse(ReasonCode::ConnectionRateExceeded);
-        }
+        let address = request.peer.addr.map(|a| a.ip());
+        let attempt = match self.logins.admit(address, &user, now) {
+            Ok(attempt) => attempt,
+            Err(refusal) => {
+                // On the wire the same 0x86 as a wrong password: a guesser
+                // learns nothing about the throttle. In the log, the truth.
+                if self.log.due(&user, now) {
+                    info!(user = ?for_log(&user), blocked = refusal.why, remaining = ?refusal.remaining,
+                        "login refused: backoff after failed attempts (password not checked; more for this user in the next 10 s at debug)");
+                } else {
+                    debug!(user = ?for_log(&user), blocked = refusal.why, remaining = ?refusal.remaining,
+                        "login refused: backoff after failed attempts");
+                }
+                return AuthDecision::Refuse(ReasonCode::BadUserNameOrPassword);
+            }
+        };
         let ok = match request.password {
             Some(password) => self.check_password(&user, password).await,
             None => false,
         };
         if ok {
-            self.by_user.success(&user);
-            if let Some(a) = address {
-                self.by_address.success(&a);
-            }
+            attempt.succeeded();
             return AuthDecision::Allow(Principal {
                 username: Some(Arc::from(user)),
                 method: AuthMethod::Password,
                 client_id,
             });
         }
-        let now = Instant::now();
-        let user_block = self.by_user.failure(&user, now);
-        if let Some(a) = address {
-            self.by_address.failure(&a, now);
+        drop(attempt);
+        // Usernames are not secret (but are attacker-controlled: escaped and
+        // truncated); passwords never appear in logs.
+        if self.log.due(&user, Instant::now()) {
+            info!(user = ?for_log(&user), "failed login (more for this user in the next 10 s at debug)");
+        } else {
+            debug!(user = ?for_log(&user), "failed login");
         }
-        // Usernames are not secret; passwords never appear in logs.
-        info!(user = %user, blocked_for = ?user_block, "failed login");
         AuthDecision::Refuse(ReasonCode::BadUserNameOrPassword)
     }
 }
@@ -296,34 +314,81 @@ mod tests {
         );
     }
 
+    /// F1 (ADR-068): one wrong password blocks nobody; a few more block
+    /// that user from that address, still with 0x86 on the wire.
     #[tokio::test]
-    async fn failures_back_off_per_user_and_address() {
+    async fn failures_throttle_only_what_they_should() {
         let auth = authenticator(AuthSettings::default());
+        let bad = AuthDecision::Refuse(ReasonCode::BadUserNameOrPassword);
         assert_eq!(
             auth.authenticate(request(Some("alice"), Some(b"wrong")))
                 .await,
-            AuthDecision::Refuse(ReasonCode::BadUserNameOrPassword)
+            bad
         );
-        // Now even the right password is refused, without being checked.
+        // The typo corrected at once works; other users from the address too.
+        assert!(matches!(
+            auth.authenticate(request(Some("alice"), Some(b"wonderland")))
+                .await,
+            AuthDecision::Allow(_)
+        ));
+        assert_eq!(
+            auth.authenticate(request(Some("bob"), Some(b"x"))).await,
+            bad
+        );
+        // Three failures for alice from this address: her right password is
+        // now refused without a check, with the same 0x86.
+        for _ in 0..3 {
+            assert_eq!(
+                auth.authenticate(request(Some("alice"), Some(b"no"))).await,
+                bad
+            );
+        }
         assert_eq!(
             auth.authenticate(request(Some("alice"), Some(b"wonderland")))
                 .await,
-            AuthDecision::Refuse(ReasonCode::ConnectionRateExceeded)
+            bad
         );
-        // Another user from the same address: blocked too (per address).
-        let mut other = request(Some("bob"), Some(b"x"));
-        other.username = Some("bob".into());
-        assert_eq!(
-            auth.authenticate(other).await,
-            AuthDecision::Refuse(ReasonCode::ConnectionRateExceeded)
-        );
-        // The same user from another address: blocked (per user).
+        // From another address alice still gets in.
         let mut elsewhere = request(Some("alice"), Some(b"wonderland"));
         elsewhere.peer.addr = Some(([198, 51, 100, 7], 1).into());
-        assert_eq!(
+        assert!(matches!(
             auth.authenticate(elsewhere).await,
-            AuthDecision::Refuse(ReasonCode::ConnectionRateExceeded)
-        );
+            AuthDecision::Allow(_)
+        ));
+    }
+
+    /// M1: 15 wrong guesses at once for one user from one address cost one
+    /// Argon2 check; the rest are refused without hashing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn parallel_guesses_are_bounded() {
+        let auth = Arc::new(authenticator(AuthSettings {
+            max_concurrent_hashes: 4,
+            ..AuthSettings::default()
+        }));
+        let guesses: Vec<_> = (0..15)
+            .map(|n| {
+                let auth = Arc::clone(&auth);
+                tokio::spawn(async move {
+                    let pw = format!("guess-{n}");
+                    auth.authenticate(request(Some("alice"), Some(pw.as_bytes())))
+                        .await
+                })
+            })
+            .collect();
+        for guess in guesses {
+            assert_eq!(
+                guess.await.unwrap(),
+                AuthDecision::Refuse(ReasonCode::BadUserNameOrPassword)
+            );
+        }
+        // At most one counted check for the pair, so alice isn't throttled
+        // everywhere (that needs 5): another address still gets in.
+        let mut elsewhere = request(Some("alice"), Some(b"wonderland"));
+        elsewhere.peer.addr = Some(([198, 51, 100, 9], 1).into());
+        assert!(matches!(
+            auth.authenticate(elsewhere).await,
+            AuthDecision::Allow(_)
+        ));
     }
 
     #[tokio::test]

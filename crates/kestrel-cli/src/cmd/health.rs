@@ -9,9 +9,12 @@
 //! **Any authentication answer counts as alive** (ADR-062): CONNACK Success,
 //! but also "bad user name or password" (`0x86`) and "not authorized"
 //! (`0x87`): the broker parsed our CONNECT and decided. So a health check
-//! needs no credentials; it uses them if given or discovered (development
-//! credentials for localhost, ADR-058). Other refusals (`0x88` server
-//! unavailable, `0x89` busy…) and TLS failures are unhealthy.
+//! needs no credentials, and **never sends any** (review finding F2): not
+//! even the development ones. A probe that runs every few seconds, often
+//! with `--insecure`, must not hand the admin password to whatever listens
+//! on the port, nor cost the broker a password hash and a failed-login
+//! record. Other refusals (`0x88` server unavailable, `0x89` busy…) and TLS
+//! failures are unhealthy.
 //!
 //! `--insecure` skips verifying the broker's certificate: a liveness probe
 //! on the same host shouldn't fail just because certificates aren't set up
@@ -23,10 +26,11 @@ use std::process::ExitCode;
 
 use kestrel_client::{AsyncClient, ClientError, ClientOptions, ReasonCode};
 
-use super::conn::{self, SecurityArgs};
+use super::conn::{self, TlsArgs};
 use crate::config::{self, Dur};
 
-/// Arguments of `kestrel health`.
+/// Arguments of `kestrel health`. No credential flags: it connects
+/// anonymously, and a refusal of that (`0x86`/`0x87`) still means "alive".
 #[derive(Debug, clap::Args)]
 pub struct HealthArgs {
     /// Broker address, `host`, `host:port` or `[v6]:port`. Default: the
@@ -48,7 +52,7 @@ pub struct HealthArgs {
     #[arg(long)]
     insecure: bool,
     #[command(flatten)]
-    security: SecurityArgs,
+    tls: TlsArgs,
 }
 
 /// Runs `kestrel health`; the exit code is the process's.
@@ -88,7 +92,7 @@ pub fn run(args: HealthArgs) -> ExitCode {
 
 /// `host` and `port` of the broker to check.
 fn target(args: &HealthArgs) -> Result<(String, u16), String> {
-    let default_port = args.security.default_port();
+    let default_port = args.tls.default_port();
     if let Some(address) = &args.address {
         return split_address(address, default_port);
     }
@@ -125,24 +129,29 @@ fn split_address(address: &str, default_port: u16) -> Result<(String, u16), Stri
     }
 }
 
-async fn check(args: &HealthArgs) -> Result<String, String> {
-    let (host, port) = target(args)?;
-    let resolved = args
-        .security
-        .resolve(&host, args.insecure, &|name| std::env::var(name).ok())
-        .map_err(|err| format!("{err:#}"))?;
+/// The CONNECT a probe sends: anonymous, short keep-alive, the probe's
+/// timeout for CONNACK.
+fn probe_options(timeout: std::time::Duration) -> ClientOptions {
     let mut options = ClientOptions::new(format!("kestrel-health-{}", std::process::id()));
     options.keep_alive_secs = 10;
-    options.username = resolved.username;
-    options.password = resolved.password;
-    options.connect_timeout_ms = u64::try_from(args.timeout.0.as_millis())
+    options.connect_timeout_ms = u64::try_from(timeout.as_millis())
         .unwrap_or(u64::MAX)
         .max(1);
+    options
+}
+
+async fn check(args: &HealthArgs) -> Result<String, String> {
+    let (host, port) = target(args)?;
+    let transport = args
+        .tls
+        .resolve(&host, args.insecure, &|name| std::env::var(name).ok())
+        .map_err(|err| format!("{err:#}"))?;
+    let options = probe_options(args.timeout.0);
 
     let at = format!("{host}:{port}");
     // The CONNACK wait is bounded by `connect_timeout_ms` inside the
     // client; this outer timeout also covers DNS and anything else.
-    let attempt = AsyncClient::connect_with((host.as_str(), port), &resolved.transport, options);
+    let attempt = AsyncClient::connect_with((host.as_str(), port), &transport, options);
     let outcome = tokio::time::timeout(args.timeout.0, attempt)
         .await
         .map_err(|_| format!("{at}: no answer within {}", args.timeout))?;
@@ -174,5 +183,56 @@ mod tests {
         assert_eq!(split("[::1]:9"), ("::1".into(), 9));
         assert_eq!(split("::1"), ("::1".into(), 8883));
         assert!(split_address("host:port", 8883).is_err());
+    }
+
+    /// A fake broker that records the CONNECT and refuses it with 0x87:
+    /// the probe still calls that "alive", and sent no credentials (F2).
+    #[tokio::test]
+    async fn sends_no_credentials_and_counts_a_refusal_as_alive() {
+        use bytes::BytesMut;
+        use kestrel_codec::{ConnAck, Packet, decode, encode};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = BytesMut::new();
+            let connect = loop {
+                if let Some(packet) = decode(&mut buf, 1 << 20).unwrap() {
+                    break packet;
+                }
+                socket.read_buf(&mut buf).await.unwrap();
+            };
+            let mut out = BytesMut::new();
+            let refusal = ConnAck::new(ReasonCode::NotAuthorized);
+            encode(&Packet::ConnAck(Box::new(refusal)), &mut out).unwrap();
+            socket.write_all(&out).await.unwrap();
+            connect
+        });
+
+        let args = HealthArgs {
+            address: Some(addr.to_string()),
+            config: None,
+            timeout: Dur(std::time::Duration::from_secs(3)),
+            quiet: true,
+            insecure: false,
+            tls: TlsArgs {
+                no_tls: true,
+                ..TlsArgs::default()
+            },
+        };
+        let verdict = check(&args).await.unwrap();
+        assert!(verdict.contains("NotAuthorized"), "{verdict}");
+        let Packet::Connect(connect) = server.await.unwrap() else {
+            panic!("expected CONNECT");
+        };
+        assert_eq!(connect.username, None);
+        assert!(connect.password.is_none());
+        assert!(
+            probe_options(std::time::Duration::from_secs(1))
+                .username
+                .is_none()
+        );
     }
 }

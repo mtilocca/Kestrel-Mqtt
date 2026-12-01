@@ -111,17 +111,26 @@ fn err(path: &Path, what: impl fmt::Display) -> TlsError {
 /// Refuses a private key file that others could read (docs/04 §2): group
 /// or world may have no access at all (mode 0600 or stricter). On non-Unix
 /// systems there are no such mode bits; nothing to check.
+///
+/// One exception (ADR-068, for the systemd unit's static `kestrel` user):
+/// **0640 owned by root**, i.e. `root:kestrel`. Only root can change such a
+/// file, and only members of its group can read it; give that group to the
+/// broker's user alone (never `users`, `staff` or the like). Anything else
+/// readable by the group, or anything for others, is refused.
 pub fn check_key_permissions(path: &Path) -> Result<(), TlsError> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let meta = std::fs::metadata(path).map_err(|e| err(path, e))?;
         let mode = meta.permissions().mode() & 0o777;
-        if mode & 0o077 != 0 {
+        let group_other_bits = mode & 0o077;
+        let private = group_other_bits == 0;
+        let root_group_read = group_other_bits == 0o040 && meta.uid() == 0;
+        if !private && !root_group_read {
             return Err(err(
                 path,
                 format!(
-                    "private key is accessible by group or others (mode {mode:o}); run `chmod 600` on it"
+                    "private key is accessible by group or others (mode {mode:o}); use                      `chmod 600` (file owned by the broker's user), or 0640 owned by root                      with a group only the broker's user is in"
                 ),
             ));
         }

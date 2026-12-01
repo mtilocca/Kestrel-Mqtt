@@ -297,6 +297,19 @@ fn env_overrides_reach_the_config() {
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(stdout.contains("bind = \"127.0.0.1:19999\""), "{stdout}");
 
+    // F5: the connection rate has an env override too.
+    let out = run(kestrel(&dir, &["broker", "check-config"])
+        .env("KESTREL_MAX_CONNECTION_RATE_PER_IP", "7/1m"));
+    assert!(out.status.success(), "{out:?}");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.contains(r#"max_connection_rate_per_ip = "7/1m""#),
+        "{stdout}"
+    );
+    let out = run(kestrel(&dir, &["broker", "check-config"])
+        .env("KESTREL_MAX_CONNECTION_RATE_PER_IP", "lots"));
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+
     let out = run(kestrel(&dir, &["broker", "check-config"]).env("KESTREL_LOG", "loud"));
     assert_eq!(out.status.code(), Some(2), "{out:?}");
 }
@@ -486,6 +499,34 @@ fn unlisted_user_is_denied() {
     }
     let stderr = broker.stderr();
     assert!(stderr.contains("acl (deny by default)"), "{stderr}");
+    // F4: the refusal is logged (INFO, with principal and topic).
+    assert!(stderr.contains("PUBLISH not authorized"), "{stderr}");
+    assert!(stderr.contains(r#"topic="anything""#), "{stderr}");
+}
+
+/// M2: attacker-controlled fields (client id, username) can't start a log
+/// line of their own: newlines are escaped.
+#[cfg(unix)]
+#[test]
+fn log_fields_from_clients_are_escaped() {
+    let dir = test_dir("inject");
+    let mut broker = Broker::start(&dir, "[auth]\nallow_insecure_anonymous = true\n");
+    let (_c, reason) = mqtt_connect(&broker.plain, "evil\nFORGED client line", None);
+    assert_eq!(reason, ReasonCode::Success);
+    let (_c, reason) = mqtt_connect(
+        &broker.plain,
+        "c2",
+        Some(("mallory\nFORGED user line", "x")),
+    );
+    assert_eq!(reason, ReasonCode::BadUserNameOrPassword);
+    std::thread::sleep(Duration::from_millis(200));
+    let stderr = broker.stderr();
+    assert!(
+        !stderr.lines().any(|l| l.starts_with("FORGED")),
+        "a client forged a log line:\n{stderr}"
+    );
+    assert!(stderr.contains(r"evil\nFORGED client line"), "{stderr}");
+    assert!(stderr.contains(r"mallory\nFORGED user line"), "{stderr}");
 }
 
 /// S7 with a real `kill -HUP`: a user added to the password file can log in
@@ -607,4 +648,19 @@ fn admin_passwd_add_list_delete() {
         ],
     ));
     assert_eq!(out.status.code(), Some(1));
+}
+
+/// M3: `kestrel admin passwd` keeps an existing file's mode (and owner and
+/// group: the same `fchown`, a no-op here without root).
+#[cfg(unix)]
+#[test]
+fn admin_passwd_keeps_the_file_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = test_dir("admin-mode");
+    let passwd = dir.join("passwd");
+    add_user(&dir, &passwd, "alice", "alice-password-1");
+    std::fs::set_permissions(&passwd, std::fs::Permissions::from_mode(0o640)).unwrap();
+    add_user(&dir, &passwd, "bob", "bob-password-123");
+    let mode = std::fs::metadata(&passwd).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o640);
 }

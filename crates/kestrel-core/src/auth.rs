@@ -81,10 +81,53 @@ impl Default for Principal {
 }
 
 impl fmt::Debug for Principal {
-    // Written by hand to keep logs short: `alice/password (sensor-7)`.
+    // Written by hand to keep logs short: `"alice"/Password ("sensor-7")`.
+    // Username and client id come from the client: each is shown with
+    // `{:?}` (quoted, newlines and control characters escaped, so a client
+    // can't forge a log line) and cut to 64 characters (Phase 6 review M2).
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let name = self.username.as_deref().unwrap_or("<anonymous>");
-        write!(f, "{name}/{:?} ({})", self.method, self.client_id)
+        match self.username.as_deref() {
+            Some(name) => write!(f, "{:?}", Short(name))?,
+            None => f.write_str("<anonymous>")?,
+        }
+        write!(f, "/{:?} ({:?})", self.method, Short(&self.client_id))
+    }
+}
+
+/// At most 64 characters of an untrusted string, Debug-escaped, `…` if cut.
+struct Short<'a>(&'a str);
+
+impl fmt::Debug for Short<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0.char_indices().nth(64) {
+            None => write!(f, "{:?}", self.0),
+            Some((cut, _)) => write!(f, "{:?}…", self.0.get(..cut).unwrap_or_default()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_escapes_and_truncates_untrusted_fields() {
+        let p = Principal {
+            username: Some(Arc::from("eve\nINFO forged")),
+            method: AuthMethod::Password,
+            client_id: Arc::from("x".repeat(100).as_str()),
+        };
+        let shown = format!("{p:?}");
+        assert!(!shown.contains('\n'), "{shown}");
+        assert!(
+            shown.starts_with(r#""eve\nINFO forged"/Password (""#),
+            "{shown}"
+        );
+        assert!(shown.ends_with("\"…)"), "{shown}");
+        assert_eq!(
+            format!("{:?}", Principal::default()),
+            r#"<anonymous>/Anonymous ("")"#
+        );
     }
 }
 

@@ -32,4 +32,4 @@ pub use auth::{AuthDecision, AuthFuture, AuthRequest, Authenticator, NoAuthentic
 pub use budget::{HandshakeLimit, ReadBudget};
 pub use codec::{MqttCodec, ReadError, WriteError};
 pub use config::ConnectionConfig;
-pub use connection::{Closed, handle_connection, handle_connection_with_peer};
+pub use connection::{Closed, for_log, handle_connection, handle_connection_with_peer};

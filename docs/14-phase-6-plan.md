@@ -129,6 +129,21 @@ blocking 0.1.0).
 
 The rest stays where docs/13 §7 put it.
 
+## 7b. Known items after the Phase 6 review
+
+The fix round (ADR-068, ADR-062 addendum) fixed the review's majors M1–M3,
+F1–F5 and the minor pre-CONNACK deadline and hash-permit items. Open:
+
+| Item | Note |
+| --- | --- |
+| Dummy hash uses default Argon2 parameters | users added with custom `--memory-kib`/`--iterations` are distinguishable by timing; `admin passwd` doesn't check its parameters against the broker's bounds |
+| SIGHUP doesn't reload `[auth]` settings | `allow_insecure_anonymous`, backoff, hash concurrency need a restart; the reload log should say so |
+| One namespace for certificate and password users | a client certificate with CN `admin` gets the `admin` role when dev credentials and `client_auth` are both on; document or key users by method |
+| Anonymous clients share one owner | with `allow_insecure_anonymous` they can take over each other's sessions; document |
+| Existing state directory not re-checked for 0700 | reused dev files aren't mode-checked (the server key is, by the TLS loader) |
+| Memory after the first login ~24 MB | one retained 19 MiB Argon2 buffer, bounded by `max_concurrent_hashes` and counted in the memory summary; `max_concurrent_hashes` stays 1 (2 exceeds `memory_target`) |
+| ACL checks scan rules linearly | fine for tens of rules per user; an index for thousands later |
+
 ## 8. Rust concepts this phase teaches
 
 External crypto crates used safely (`rustls`, `argon2`), `secrecy` and

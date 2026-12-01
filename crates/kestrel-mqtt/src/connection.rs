@@ -177,6 +177,8 @@ where
     let link = RouterLink {
         router: &router,
         connection,
+        principal: session.principal().clone(),
+        denials: DenialLog::default(),
     };
     // A delivery taken from the outbox but not sent yet, because the
     // outbound QoS 1/2 window was full. It lives out here so that, whatever
@@ -272,6 +274,47 @@ struct Established {
 struct RouterLink<'a> {
     router: &'a RouterHandle,
     connection: ConnectionId,
+    /// Who this connection is, for the denial log.
+    principal: kestrel_core::Principal,
+    /// Rate limit for "not authorized" log lines.
+    denials: DenialLog,
+}
+
+/// How often one connection may log a refused PUBLISH / SUBSCRIBE at INFO.
+const DENIAL_LOG_EVERY: Duration = Duration::from_secs(10);
+
+/// Logs refused PUBLISH / SUBSCRIBE (ADR-068): one INFO line per connection
+/// per [`DENIAL_LOG_EVERY`], the rest at debug, so a client hammering a
+/// forbidden topic can't flood the log. Principal and topic are escaped and
+/// truncated ([`for_log`]); payloads are never logged.
+///
+/// A `Mutex` (uncontended: one task) rather than a `Cell`, because the
+/// connection future holds `&RouterLink` across `.await`s and must be
+/// `Send`, which needs the type to be `Sync`.
+#[derive(Debug, Default)]
+struct DenialLog {
+    last_info: std::sync::Mutex<Option<Instant>>,
+    suppressed: std::sync::atomic::AtomicU64,
+}
+
+impl DenialLog {
+    fn log(&self, what: &'static str, principal: &kestrel_core::Principal, topic: &str) {
+        use std::sync::atomic::Ordering;
+        let now = Instant::now();
+        let mut last = self
+            .last_info
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if last.is_none_or(|at| now.duration_since(at) >= DENIAL_LOG_EVERY) {
+            *last = Some(now);
+            let suppressed = self.suppressed.swap(0, Ordering::Relaxed);
+            info!(?principal, topic = ?for_log(topic), suppressed,
+                "{what} not authorized (more from this connection in the next 10 s at debug)");
+        } else {
+            self.suppressed.fetch_add(1, Ordering::Relaxed);
+            debug!(?principal, topic = ?for_log(topic), "{what} not authorized");
+        }
+    }
 }
 
 /// CONNACK reason for a refused [`RouterHandle::connect_session`]: the
@@ -323,7 +366,10 @@ where
     // `_slot` (not `_`): a binding starting with `_` still lives to the end
     // of the scope, while `let _ = ...` would drop the permit immediately.
     let _slot = if let Some(limit) = &config.handshakes {
-        let Some(permit) = limit.acquire_within(config.connect_timeout).await else {
+        // The accept-time deadline, not a fresh `connect_timeout`: the whole
+        // way to CONNACK (TLS, CONNECT, this wait, authentication) fits in it.
+        let wait = deadline.saturating_duration_since(Instant::now());
+        let Some(permit) = limit.acquire_within(wait).await else {
             debug!("no handshake slot in time");
             return Err(refuse(framed, ReasonCode::ServerBusy, config).await);
         };
@@ -382,11 +428,8 @@ where
         client_id: client_id.clone(),
         peer,
     };
-    let decision = tokio::time::timeout(
-        config.connect_timeout,
-        config.authenticator.authenticate(request),
-    )
-    .await;
+    let decision =
+        tokio::time::timeout_at(deadline, config.authenticator.authenticate(request)).await;
     let principal = match decision {
         Ok(AuthDecision::Allow(principal)) => principal,
         Ok(AuthDecision::Refuse(reason)) => {
@@ -467,7 +510,8 @@ where
     // Connected (logged only now that CONNACK really went out). Fill in the
     // `client_id` field of the span the broker created for this connection,
     // so every later log line carries it (truncated: the client chose it).
-    tracing::Span::current().record("client_id", for_log(&client_id).as_ref());
+    // `debug` (quoted, escaped): a client id may contain a newline (M2).
+    tracing::Span::current().record("client_id", tracing::field::debug(for_log(&client_id)));
     info!(
         principal = ?principal,
         keep_alive,
@@ -576,7 +620,7 @@ where
             error,
         }) => Err(refuse_connect_error(framed, &error, config).await),
         Err(ReadError::Decode { error, .. }) => {
-            debug!(error = %for_log(&error.to_string()), "invalid first packet");
+            debug!(error = ?for_log(&error.to_string()), "invalid first packet");
             Err(Closed::NoConnect)
         }
         // Can't happen before CONNACK (no packet may exceed the small limit),
@@ -652,7 +696,7 @@ where
         };
     }
     // The error text can quote the client's protocol name: keep it short.
-    debug!(error = %for_log(&error.to_string()), "invalid CONNECT");
+    debug!(error = ?for_log(&error.to_string()), "invalid CONNECT");
     refuse(framed, error.reason_code(), config).await
 }
 
@@ -922,7 +966,7 @@ where
         // (ADR-029).
         let held = framed.codec_mut().take_completed_reservation();
         let in_flight_before = session.outbound_in_flight();
-        let action = session.handle(packet);
+        let action = handle_packet(session, packet, link);
         let held = if matches!(action, Action::Publish { .. }) {
             held
         } else {
@@ -955,6 +999,15 @@ where
     }
 }
 
+/// `Session::handle`, plus the denial log for a PUBLISH the ACL refused.
+fn handle_packet(session: &mut Session, packet: Packet, link: &RouterLink<'_>) -> Action {
+    let action = session.handle(packet);
+    if let Some(topic) = session.take_denied_publish() {
+        link.denials.log("PUBLISH", &link.principal, topic.as_str());
+    }
+    action
+}
+
 /// What `framed.next()` gave: a packet, or how the connection ends.
 async fn received<S>(
     framed: &mut Framed<S, MqttCodec>,
@@ -968,7 +1021,7 @@ where
         None => Err(Closed::ConnectionLost),
         Some(Ok(packet)) => Ok(packet),
         Some(Err(ReadError::Decode { error, .. })) => {
-            debug!(error = %for_log(&error.to_string()), "invalid packet");
+            debug!(error = ?for_log(&error.to_string()), "invalid packet");
             Err(disconnect(framed, disconnect_reason(error.reason_code()), config).await)
         }
         Some(Err(ReadError::BudgetExhausted { size })) => {
@@ -1076,16 +1129,26 @@ where
             packet_id,
             requests,
             refused,
-        } => match link.router.subscribe(link.connection, requests).await {
-            // SUBACK goes out now. Retained messages the router queued for
-            // these subscriptions wait in the outbox until the loop next reads
-            // it, so the client sees SUBACK first.
-            Ok(outcomes) => {
-                let suback = session::suback(packet_id, &refused, &outcomes);
-                reply(framed, suback, config).await
+        } => {
+            // Kept for the denial log (the requests move to the router).
+            let filters: Vec<_> = requests.iter().map(|r| r.filter.clone()).collect();
+            match link.router.subscribe(link.connection, requests).await {
+                // SUBACK goes out now. Retained messages the router queued for
+                // these subscriptions wait in the outbox until the loop next reads
+                // it, so the client sees SUBACK first.
+                Ok(outcomes) => {
+                    for (filter, outcome) in filters.iter().zip(&outcomes) {
+                        if *outcome == kestrel_core::SubscribeOutcome::NotAuthorized {
+                            link.denials
+                                .log("SUBSCRIBE", &link.principal, filter.as_str());
+                        }
+                    }
+                    let suback = session::suback(packet_id, &refused, &outcomes);
+                    reply(framed, suback, config).await
+                }
+                Err(_closed) => Err(router_gone(framed, config).await),
             }
-            Err(_closed) => Err(router_gone(framed, config).await),
-        },
+        }
         Action::Unsubscribe {
             packet_id,
             filters,
@@ -1439,8 +1502,14 @@ where
 /// Shortens a client-controlled string for a log field: at most
 /// [`LOG_FIELD_MAX_CHARS`] characters, then "…". (`Cow` = "borrowed if
 /// unchanged, owned if we had to build a new string": no copy in the common
-/// case.) The logger itself escapes newlines and control characters.
-fn for_log(text: &str) -> Cow<'_, str> {
+/// case.)
+///
+/// **Log it with `?` (Debug), never `%` (Display)** (M2): Debug quotes the
+/// text and escapes newlines and control characters, so a client id like
+/// `"x\nINFO fake line"` can't forge a log line. The text formatter writes
+/// `%` fields as they are.
+#[must_use]
+pub fn for_log(text: &str) -> Cow<'_, str> {
     match text.char_indices().nth(LOG_FIELD_MAX_CHARS) {
         None => Cow::Borrowed(text),
         Some((cut, _)) => Cow::Owned(format!("{}…", &text[..cut])),

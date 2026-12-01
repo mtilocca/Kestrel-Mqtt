@@ -213,6 +213,10 @@ pub async fn serve_listeners(
         max_connections: config.max_connections,
     });
 
+    // Deliveries and Wills the router dropped because of the ACL, once a
+    // minute when there were any (F4; the router counts, we report).
+    tokio::spawn(log_acl_drops(shared.router.clone(), shutdown.clone()));
+
     // One accept loop per listener, as its own task; all share `shared`.
     let loops: Vec<_> = listeners
         .into_iter()
@@ -244,6 +248,37 @@ pub async fn serve_listeners(
         );
     }
     done
+}
+
+/// How often the ACL-drop counters are reported.
+const ACL_DROPS_EVERY: Duration = Duration::from_secs(60);
+
+/// Logs, at INFO and at most once per [`ACL_DROPS_EVERY`], how many
+/// deliveries and Wills the router dropped because the ACL denied them
+/// (`RouterStats`). Nothing is logged in a quiet minute. Stops at shutdown,
+/// so it doesn't keep the router alive.
+async fn log_acl_drops(router: RouterHandle, shutdown: CancellationToken) {
+    let mut ticks = tokio::time::interval(ACL_DROPS_EVERY);
+    ticks.tick().await; // the first tick is immediate
+    let mut last = (0, 0);
+    loop {
+        tokio::select! {
+            _ = ticks.tick() => {}
+            () = shutdown.cancelled() => return,
+        }
+        let stats = router.stats();
+        let now = (stats.denied_deliveries(), stats.denied_wills());
+        if now != last {
+            info!(
+                denied_deliveries = now.0.saturating_sub(last.0),
+                denied_wills = now.1.saturating_sub(last.1),
+                total_deliveries = now.0,
+                total_wills = now.1,
+                "messages dropped by the ACL in the last minute"
+            );
+            last = now;
+        }
+    }
 }
 
 /// Accepts on one listener until shutdown; spawns a task per connection.

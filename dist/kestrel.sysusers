@@ -1,0 +1,5 @@
+# systemd-sysusers(8) entry for the Kestrel broker (dist/kestrel.service):
+# a system user and group `kestrel`, no login shell, home = state directory.
+# Install as /usr/lib/sysusers.d/kestrel.conf, then run `systemd-sysusers`.
+# Keep the group to the broker alone: it may read /etc/kestrel's secrets.
+u kestrel - "Kestrel MQTT broker" /var/lib/kestrel /usr/sbin/nologin

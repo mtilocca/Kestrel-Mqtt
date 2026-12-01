@@ -18,7 +18,15 @@ cargo build --release -p kestrel-cli -q || exit 1
 
 if [ ! -x "$E2E/.venv/bin/python" ]; then
   echo "== python venv (paho-mqtt, pytest)"
-  python3 -m venv "$E2E/.venv" && "$E2E/.venv/bin/pip" install -q -r "$E2E/requirements.txt" || exit 1
+  # Paho 2.1 uses ssl.PROTOCOL_TLSv1_2, which newer Pythons removed: prefer
+  # a version it supports (override with PYTHON=...).
+  PYTHON="${PYTHON:-}"
+  if [ -z "$PYTHON" ]; then
+    for p in python3.13 python3.12 python3.11 python3.10 python3; do
+      command -v "$p" >/dev/null && { PYTHON=$p; break; }
+    done
+  fi
+  "$PYTHON" -m venv "$E2E/.venv" && "$E2E/.venv/bin/pip" install -q -r "$E2E/requirements.txt" || exit 1
 fi
 PY="$E2E/.venv/bin/python"
 

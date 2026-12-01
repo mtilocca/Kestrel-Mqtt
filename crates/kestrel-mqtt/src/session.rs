@@ -124,6 +124,9 @@ pub(crate) struct Session {
     principal: Principal,
     /// The ACL shared with the router (`ConnectionConfig::authorizer`).
     authorizer: Arc<dyn Authorizer>,
+    /// The topic of the last PUBLISH refused by the ACL, for the
+    /// connection's denial log ([`Session::take_denied_publish`]).
+    denied_publish: Option<TopicName>,
 }
 
 /// An outbound window of `window` messages with the configured byte limits.
@@ -164,7 +167,18 @@ impl Session {
             deferred_resend: VecDeque::new(),
             principal: Principal::anonymous(client_id),
             authorizer: Arc::clone(&config.authorizer),
+            denied_publish: None,
         }
+    }
+
+    /// The authenticated principal.
+    pub(crate) fn principal(&self) -> &Principal {
+        &self.principal
+    }
+
+    /// The topic of a PUBLISH just refused by the ACL, if any (taken once).
+    pub(crate) fn take_denied_publish(&mut self) -> Option<TopicName> {
+        self.denied_publish.take()
     }
 
     /// Records the authenticated principal (ADR-064).
@@ -460,6 +474,7 @@ impl Session {
             .authorizer
             .authorize(&self.principal, AclAction::Publish, topic.as_str())
         {
+            self.denied_publish = Some(topic);
             return match (publish.qos, publish.packet_id) {
                 (QoS::AtLeastOnce, Some(id)) => {
                     Action::Reply(Packet::PubAck(ack_with(id, ReasonCode::NotAuthorized)))

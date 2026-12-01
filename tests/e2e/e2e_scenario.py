@@ -223,7 +223,12 @@ def main() -> int:
             dash.disconnect()  # e.g. the dashboard host reboots
             dash_down = True
         if dash_down and dash is not None and now > back_at:
-            dash.publish("plant/actuator-1/cmd", json.dumps({"id": -2, "valve": False}), qos=1)
+            # While it's away, someone with the dashboard's password tries to
+            # send a command: the viewer role can't write.
+            spoof = client(broker, "dashboard", client_id="dashboard-spoof")
+            spoof.connect()
+            spoof.publish("plant/actuator-1/cmd", json.dumps({"id": -2, "valve": False}), qos=1)
+            spoof.disconnect()
             dash = client(broker, "dashboard", clean_start=False, session_expiry=600)
             present, _ = dash.connect()
             check("dashboard resumed its session", present is True)
@@ -306,8 +311,9 @@ def main() -> int:
     check("no payloads or passwords in the log",
           '"temp_c"' not in log and "valve" not in log
           and not any(pw in log for pw in USERS.values()))
-    check("ACL refusals were logged/counted", "denied" in log.lower() or "not authorized" in log.lower()
-          or "0x87" in log, "looked for a denial line")
+    # The forged publish (sensor-1 -> sensor-2's topic) must leave a trace
+    # naming the topic, so an operator can see the attempt (ADR-068).
+    check("ACL refusal logged with its topic", "plant/sensor-2/telemetry" in log)
     check("no ERROR lines in the log", '"ERROR"' not in log)
 
     dash.disconnect()
@@ -329,4 +335,9 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    finally:
+        # A crash must not leave the broker running.
+        for b in SecureBroker.started:
+            b.stop()

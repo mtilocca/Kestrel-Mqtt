@@ -2,9 +2,19 @@
 #
 # Install:
 #   install -m 0755 kestrel /usr/local/bin/kestrel
+#   install -m 0644 dist/kestrel.sysusers /usr/lib/sysusers.d/kestrel.conf
+#   systemd-sysusers                                  # creates user + group `kestrel`
 #   install -D -m 0644 dist/kestrel.toml /etc/kestrel/kestrel.toml
 #   install -m 0644 dist/kestrel.service /etc/systemd/system/kestrel.service
 #   systemctl daemon-reload && systemctl enable --now kestrel
+#
+# Production secrets (ADR-068): only root writes them, only group `kestrel`
+# (the broker's own group, nobody else in it) reads them:
+#   chown root:kestrel /etc/kestrel/server-key.pem /etc/kestrel/passwd
+#   chmod 0640         /etc/kestrel/server-key.pem /etc/kestrel/passwd
+# The broker accepts a key file with mode 0640 only when root owns it.
+# `kestrel admin passwd` (run as root) keeps the file's owner, group and mode.
+# Rotate certificates / edit users, then `systemctl reload kestrel`.
 #
 # Check the hardening:  systemd-analyze security kestrel.service
 # Logs (stderr, ADR-051): journalctl -u kestrel
@@ -33,9 +43,12 @@ RestartSec=2
 # Exit 2 = bad configuration: restarting won't fix it.
 RestartPreventExitStatus=2
 
-# --- Identity: an unprivileged, transient user ---
-DynamicUser=yes
-# /var/lib/kestrel (0700, owned by the dynamic user): development
+# --- Identity: an unprivileged system user (dist/kestrel.sysusers) ---
+# A static user, not DynamicUser=: its group must be able to read
+# root-owned secrets in /etc/kestrel (a dynamic user's ids change).
+User=kestrel
+Group=kestrel
+# /var/lib/kestrel (0700, owned by kestrel): development
 # credentials when no tls.cert_file is configured (ADR-058). systemd passes
 # it as $STATE_DIRECTORY, where Kestrel looks for it. With ProtectSystem=strict
 # it is the only writable path.
