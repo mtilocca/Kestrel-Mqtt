@@ -5,7 +5,7 @@
 //! ```text
 //!  kestrel-broker   accept loop, limits, logging setup      (async, std)
 //!        │ spawns one task per TCP connection running ▼
-//!  kestrel-mqtt     handle_connection: CONNECT, keep-alive,  (async, std)
+//!  kestrel-session     handle_connection: CONNECT, keep-alive,  (async, std)
 //!                   packet rules (Session), MqttCodec ──► RouterHandle (kestrel-core)
 //!        │ uses ▼
 //!  kestrel-codec    bytes ⇄ Packet                           (no_std, sans-I/O)

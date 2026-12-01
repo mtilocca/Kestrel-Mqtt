@@ -26,11 +26,11 @@ kestrel/
 │   ├── kestrel-topic/        # Topic name/filter validation + subscription trie
 │   ├── kestrel-core/         # Protocol-agnostic: Message, Router, SessionStore & RetainStore traits
 │   ├── kestrel-auth/         # Authn (password, mTLS identity), ACL engine, password file format
-│   ├── kestrel-mqtt/         # MQTT front-end: connection task, session state machine, keepalive
+│   ├── kestrel-session/         # MQTT front-end: connection task, session state machine, keepalive
 │   ├── kestrel-tls/          # rustls config loading, cert reload, client-identity extraction
 │   ├── kestrel-broker/       # Wires it all: config, listeners, shutdown, metrics, $SYS
 │   ├── kestrel-client/       # MQTT 5 client: no_std sans-I/O core + tokio adapter (ADR-015)
-│   └── kestrel-cli/          # The `kestrel` binary: broker | pub | sub | admin | bench
+│   └── kestrel-mqtt/          # The `kestrel` binary: broker | pub | sub | admin | bench
 ├── tests/                    # Workspace-level integration & interop tests
 ├── fuzz/                     # cargo-fuzz targets (codec, topic parser, config)
 ├── docs/                     # This handbook
@@ -54,7 +54,7 @@ faster incremental builds. In Rust it also enforces visibility (`pub` vs
             │               │  read half: framed decode      │
             │               │  ─ kestrel-codec               │
             │               │  session state machine         │
-            │               │  ─ kestrel-mqtt                │
+            │               │  ─ kestrel-session                │
             │               │  authz check ─ kestrel-auth    │
             │               ▼                                │
             │        Router (kestrel-core)                   │

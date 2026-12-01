@@ -2,7 +2,7 @@
 //!
 //! ```text
 //!   connection task ──RouterHandle──► router task ──Outbox──► connection task
-//!   (kestrel-mqtt)     (bounded mpsc)  (this crate)  (bounded)  (subscriber)
+//!   (kestrel-session)     (bounded mpsc)  (this crate)  (bounded)  (subscriber)
 //! ```
 //!
 //! **One router task owns all routing state** (subscriptions, retained
@@ -19,7 +19,7 @@
 //! # Phase 3 contract
 //!
 //! The public types in [`types`], [`outbox`] and [`router`] are the interface
-//! between the router and the connection side in `kestrel-mqtt`; see
+//! between the router and the connection side in `kestrel-session`; see
 //! docs/10-phase-3-plan.md §3. Their *signatures* only change by agreement.
 //!
 //! # Inside

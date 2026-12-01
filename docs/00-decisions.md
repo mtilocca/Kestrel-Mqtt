@@ -1653,6 +1653,36 @@ mark as *Superseded* instead.
     the accept-time CONNECT deadline, so TLS, CONNECT, slot and Argon2
     together fit in `connect_timeout`.
 
+### ADR-069 — Release 0.1.0: packages, signing, crate names
+- **Context:** first public release (ADR-045), decided with the user on
+  2026-12-01; plan in [15-release-0.1.0-plan.md](15-release-0.1.0-plan.md).
+- **Decision:**
+  - **Packages:** static musl tarballs (x86_64, aarch64, armv7), a
+    multi-arch Docker image on GitHub Container Registry, `.deb` packages
+    (amd64, arm64, armhf), and the crates on crates.io. Built only by CI
+    from a `vX.Y.Z` tag (answers Q1: musl; Q15: GHCR only for now, no APT
+    repository yet).
+  - **Signing:** cosign keyless (Sigstore, the workflow's GitHub OIDC
+    identity) for blobs and images, build-provenance attestations,
+    `SHA256SUMS`, a CycloneDX SBOM, binaries built with `cargo auditable`.
+    No long-lived signing key exists.
+  - **crates.io names (answers Q12):** `kestrel-cli` is taken (an unrelated
+    file-encryption tool that also installs a `kestrel` binary), so the
+    binary crate is published as **`kestrel-mqtt`** (`cargo install
+    kestrel-mqtt`; the binary stays `kestrel`) and the former library
+    `kestrel-mqtt` is renamed **`kestrel-session`**. Earlier ADRs and phase
+    plans keep the names of their time. Publishing uses crates.io Trusted
+    Publishing (GitHub OIDC), after one manual first publish per crate.
+  - **MSRV (answers Q16):** 1.88, raised only when a dependency or a
+    security fix requires it, and announced in the changelog.
+  - The co-author trailers are removed from the git history before the
+    tag, so the tag and its signatures point at the final history.
+- **Consequences:** `cargo install kestrel-mqtt` and the `kestrel` binary of
+  the encryption tool can't be installed side by side with cargo; the
+  `.deb`/Docker/tarballs are unaffected. The name "Kestrel" also belongs to
+  ASP.NET's web server: searchability suffers, but there is no clash in
+  MQTT/IoT.
+
 ---
 
 ## Open questions (to answer when we reach the phase)
@@ -1661,7 +1691,7 @@ These are **deliberately not assumed**. I'll ask you about each when we get ther
 
 | ID | Question | Needed by | Notes |
 |----|----------|-----------|-------|
-| Q1 | **musl or glibc** target builds? | Phase 8 | musl = fully static, simpler deploy; glibc = slightly faster allocator, matches Yocto images. Can do both. |
+| ~~Q1~~ | ~~musl or glibc~~ | — | **Closed:** static musl for tarballs, Docker and `.deb` (ADR-069). |
 | Q2 | **Admin API transport**: MQTT control topics (`$CONTROL/...`, Mosquitto dynsec style) vs. Unix domain socket vs. local HTTP? | Phase 7 | Recommendation: MQTT control topics — reuses auth/TLS/ACL, zero extra deps. |
 | ~~Q3~~ | ~~rustls crypto provider~~ | — | **Closed:** `ring` (ADR-056). |
 | ~~Q4~~ | ~~Certificate revocation~~ | — | **Closed:** CRL files, reloaded on SIGHUP (ADR-057). |
@@ -1672,7 +1702,7 @@ These are **deliberately not assumed**. I'll ask you about each when we get ther
 | Q9 | Is there a **real product / device** this will ship in (affects CRA classification, support period)? | Phase 8 | |
 | Q10 | Should the broker support **bridging** to an upstream cloud broker (edge → cloud)? | Phase 7+ | Very common on gateways. |
 | ~~Q11~~ | ~~Logging target on device~~ | — | **Closed:** stderr only, text or JSON (ADR-051). |
-| Q12 | **Project name**: is "Kestrel" free on crates.io, Docker Hub, trademarks? (Repository URL decided: `github.com/mtilocca/kestrel-mqtt`.) | before Phase 6 | Check before the first release. |
-| Q15 | **Registries**: GitHub Container Registry only, or also Docker Hub? APT repository self-hosted or a service? | Phase 6 / 1.0 | GHCR first; APT repo at 1.0 (docs/12 §8). |
-| Q16 | **Minimum supported Rust version** for building from source and for the SDK crates | 0.1.0 | Now 1.88, raised only when a dependency or security fix needs it (ADR-056). Confirm the policy before 0.1.0. |
+| ~~Q12~~ | ~~Project name availability~~ | — | **Closed:** `kestrel-*` crates free except `kestrel-cli`; binary crate published as `kestrel-mqtt` (ADR-069). |
+| ~~Q15~~ | ~~Registries~~ | — | **Closed for 0.1.0:** GHCR only; APT repository at 1.0 (ADR-069). |
+| ~~Q16~~ | ~~MSRV~~ | — | **Closed:** 1.88, raised only when a dependency or security fix requires it (ADR-069). |
 | Q17 | **First SDK boards**: which ESP32 variant (S3? RISC-V C3?) and which STM32 family? | Phase 5 (core) / after 0.1.0 (examples) | The boards you actually ship. |

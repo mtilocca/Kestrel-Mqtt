@@ -1,5 +1,5 @@
 //! The broker over real TCP sockets on 127.0.0.1, port chosen by the OS.
-//! (Protocol details are tested faster in kestrel-mqtt/tests/connection.rs.)
+//! (Protocol details are tested faster in kestrel-session/tests/connection.rs.)
 
 // Whole file is test code: helpers panic on failure, which fails the test.
 // (The workspace exemption only covers `#[test]` functions themselves.)
@@ -21,7 +21,7 @@ use kestrel_codec::{
     Connect, Disconnect, Packet, PacketId, Publish, QoS, ReasonCode, RetainHandling, Subscribe,
     SubscribeProperties, Subscription, SubscriptionOptions, Will, WillProperties,
 };
-use kestrel_mqtt::MqttCodec;
+use kestrel_session::MqttCodec;
 use kestrel_topic::{TopicFilter, TopicName};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Barrier;
@@ -581,7 +581,7 @@ async fn topic_limits_over_tcp() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e4_slow_subscriber_is_bounded_and_does_not_block_others() {
     use kestrel_core::{OutboxLimits, RouterConfig, spawn_router};
-    use kestrel_mqtt::{ConnectionConfig, ReadBudget, handle_connection};
+    use kestrel_session::{ConnectionConfig, ReadBudget, handle_connection};
 
     const BUDGET: usize = 2 * 1024 * 1024;
     const N: usize = 3000;

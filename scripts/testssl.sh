@@ -30,7 +30,7 @@ bind = "0.0.0.0:$PORT"
 allow_insecure_dev_credentials = true
 EOF
 
-cargo build -q --release -p kestrel-cli
+cargo build -q --release -p kestrel-mqtt
 KESTREL_STATE_DIR="$STATE" target/release/kestrel broker -c "$STATE/kestrel.toml" >"$LOG" 2>&1 &
 BROKER=$!
 trap 'kill $BROKER 2>/dev/null; wait $BROKER 2>/dev/null; rm -rf "$STATE"' EXIT

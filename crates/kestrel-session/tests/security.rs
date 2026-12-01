@@ -16,7 +16,7 @@ use kestrel_codec::{
     ConnAck, Connect, Packet, PacketId, Password, Publish, PublishAck, QoS, ReasonCode,
 };
 use kestrel_core::{Action, Authorizer, Principal, RouterConfig, spawn_router};
-use kestrel_mqtt::{
+use kestrel_session::{
     AuthDecision, AuthFuture, AuthRequest, Authenticator, ConnectionConfig, MqttCodec, ReadBudget,
     handle_connection,
 };

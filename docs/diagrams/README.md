@@ -10,7 +10,7 @@ short. GitHub and VS Code's Markdown preview render them.
 | [Architecture overview](01-architecture.md) | roadmap, runtime picture (tasks and channels), crate dependency graph, life of one PUBLISH |
 | [kestrel-topic](02-kestrel-topic.md) | module layout, the newtype idea, how `matches()` walks levels |
 | [kestrel-codec](03-kestrel-codec.md) | modules, packet anatomy, property layers, streaming `decode()`, how the codec grew |
-| [Connections](04-connection.md) | kestrel-mqtt / kestrel-broker layout, connection lifecycle, memory bounds |
+| [Connections](04-connection.md) | kestrel-session / kestrel-broker layout, connection lifecycle, memory bounds |
 | [Router](05-router.md) | the router task, outboxes and budgets (Phase 3) |
 
 Plans with their own diagrams: [Phase 3 plan](../10-phase-3-plan.md),

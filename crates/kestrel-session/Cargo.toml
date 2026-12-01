@@ -1,0 +1,33 @@
+[package]
+name = "kestrel-session"
+description = "MQTT 5 connection handling on tokio: framing and the per-connection state machine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+getrandom.workspace = true
+kestrel-codec.workspace = true
+kestrel-core.workspace = true
+kestrel-topic.workspace = true
+# `std` feature: this crate runs on Linux and uses `std::io::Error`.
+bytes = { workspace = true, features = ["std"] }
+thiserror = { workspace = true, features = ["std"] }
+tokio = { workspace = true, features = ["io-util", "time", "macros", "sync"] }
+tokio-util = { workspace = true, features = ["codec"] }
+futures-util = { workspace = true, features = ["sink", "std"] }
+tracing = { workspace = true, features = ["std", "attributes"] }
+# Phase 6: the password handed to the authenticator is a secret (ADR-064).
+secrecy = { workspace = true }
+
+[dev-dependencies]
+# `test-util` gives tests a pausable clock (`start_paused = true`).
+tokio = { workspace = true, features = ["io-util", "time", "macros", "rt", "test-util"] }

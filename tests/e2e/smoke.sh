@@ -32,7 +32,7 @@ wait_healthy() {  # address, extra health flags...
   return 1
 }
 
-[ -x "$K" ] || { echo "no $K: run 'cargo build --release -p kestrel-cli'"; exit 2; }
+[ -x "$K" ] || { echo "no $K: run 'cargo build --release -p kestrel-mqtt'"; exit 2; }
 command -v openssl >/dev/null || { echo "openssl is needed"; exit 2; }
 HAVE_MOSQ=1; command -v mosquitto_pub >/dev/null || HAVE_MOSQ=0
 # Never touch the user's real state directory (~/.local/state/kestrel).

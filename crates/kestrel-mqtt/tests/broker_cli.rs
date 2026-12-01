@@ -30,7 +30,7 @@ const KESTREL: &str = env!("CARGO_BIN_EXE_kestrel");
 
 /// A directory of its own for one test.
 fn test_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("kestrel-cli-test-{}-{name}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("kestrel-mqtt-test-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir

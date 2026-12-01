@@ -49,7 +49,7 @@ else
     # could be pre-created as a symlink by another user on a shared machine.
     BROKER_LOG="$(mktemp "${TMPDIR:-/tmp}/kestrel-broker.XXXXXX")"
     echo "== building and starting Kestrel on $HOST:$PORT (log: $BROKER_LOG)"
-    cargo build -q --release -p kestrel-cli
+    cargo build -q --release -p kestrel-mqtt
     target/release/kestrel broker --bind "$HOST:$PORT" >>"$BROKER_LOG" 2>&1 &
     BROKER_PID=$!
     # Wait for the "listening" log line. (Probing with `nc -z` would work too,

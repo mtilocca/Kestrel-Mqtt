@@ -1,4 +1,4 @@
-# kestrel-mqtt and kestrel-broker: connections
+# kestrel-session and kestrel-broker: connections
 
 [← Diagrams index](README.md) · [Project README](../../README.md)
 
@@ -6,7 +6,7 @@ Phase 2. TCP accept loop, one task per client, the connection lifecycle and its 
 
 **Legend:** 🟩 done · 🟨 in progress · ⬜ planned
 
-## `kestrel-mqtt` and `kestrel-broker` (Phase 2, 🟩 done)
+## `kestrel-session` and `kestrel-broker` (Phase 2, 🟩 done)
 
 The first async code: a TCP listener, one tokio task per client, and the
 MQTT connection rules. No messages are routed between clients yet (Phase 3).
@@ -18,7 +18,7 @@ flowchart LR
         LIM -- no --> DROP["close socket"]
         LIM -- yes --> SP["tokio::spawn"]
     end
-    subgraph mqtt["kestrel-mqtt (one task per client)"]
+    subgraph mqtt["kestrel-session (one task per client)"]
         HC["handle_connection"] --> FR["Framed + MqttCodec"]
         HC --> SES["Session<br/>(sync rules, no I/O)"]
     end

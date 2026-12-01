@@ -16,7 +16,7 @@
 //!                           ──► wait up to shutdown_grace for the tasks ──► return
 //! ```
 //!
-//! The configuration file and the `kestrel` command live in `kestrel-cli`;
+//! The configuration file and the `kestrel` command live in `kestrel-mqtt`;
 //! this crate takes a ready [`BrokerConfig`] and listeners.
 
 pub mod authn;
@@ -30,7 +30,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kestrel_core::{RouterConfig, RouterHandle, spawn_router_with_authorizer};
-use kestrel_mqtt::{
+use kestrel_session::{
     ConnectionConfig, HandshakeLimit, PeerInfo, ReadBudget, handle_connection_with_peer,
 };
 use tokio::net::{TcpListener, TcpStream};

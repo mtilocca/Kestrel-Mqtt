@@ -65,7 +65,7 @@ as ADRs after the Phase 4 merge. Remaining open questions in §8.
 
 ## 4. Debian package (`.deb`)
 
-* Built with `cargo-deb` from `crates/kestrel-cli` (Phase 5 binary).
+* Built with `cargo-deb` from `crates/kestrel-mqtt` (Phase 5 binary).
 * **Installs:** `/usr/bin/kestrel`, `/etc/kestrel/kestrel.toml`
   (a *conffile*: user changes survive upgrades), the systemd unit,
   `/usr/share/doc/kestrel/` (licenses, changelog).

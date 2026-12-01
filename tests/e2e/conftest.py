@@ -12,4 +12,4 @@ from harness import KESTREL  # noqa: E402
 
 def pytest_sessionstart(session):
     if not KESTREL.exists():
-        pytest.exit(f"{KESTREL} not found: run `cargo build --release -p kestrel-cli` first", 2)
+        pytest.exit(f"{KESTREL} not found: run `cargo build --release -p kestrel-mqtt` first", 2)

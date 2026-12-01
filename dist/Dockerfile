@@ -38,7 +38,7 @@ ENV KESTREL_GIT_HASH=${KESTREL_GIT_HASH}
 # Cache mounts: re-builds reuse downloaded crates and compiled dependencies.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked -p kestrel-cli \
+    cargo build --release --locked -p kestrel-mqtt \
     && cp target/release/kestrel /kestrel
 # The state directory, owned by the runtime user, mode 0700: `scratch` has
 # no `mkdir`, so it is prepared here and copied over. A new named volume
