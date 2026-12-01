@@ -112,7 +112,8 @@ Each one logs a warning at every start.
 ## Verifying a download
 
 Every release file is listed in `SHA256SUMS`, which is signed with
-[cosign](https://docs.sigstore.dev/) by the release workflow itself (no
+[cosign](https://docs.sigstore.dev/) (version 3 or newer: older
+versions can't read the signature bundle format) by the release workflow itself (no
 private key exists anywhere). Each file also has a GitHub build-provenance
 attestation.
 
@@ -134,7 +135,7 @@ sha256sum --ignore-missing -c SHA256SUMS
 Or, with the GitHub CLI, check one file's build provenance:
 
 ```sh
-gh attestation verify kestrel_0.1.0_arm64.deb --repo mtilocca/kestrel-mqtt
+gh attestation verify kestrel_0.1.0-1_arm64.deb --repo mtilocca/kestrel-mqtt
 ```
 
 And the Docker image:

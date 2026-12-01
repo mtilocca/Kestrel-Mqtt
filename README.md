@@ -101,7 +101,7 @@ take the device down and where the code has to be memory-safe and auditable.
 
 | Channel | How |
 | --- | --- |
-| Debian / Ubuntu / Raspberry Pi OS | `sudo apt install ./kestrel_0.1.0_<arch>.deb` ([releases](https://github.com/mtilocca/kestrel-mqtt/releases); `amd64`, `arm64`, `armhf`) |
+| Debian / Ubuntu / Raspberry Pi OS | `sudo apt install ./kestrel_0.1.0-1_<arch>.deb` ([releases](https://github.com/mtilocca/kestrel-mqtt/releases); `amd64`, `arm64`, `armhf`) |
 | Any Linux | static binary: `kestrel-0.1.0-<target>.tar.gz` ([releases](https://github.com/mtilocca/kestrel-mqtt/releases); x86_64, aarch64, armv7) |
 | Docker | `docker pull ghcr.io/mtilocca/kestrel-mqtt:0.1.0` (amd64, arm64, arm/v7) |
 | Rust toolchain (Linux, macOS) | `cargo install kestrel-mqtt` |

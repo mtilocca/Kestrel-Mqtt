@@ -7,7 +7,7 @@ first ([security.md](security.md)).
 ## Debian, Ubuntu, Raspberry Pi OS (`.deb`)
 
 ```sh
-sudo apt install ./kestrel_0.1.0_arm64.deb
+sudo apt install ./kestrel_0.1.0-1_arm64.deb
 ```
 
 The package installs:

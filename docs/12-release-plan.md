@@ -34,7 +34,7 @@ as ADRs after the Phase 4 merge. Remaining open questions in §8.
 | Artifact | Targets |
 | --- | --- |
 | `kestrel-X.Y.Z-<target>.tar.gz` (binary, licenses, example config) | `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `armv7-unknown-linux-musleabihf` |
-| `kestrel_X.Y.Z_<arch>.deb` | `amd64`, `arm64`, `armhf` |
+| `kestrel_X.Y.Z-1_<arch>.deb` (`-1` = Debian package revision) | `amd64`, `arm64`, `armhf` |
 | Docker image `ghcr.io/mtilocca/kestrel-mqtt:X.Y.Z` | `linux/amd64`, `linux/arm64`, `linux/arm/v7` |
 | `SHA256SUMS`, signatures (cosign or minisign), SBOM (CycloneDX) | all of the above |
 

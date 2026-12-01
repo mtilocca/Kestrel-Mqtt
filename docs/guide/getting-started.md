@@ -10,7 +10,7 @@ Pick one:
 
 | How | Command |
 | --- | --- |
-| Debian / Ubuntu / Raspberry Pi OS (`.deb`) | download `kestrel_0.1.0_<arch>.deb` from the [releases page](https://github.com/mtilocca/kestrel-mqtt/releases), then `sudo apt install ./kestrel_0.1.0_<arch>.deb` |
+| Debian / Ubuntu / Raspberry Pi OS (`.deb`) | download `kestrel_0.1.0-1_<arch>.deb` from the [releases page](https://github.com/mtilocca/kestrel-mqtt/releases), then `sudo apt install ./kestrel_0.1.0-1_<arch>.deb` |
 | Any Linux (static binary) | download `kestrel-0.1.0-<target>.tar.gz`, then `tar xzf kestrel-0.1.0-*.tar.gz` and put `kestrel` on your `PATH` |
 | Docker | `docker pull ghcr.io/mtilocca/kestrel-mqtt:0.1.0` (see [deployment.md](deployment.md#docker)) |
 | Rust toolchain (Linux, macOS) | `cargo install kestrel-mqtt` |
