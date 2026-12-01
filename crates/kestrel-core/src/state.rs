@@ -27,9 +27,10 @@ use tokio::time::Instant;
 
 use tokio::sync::oneshot;
 
+use crate::auth::{Action, Authorizer, Principal};
 use crate::outbox::{Budget, Charge, Outbox, delivery_overhead, outbox};
 use crate::retained::{MemoryRetainedStore, RetainOutcome, RetainedStore};
-use crate::router::RouterConfig;
+use crate::router::{ConnectError, RouterConfig};
 use crate::session::{MemorySessionStore, Pending, SessionStore, StoredSession};
 use crate::stats::RouterStats;
 use crate::types::{
@@ -57,6 +58,9 @@ struct Entry {
     /// For `$share/{group}/{filter}`: the full filter string, which names
     /// the shared subscription (group + filter). `None` for a normal one.
     share: Option<Arc<str>>,
+    /// The subscriber (its session's owner, ADR-059): every delivery
+    /// through this subscription is checked against its permissions.
+    owner: Principal,
 }
 
 /// The key of a subscription in the tree: the client, plus the full
@@ -223,7 +227,7 @@ struct DeferredConnect {
     client: ClientId,
     connection: ConnectionId,
     request: SessionRequest,
-    reply: oneshot::Sender<Connected>,
+    reply: oneshot::Sender<Result<Connected, ConnectError>>,
     deadline: Instant,
 }
 
@@ -234,12 +238,19 @@ struct TakenOver {
     /// The new connection resumed the session (Clean Start 0): the old
     /// connection's unacknowledged QoS 1/2 deliveries are handed to it.
     session_continues: bool,
+    /// The session's owner, for the old connection's Will (checked when
+    /// it is published).
+    owner: Principal,
 }
 
 /// The router's state. Owned by exactly one task (the actor).
 pub(crate) struct RouterState {
     config: RouterConfig,
     stats: Arc<RouterStats>,
+    /// The ACL (ADR-044, ADR-061): Wills, SUBSCRIBE and every delivery are
+    /// checked here. `dyn`: the router doesn't care which implementation
+    /// (`SharedAcl` in the broker, `AllowAll` in tests).
+    authorizer: Arc<dyn Authorizer>,
     budget: Arc<Budget>,
     session_budget: Arc<Budget>,
     sessions: Box<dyn SessionStore>,
@@ -255,7 +266,9 @@ pub(crate) struct RouterState {
     /// with the tree's nodes, capped by `RouterConfig::max_subscription_bytes`.
     subscription_bytes: usize,
     retained: Box<dyn RetainedStore>,
-    wills: Deadlines<Message>,
+    /// Delayed Wills, with the owner of the session they came from: a Will
+    /// is checked against it when it is *published* (ADR-044).
+    wills: Deadlines<(Message, Principal)>,
     expiries: Deadlines<()>,
     /// Online clients whose session queue isn't empty: retried every
     /// [`QUEUE_RETRY`].
@@ -291,12 +304,17 @@ impl core::fmt::Debug for RouterState {
 }
 
 impl RouterState {
-    pub(crate) fn new(config: RouterConfig, stats: Arc<RouterStats>) -> Self {
+    pub(crate) fn new(
+        config: RouterConfig,
+        stats: Arc<RouterStats>,
+        authorizer: Arc<dyn Authorizer>,
+    ) -> Self {
         let budget = Arc::clone(&stats.budget);
         let session_budget = Arc::clone(&stats.session_budget);
         Self {
             config,
             stats,
+            authorizer,
             budget,
             session_budget,
             sessions: Box::new(MemorySessionStore::new()),
@@ -330,6 +348,9 @@ impl RouterState {
     /// * Clean Start 1 discards a stored session; Clean Start 0 resumes it:
     ///   subscriptions are kept, the saved QoS 1/2 state is returned, and
     ///   queued messages go into the new outbox before this returns.
+    ///
+    /// Session ownership is checked before this, in
+    /// [`connect_or_defer`](Self::connect_or_defer).
     pub(crate) fn connect_session(
         &mut self,
         client_id: ClientId,
@@ -337,6 +358,13 @@ impl RouterState {
         request: SessionRequest,
         now: Instant,
     ) -> Connected {
+        // Destructuring moves the fields out of `request`: `principal` is
+        // stored below without another clone of the request.
+        let SessionRequest {
+            clean_start,
+            expiry_secs,
+            principal,
+        } = request;
         self.wills.cancel(&client_id);
         self.expiries.cancel(&client_id);
         self.backlog.remove(&client_id);
@@ -347,15 +375,16 @@ impl RouterState {
                 old.connection,
                 TakenOver {
                     client: Arc::clone(&client_id),
-                    session_continues: !request.clean_start,
+                    session_continues: !clean_start,
+                    owner: principal.clone(),
                 },
             );
         }
-        if request.clean_start {
+        if clean_start {
             self.discard_session(&client_id);
         }
 
-        let mut granted = request.expiry_secs.min(self.config.max_session_expiry_secs);
+        let mut granted = expiry_secs.min(self.config.max_session_expiry_secs);
         if granted > 0
             && !self.persistent.contains(&client_id)
             && self.persistent.len() >= self.config.max_persistent_sessions
@@ -364,16 +393,32 @@ impl RouterState {
             self.stats.count_persistent_refused();
         }
 
-        let (session_present, resumed) = if let Some(session) = self.sessions.get_mut(&client_id) {
-            session.expiry_secs = granted;
-            // The state goes back to a connection: its budget charges end.
-            session.state_charges.clear();
-            (true, core::mem::take(&mut session.state))
-        } else {
-            self.sessions
-                .insert(Arc::clone(&client_id), StoredSession::new(granted));
-            (false, ConnectionState::default())
-        };
+        let (session_present, mut resumed) =
+            if let Some(session) = self.sessions.get_mut(&client_id) {
+                session.expiry_secs = granted;
+                // The state goes back to a connection: its budget charges end.
+                session.state_charges.clear();
+                (true, core::mem::take(&mut session.state))
+            } else {
+                self.sessions.insert(
+                    Arc::clone(&client_id),
+                    StoredSession::new(granted, principal.clone()),
+                );
+                (false, ConnectionState::default())
+            };
+        // In-flight messages the connection will resend are deliveries too:
+        // re-check them, so rules changed while the client was away apply
+        // (ADR-044). A dropped one just frees its packet id; a PUBREL-stage
+        // one carries no message and stays.
+        resumed.outbound.retain(|inflight| match &inflight.stage {
+            InflightStage::AwaitPubAck(d) | InflightStage::AwaitPubRec(d) => may_receive(
+                self.authorizer.as_ref(),
+                &self.stats,
+                &principal,
+                &d.message,
+            ),
+            InflightStage::AwaitPubComp => true,
+        });
         if granted > 0 {
             self.persistent.insert(Arc::clone(&client_id));
         } else {
@@ -408,9 +453,21 @@ impl RouterState {
         client_id: ClientId,
         connection: ConnectionId,
         request: SessionRequest,
-        reply: oneshot::Sender<Connected>,
+        reply: oneshot::Sender<Result<Connected, ConnectError>>,
         now: Instant,
     ) {
+        // Session ownership (ADR-059): the client id's session, stored or
+        // live (an online client always has one), belongs to whoever created
+        // it. Another user can't resume, take over or wipe it, whatever
+        // Clean Start says. Checked first, before anything changes.
+        if self
+            .sessions
+            .get(&client_id)
+            .is_some_and(|session| !session.owner.same_user(&request.principal))
+        {
+            let _ = reply.send(Err(ConnectError::NotAuthorized));
+            return;
+        }
         // A connect still waiting for this client id: answer it now (without
         // the old state), then this one takes over from it like any other.
         let waiting: Vec<ConnectionId> = self
@@ -437,6 +494,7 @@ impl RouterState {
                 TakenOver {
                     client: Arc::clone(&client_id),
                     session_continues: true,
+                    owner: request.principal.clone(),
                 },
             );
             self.deferred.insert(
@@ -482,11 +540,13 @@ impl RouterState {
     fn answer(
         &mut self,
         connection: ConnectionId,
-        reply: oneshot::Sender<Connected>,
+        reply: oneshot::Sender<Result<Connected, ConnectError>>,
         connected: Connected,
         now: Instant,
     ) {
-        if let Err(connected) = reply.send(connected) {
+        // `send` hands the value back if the receiver is gone; we only ever
+        // send `Ok` here, so that's the case to handle.
+        if let Err(Ok(connected)) = reply.send(Ok(connected)) {
             let Connected {
                 mut outbox,
                 resumed: mut state,
@@ -622,8 +682,7 @@ impl RouterState {
                 if let Some(will) = will
                     && will.delay_secs == 0
                 {
-                    self.stats.count_will_published();
-                    self.publish(will.message);
+                    self.publish_will(will.message, Some(&taken.owner));
                 }
                 if self.deferred.contains_key(&connection) {
                     // The new connection is waiting for exactly this state.
@@ -638,6 +697,8 @@ impl RouterState {
         };
         self.online.remove(&client_id);
         self.backlog.remove(&client_id);
+        // Taken now: the session may be discarded below, the Will later.
+        let owner = self.sessions.get(&client_id).map(|s| s.owner.clone());
 
         // DISCONNECT may change the Session Expiry Interval (spec
         // 3.14.2.2.2); 0 ends the session now (audit finding C9). Raising it
@@ -672,12 +733,17 @@ impl RouterState {
                 // Too many pending wills: publish early rather than lose it.
                 self.stats.count_will_published_early();
             }
-            self.stats.count_will_published();
-            self.publish(will.message);
+            self.publish_will(will.message, owner.as_ref());
             return;
         }
         let deadline = now + Duration::from_secs(u64::from(delay));
-        self.wills.insert(client_id, deadline, will.message);
+        match owner {
+            Some(owner) => self
+                .wills
+                .insert(client_id, deadline, (will.message, owner)),
+            // No session, so no owner to check against: deny (fail closed).
+            None => self.stats.count_denied_will(),
+        }
     }
 
     /// `disconnect_session` without QoS state (tests).
@@ -708,20 +774,37 @@ impl RouterState {
     /// deliveries (a QoS 2 one may then arrive twice; the normal path in
     /// `complete_deferred` avoids that). A delivery at PUBCOMP stage is done.
     fn requeue_late(&mut self, client: &ClientId, state: ConnectionState, now: Instant) {
-        let unsent = state.unsent;
+        let Some(owner) = self.sessions.get(client).map(|s| s.owner.clone()) else {
+            return;
+        };
+        // Re-delivered, so re-checked like any delivery.
+        let allowed = |delivery: &Delivery| {
+            may_receive(
+                self.authorizer.as_ref(),
+                &self.stats,
+                &owner,
+                &delivery.message,
+            )
+        };
+        let unsent: Vec<Delivery> = state.unsent.into_iter().filter(|d| allowed(d)).collect();
+        let outbound: Vec<Delivery> = state
+            .outbound
+            .into_iter()
+            .filter_map(|inflight| match inflight.stage {
+                InflightStage::AwaitPubAck(delivery) | InflightStage::AwaitPubRec(delivery) => {
+                    Some(delivery)
+                }
+                InflightStage::AwaitPubComp => None,
+            })
+            .filter(|d| allowed(d))
+            .collect();
         for delivery in unsent {
             let charges = Charges::new(delivery.message.size(), &self.budget, &self.session_budget);
             self.deliver_to(client, delivery, &charges);
         }
-        for inflight in state.outbound {
-            match inflight.stage {
-                InflightStage::AwaitPubAck(delivery) | InflightStage::AwaitPubRec(delivery) => {
-                    let charges =
-                        Charges::new(delivery.message.size(), &self.budget, &self.session_budget);
-                    self.deliver_to(client, delivery, &charges);
-                }
-                InflightStage::AwaitPubComp => {}
-            }
+        for delivery in outbound {
+            let charges = Charges::new(delivery.message.size(), &self.budget, &self.session_budget);
+            self.deliver_to(client, delivery, &charges);
         }
         self.flush(client, now);
     }
@@ -744,9 +827,19 @@ impl RouterState {
         let Some(session) = self.sessions.get_mut(&client_id) else {
             return vec![SubscribeOutcome::QuotaExceeded; requests.len()];
         };
+        let owner = session.owner.clone();
 
         let mut outcomes = Vec::with_capacity(requests.len());
         for request in requests {
+            // The ACL first (ADR-044): rules are written for the filter
+            // without `$share/<group>/`, so check `filter()`, not `as_str()`.
+            if !self
+                .authorizer
+                .authorize(&owner, Action::Subscribe, request.filter.filter())
+            {
+                outcomes.push(SubscribeOutcome::NotAuthorized);
+                continue;
+            }
             let existed = session.filters.contains(&request.filter);
             let cost = subscription_cost(&request.filter);
             // Worst case for this subscription: every level is a new node.
@@ -783,6 +876,7 @@ impl RouterState {
                     options: request.options,
                     identifier: request.identifier,
                     share: share.clone(),
+                    owner: owner.clone(),
                 },
             );
             // Phase 4: the requested QoS is granted as asked (spec 3.9.3).
@@ -798,6 +892,7 @@ impl RouterState {
                 send_retained_messages(
                     self.retained.as_ref(),
                     &request,
+                    (self.authorizer.as_ref(), &owner),
                     &online.outbox,
                     &self.budget,
                     &self.stats,
@@ -876,6 +971,7 @@ impl RouterState {
             if let Some(share) = &entry.share {
                 groups.entry(Arc::clone(share)).or_default().push(Member {
                     client: Arc::clone(&entry.client),
+                    owner: entry.owner.clone(),
                     qos: entry.options.max_qos,
                     retain_as_published: entry.options.retain_as_published,
                     identifier: entry.identifier,
@@ -887,7 +983,7 @@ impl RouterState {
             }
             let target = targets
                 .entry(Arc::clone(&entry.client))
-                .or_insert_with(|| Target::new(entry.options.max_qos));
+                .or_insert_with(|| Target::new(entry.options.max_qos, entry.owner.clone()));
             target.qos = max_qos(target.qos, entry.options.max_qos);
             target.retain_as_published |= entry.options.retain_as_published;
             if let Some(id) = entry.identifier {
@@ -900,6 +996,15 @@ impl RouterState {
 
         let charges = Charges::new(message.size(), &self.budget, &self.session_budget);
         for (client_id, mut target) in targets {
+            // Every delivery is checked against the subscriber (ADR-044).
+            if !may_receive(
+                self.authorizer.as_ref(),
+                &self.stats,
+                &target.owner,
+                &message,
+            ) {
+                continue;
+            }
             target.identifiers.sort_unstable();
             let delivery = Delivery {
                 message: Arc::clone(&message),
@@ -927,7 +1032,18 @@ impl RouterState {
         message: &Arc<Message>,
         charges: &Charges,
     ) {
+        // Pick only among members allowed to receive it (ADR-044): a denied
+        // member must not "use up" the message for the group.
+        let before = members.len();
+        members.retain(|m| {
+            self.authorizer
+                .authorize(&m.owner, Action::Receive, message.topic.as_str())
+        });
         if members.is_empty() {
+            if before > 0 {
+                // Matched, but nobody in the group may have it.
+                self.stats.count_denied_delivery();
+            }
             return;
         }
         // Deterministic order (the tree's order depends on insertions).
@@ -1074,6 +1190,17 @@ impl RouterState {
                 self.stats.count_expired();
                 continue;
             }
+            // Queued under the old rules, checked under the current ones:
+            // a reload applies to stored messages too (ADR-044).
+            if !may_receive(
+                self.authorizer.as_ref(),
+                &self.stats,
+                &session.owner,
+                &front.delivery.message,
+            ) {
+                drop(session.pop());
+                continue;
+            }
             let size = front.message_size;
             let Some(charge) = Charge::try_new(&self.budget, size) else {
                 break;
@@ -1159,10 +1286,25 @@ impl RouterState {
 
     /// Publishes every will due at `now`.
     pub(crate) fn publish_due_wills(&mut self, now: Instant) {
-        for (_client, message) in self.wills.take_due(now) {
-            self.stats.count_will_published();
-            self.publish(message);
+        for (_client, (message, owner)) in self.wills.take_due(now) {
+            self.publish_will(message, Some(&owner));
         }
+    }
+
+    /// Publishes a Will if its session's owner may publish to its topic,
+    /// checked now, with the current rules (ADR-044). `None` (owner
+    /// unknown) is denied.
+    fn publish_will(&mut self, message: Message, owner: Option<&Principal>) {
+        let allowed = owner.is_some_and(|owner| {
+            self.authorizer
+                .authorize(owner, Action::Publish, message.topic.as_str())
+        });
+        if !allowed {
+            self.stats.count_denied_will();
+            return;
+        }
+        self.stats.count_will_published();
+        self.publish(message);
     }
 
     #[cfg(test)]
@@ -1177,11 +1319,14 @@ struct Target {
     qos: QoS,
     retain_as_published: bool,
     identifiers: Vec<u32>,
+    /// The subscriber, for the delivery check.
+    owner: Principal,
 }
 
 impl Target {
-    fn new(qos: QoS) -> Self {
+    fn new(qos: QoS, owner: Principal) -> Self {
         Self {
+            owner,
             qos,
             retain_as_published: false,
             identifiers: Vec::new(),
@@ -1193,9 +1338,26 @@ impl Target {
 #[derive(Debug)]
 struct Member {
     client: ClientId,
+    owner: Principal,
     qos: QoS,
     retain_as_published: bool,
     identifier: Option<u32>,
+}
+
+/// May `owner` receive `message`? Counts a refusal. A free function (not a
+/// method) so callers can use it while other fields of `RouterState` are
+/// borrowed.
+fn may_receive(
+    authorizer: &dyn Authorizer,
+    stats: &RouterStats,
+    owner: &Principal,
+    message: &Message,
+) -> bool {
+    let allowed = authorizer.authorize(owner, Action::Receive, message.topic.as_str());
+    if !allowed {
+        stats.count_denied_delivery();
+    }
+    allowed
 }
 
 /// Queues the retained messages matching a new subscription, with RETAIN set
@@ -1207,9 +1369,14 @@ struct Member {
 /// full): there's no point looking for more, and that bounds the work a
 /// SUBSCRIBE can cause in the router (ADR-030). `max_visits` caps it for
 /// filters that match nothing but still walk a lot of the tree.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one call site; the arguments are disjoint borrows of RouterState fields"
+)]
 fn send_retained_messages(
     retained: &dyn RetainedStore,
     request: &SubscriptionRequest,
+    (authorizer, owner): (&dyn Authorizer, &Principal),
     outbox: &Outbox,
     budget: &Arc<Budget>,
     stats: &RouterStats,
@@ -1220,6 +1387,11 @@ fn send_retained_messages(
         if expired(message, now) {
             stats.count_expired();
             return true; // skip it, keep looking
+        }
+        // Retained replay is a delivery too (ADR-044): a subscriber allowed
+        // `a/#` still doesn't get a retained `a/secret` it may not read.
+        if !may_receive(authorizer, stats, owner, message) {
+            return true;
         }
         let size = message.size();
         let Some(charge) = Charge::try_new(budget, size) else {
@@ -1242,6 +1414,10 @@ fn send_retained_messages(
     });
 }
 
+// Authorisation tests (ADR-044 paths), in src/state/authz_tests.rs.
+#[cfg(test)]
+mod authz_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1258,6 +1434,7 @@ mod tests {
         RouterState::new(
             config,
             Arc::new(RouterStats::new(config.outbox_budget_bytes)),
+            Arc::new(crate::AllowAll),
         )
     }
 
@@ -1306,6 +1483,7 @@ mod tests {
         SessionRequest {
             clean_start: false,
             expiry_secs,
+            principal: crate::Principal::default(),
         }
     }
 
@@ -1832,6 +2010,7 @@ mod tests {
         let request = SessionRequest {
             clean_start: true,
             expiry_secs: 3600,
+            principal: crate::Principal::default(),
         };
         let mut connected =
             s.connect_session("dev".into(), ConnectionId::new(), request, Instant::now());
@@ -2149,7 +2328,7 @@ mod tests {
             session_expiry: None,
         };
         s.disconnect_session(old, None, saved, t0);
-        let mut connected = rx.try_recv().expect("answered");
+        let mut connected = rx.try_recv().expect("answered").expect("allowed");
         assert!(connected.session_present);
         assert!(s.is_current(new));
         assert_eq!(connected.resumed.outbound.len(), 1);
@@ -2179,6 +2358,7 @@ mod tests {
         assert!(
             rx.try_recv()
                 .expect("answered after the wait")
+                .expect("allowed")
                 .session_present
         );
         assert_eq!(s.next_deadline(), None);

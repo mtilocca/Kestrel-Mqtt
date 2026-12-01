@@ -1,76 +1,85 @@
-//! The Kestrel broker: listens for TCP connections and runs one task per client.
+//! The Kestrel broker: listens for TLS (and optionally plain TCP)
+//! connections and runs one task per client.
 //!
 //! ```text
-//!   spawn_router ──► one router task (kestrel-core), shared by all connections
+//!   spawn_router_with_authorizer ──► one router task (kestrel-core), shared by all connections
 //!
-//!   TcpListener::accept ──► at max_connections, or the peer's IP at
-//!          ▲                max_connections_per_ip? ──yes──► drop the socket
-//!          │                       │ no
-//!          │                       ▼
-//!          │        tokio::spawn(handle_connection(stream, router))   one task per client
-//!          └──────────── loop ◄────┘                                  (≈ `go handleConn(c)`)
+//!   one accept loop per listener (TLS, optional plain):
+//!   accept ──► connection rate, max_connections, per-IP limit ──over──► drop the socket
+//!     ▲             │ ok
+//!     │             ▼
+//!     │   tokio::spawn( TLS handshake (inside connect_timeout and a handshake slot)
+//!     │                 ──► handle_connection_with_peer(stream, peer, …) )   one task per client
+//!     └──── loop ◄──┘
 //!
 //!   shutdown token cancelled ──► stop accepting ──► every client: DISCONNECT 0x8B
 //!                           ──► wait up to shutdown_grace for the tasks ──► return
 //! ```
 //!
 //! The configuration file and the `kestrel` command live in `kestrel-cli`;
-//! this crate takes a ready [`BrokerConfig`]. Not yet: TLS (Phase 6).
+//! this crate takes a ready [`BrokerConfig`] and listeners.
+
+pub mod authn;
+pub mod limits;
+pub mod password;
+pub mod tls;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
-use kestrel_core::{RouterConfig, spawn_router};
-use kestrel_mqtt::{ConnectionConfig, HandshakeLimit, ReadBudget, handle_connection};
-use tokio::net::TcpListener;
+use kestrel_core::{RouterConfig, RouterHandle, spawn_router_with_authorizer};
+use kestrel_mqtt::{
+    ConnectionConfig, HandshakeLimit, PeerInfo, ReadBudget, handle_connection_with_peer,
+};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, info, info_span, warn};
 
-/// Default port. Not the standard 1883 during development, so the broker
-/// doesn't clash with a Mosquitto already running there (ADR-016).
-pub const DEFAULT_PORT: u16 = 1884;
+pub use limits::ConnectionRate;
+use limits::{IpSlots, RateLimiter};
+use tls::TlsServer;
+
+/// Default port: MQTT over TLS (IANA), on 127.0.0.1 (ADR-058).
+pub const DEFAULT_PORT: u16 = 8883;
 
 /// Broker-wide settings.
 #[derive(Debug, Clone)]
 pub struct BrokerConfig {
-    /// Address to listen on.
+    /// Address of the main (TLS) listener.
     pub bind: SocketAddr,
     /// Most simultaneous client connections (docs/01 §6). Beyond that, new
     /// TCP connections are closed right after accept.
     pub max_connections: usize,
-    /// Most simultaneous connections from one IP address. Without it, one
-    /// host can take every slot (Phase 4 audit). 32 leaves room for a
-    /// gateway's local services and NAT'd device groups; set it to
-    /// `max_connections` to effectively turn it off.
+    /// Most simultaneous connections from one address (IPv6: one /64).
+    /// Without it, one host can take every slot (Phase 4 audit).
     pub max_connections_per_ip: usize,
+    /// Most new connections per address per period (`None` = no limit).
+    /// Checked at accept, before the TLS handshake (ADR-066).
+    pub max_connection_rate_per_ip: Option<ConnectionRate>,
     /// On shutdown, how long to wait for connections to say goodbye
     /// (DISCONNECT 0x8B, hand state back to the router) before returning
     /// anyway (ADR-052).
     pub shutdown_grace: Duration,
     /// Bytes all connections together may hold in partially received *large*
-    /// packets (bigger than `connection.small_packet_limit`). With the
-    /// defaults the paper worst case is ~65 MB for 1,000 clients (47 MB
-    /// measured with every attack combined), close to the 64 MB target of
-    /// docs/01 §6; see ADR-020 for the breakdown and how to lower it.
+    /// packets (ADR-020).
     pub large_packet_budget: usize,
     /// Bytes all connections together may hold in large deliveries being
-    /// written to slow clients (ADR-029). Separate from `large_packet_budget`
-    /// so slow subscribers never get publishers refused.
+    /// written to slow clients (ADR-029).
     pub large_write_budget: usize,
     /// Bytes of messages all connections together may hold in their outbound
-    /// QoS 1/2 windows, waiting for acknowledgement (ADR-041). A delivery
-    /// that doesn't fit waits in its outbox / session queue.
+    /// QoS 1/2 windows (ADR-041).
     pub inflight_budget: usize,
-    /// Most connections between "complete CONNECT received" and "CONNACK
-    /// sent" at once (ADR-038). Cheap today; in Phase 6 that step includes
-    /// the Argon2id password check (~19 MB each), so this bounds a login
-    /// burst. A client that can't get a slot within the connect timeout gets
-    /// CONNACK 0x89 Server busy.
+    /// Most connections in a handshake at once: the TLS handshake, then
+    /// "complete CONNECT received" until "CONNACK sent", which includes the
+    /// Argon2id password check (ADR-038, ADR-063). A client that can't get a
+    /// slot within the connect timeout is closed (TLS) or gets CONNACK 0x89.
     pub max_handshaking: usize,
-    /// Per-connection limits and timeouts.
+    /// Per-connection limits and timeouts, plus the authenticator and the
+    /// authorizer (the router gets the same authorizer `Arc`).
     pub connection: ConnectionConfig,
     /// Router limits: outbox sizes, subscriptions per client, retained
     /// messages (docs/10-phase-3-plan.md §5).
@@ -80,11 +89,12 @@ pub struct BrokerConfig {
 impl Default for BrokerConfig {
     fn default() -> Self {
         Self {
-            // Localhost only: a fresh build never exposes an unauthenticated
-            // broker to the network (secure by default, docs/04-security.md).
+            // Localhost only: a fresh build never exposes the broker to the
+            // network (secure by default, docs/04-security.md).
             bind: SocketAddr::from(([127, 0, 0, 1], DEFAULT_PORT)),
             max_connections: 1000,
             max_connections_per_ip: 32,
+            max_connection_rate_per_ip: None,
             shutdown_grace: Duration::from_secs(5),
             large_packet_budget: 32 * 1024 * 1024,
             // ADR-054: sized so the defaults add up to ~183 MiB.
@@ -97,7 +107,33 @@ impl Default for BrokerConfig {
     }
 }
 
-/// Accepts connections on `listener` forever (no shutdown).
+/// A bound listener and whether it speaks TLS.
+#[derive(Debug)]
+pub struct Listener {
+    /// The bound socket.
+    pub tcp: TcpListener,
+    /// `Some` = TLS with this (reloadable) configuration; `None` = plain TCP.
+    pub tls: Option<Arc<TlsServer>>,
+}
+
+impl Listener {
+    /// A plain-TCP listener (tests; `[listener.plain]`).
+    #[must_use]
+    pub fn plain(tcp: TcpListener) -> Self {
+        Self { tcp, tls: None }
+    }
+
+    /// A TLS listener.
+    #[must_use]
+    pub fn tls(tcp: TcpListener, tls: Arc<TlsServer>) -> Self {
+        Self {
+            tcp,
+            tls: Some(tls),
+        }
+    }
+}
+
+/// Accepts plain-TCP connections on `listener` forever (no shutdown).
 ///
 /// Takes an already-bound listener (rather than an address) so callers and
 /// tests can bind port 0, ask the OS which port it picked, then serve.
@@ -106,24 +142,42 @@ pub async fn serve(listener: TcpListener, config: BrokerConfig) {
     serve_until(listener, config, CancellationToken::new()).await;
 }
 
-/// Accepts connections on `listener` until `shutdown` is cancelled, then
+/// Plain TCP on one listener until `shutdown`; see [`serve_listeners`].
+pub async fn serve_until(
+    listener: TcpListener,
+    config: BrokerConfig,
+    shutdown: CancellationToken,
+) -> bool {
+    serve_listeners(vec![Listener::plain(listener)], config, shutdown).await
+}
+
+/// What every accept loop and connection task shares.
+#[derive(Debug)]
+struct Shared {
+    connection: Arc<ConnectionConfig>,
+    slots: Arc<Semaphore>,
+    per_ip: Arc<IpSlots>,
+    rate: Option<RateLimiter>,
+    budget: ReadBudget,
+    router: RouterHandle,
+    max_connections: usize,
+}
+
+/// Accepts connections on every listener until `shutdown` is cancelled, then
 /// shuts down gracefully (ADR-052) and returns:
 ///
-/// 1. stop accepting (the listener is dropped, the port is free again);
+/// 1. stop accepting (the listeners are dropped, the ports are free again);
 /// 2. every connected client gets DISCONNECT `0x8B` Server shutting down,
 ///    and clients still connecting are closed (the same token reaches every
 ///    connection through `ConnectionConfig::shutdown`);
 /// 3. wait up to `config.shutdown_grace` for the connection tasks to finish.
 ///
 /// Returns `true` if every connection finished within the grace period.
-pub async fn serve_until(
-    listener: TcpListener,
+pub async fn serve_listeners(
+    listeners: Vec<Listener>,
     config: BrokerConfig,
     shutdown: CancellationToken,
 ) -> bool {
-    // `Arc`: every connection task gets its own cheap handle to the same
-    // config. A plain `&config` couldn't be moved into a spawned task,
-    // because the task may outlive this function (`'static` requirement).
     let mut connection = config.connection;
     // One pool for all connections' large outgoing deliveries (ADR-029),
     // unless the caller already set one.
@@ -143,88 +197,39 @@ pub async fn serve_until(
     connection
         .shutdown
         .get_or_insert_with(|| shutdown.child_token());
-    let connection_config = Arc::new(connection);
-    // A semaphore with N permits = "at most N at once". Each connection task
-    // holds one permit; dropping it (when the task ends) frees the slot.
-    let slots = Arc::new(Semaphore::new(config.max_connections));
-    let per_ip = Arc::new(IpSlots::new(config.max_connections_per_ip));
-    // One pool for all connections (ADR-020).
-    let budget = ReadBudget::new(config.large_packet_budget);
-    // The router task owns all routing state; every connection gets a cheap
-    // clone of the handle. It runs as long as any handle exists, i.e. as long
-    // as this loop does. (If it ever stops, connections get DISCONNECT 0x8B.)
-    let (router, _router_task) = spawn_router(config.router);
-    let mut accept_errors = AcceptBackoff::default();
-    let mut ip_refusals = RefusalLog::default();
+    // The router task owns all routing state. It gets the *same* authorizer
+    // `Arc` as the connections (ADR-059): one ACL, checked on publish by the
+    // connection and on subscribe / Wills / every delivery by the router.
+    let (router, _router_task) =
+        spawn_router_with_authorizer(config.router, Arc::clone(&connection.authorizer));
+    // `Arc`: every task gets its own cheap handle to the same state.
+    let shared = Arc::new(Shared {
+        connection: Arc::new(connection),
+        slots: Arc::new(Semaphore::new(config.max_connections)),
+        per_ip: Arc::new(IpSlots::new(config.max_connections_per_ip)),
+        rate: config.max_connection_rate_per_ip.map(RateLimiter::new),
+        budget: ReadBudget::new(config.large_packet_budget),
+        router,
+        max_connections: config.max_connections,
+    });
 
-    loop {
-        // `select!` between the next connection and the shutdown signal.
-        // `accept()` is cancel-safe: dropping it loses no connection.
-        let accepted = tokio::select! {
-            accepted = listener.accept() => accepted,
-            () = shutdown.cancelled() => break,
-        };
-        let (stream, peer) = match accepted {
-            Ok(accepted) => {
-                accept_errors.reset();
-                accepted
-            }
-            Err(err) => {
-                // E.g. "too many open files" (EMFILE). Returning would kill the
-                // whole broker; instead back off and keep serving.
-                accept_errors.wait(&err).await;
-                continue;
-            }
-        };
+    // Deliveries and Wills the router dropped because of the ACL, once a
+    // minute when there were any (F4; the router counts, we report).
+    tokio::spawn(log_acl_drops(shared.router.clone(), shutdown.clone()));
 
-        // `try_acquire_owned`: take a permit now or fail; never wait.
-        let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
-            warn!(%peer, limit = config.max_connections, "connection limit reached, closing");
-            drop(stream);
-            continue;
-        };
-
-        let Some(ip_slot) = per_ip.try_acquire(peer.ip()) else {
-            // One host retrying in a loop must not flood the log: one WARN
-            // per IP per minute, the rest at debug.
-            if ip_refusals.should_warn(peer.ip(), tokio::time::Instant::now()) {
-                warn!(%peer, limit = config.max_connections_per_ip, "per-IP connection limit reached, closing (repeats for this IP in the next minute are logged at debug)");
-            } else {
-                debug!(%peer, limit = config.max_connections_per_ip, "per-IP connection limit reached, closing");
-            }
-            drop(stream);
-            continue;
-        };
-
-        // MQTT packets are small; don't let Nagle's algorithm delay them.
-        if let Err(err) = stream.set_nodelay(true) {
-            debug!(%peer, %err, "could not set TCP_NODELAY");
+    // One accept loop per listener, as its own task; all share `shared`.
+    let loops: Vec<_> = listeners
+        .into_iter()
+        .map(|listener| tokio::spawn(accept_loop(listener, Arc::clone(&shared), shutdown.clone())))
+        .collect();
+    for task in loops {
+        // A panicked accept loop is a bug; the others still stop normally.
+        if let Err(err) = task.await {
+            warn!(%err, "accept loop ended abnormally");
         }
-
-        // A tracing "span" is context attached to every log line emitted
-        // inside it. `client_id` is filled in once CONNECT arrives.
-        let span = info_span!("conn", %peer, client_id = tracing::field::Empty);
-        let connection_config = Arc::clone(&connection_config);
-        let budget = budget.clone();
-        let router = router.clone();
-
-        // `tokio::spawn` ≈ `go func() {...}()`: the task runs concurrently
-        // and this loop goes straight back to accepting. `async move` moves
-        // `stream`, `permit`, the config and the router handle into the task,
-        // which then owns them (that's what `'static` asks for).
-        tokio::spawn(
-            async move {
-                let closed = handle_connection(stream, connection_config, budget, router).await;
-                info!(?closed, "connection closed");
-                drop(ip_slot);
-                drop(permit); // free the slot (would happen anyway; explicit for clarity)
-            }
-            .instrument(span),
-        );
     }
 
-    // Shutting down. Dropping the listener frees the port at once.
-    drop(listener);
+    let slots = &shared.slots;
     let open = config.max_connections - slots.available_permits();
     info!(open, grace = ?config.shutdown_grace, "shutting down: closing client connections");
     // Every task holds one connection permit until it ends, so getting *all*
@@ -245,19 +250,208 @@ pub async fn serve_until(
     done
 }
 
-/// When each IP last got a "per-IP limit" WARN, so it gets at most one a
-/// minute. Bounded: at most `MAX` addresses remembered; old entries are
-/// pruned first, and when it's still full, refusals just go to debug.
+/// How often the ACL-drop counters are reported.
+const ACL_DROPS_EVERY: Duration = Duration::from_secs(60);
+
+/// Logs, at INFO and at most once per [`ACL_DROPS_EVERY`], how many
+/// deliveries and Wills the router dropped because the ACL denied them
+/// (`RouterStats`). Nothing is logged in a quiet minute. Stops at shutdown,
+/// so it doesn't keep the router alive.
+async fn log_acl_drops(router: RouterHandle, shutdown: CancellationToken) {
+    let mut ticks = tokio::time::interval(ACL_DROPS_EVERY);
+    ticks.tick().await; // the first tick is immediate
+    let mut last = (0, 0);
+    loop {
+        tokio::select! {
+            _ = ticks.tick() => {}
+            () = shutdown.cancelled() => return,
+        }
+        let stats = router.stats();
+        let now = (stats.denied_deliveries(), stats.denied_wills());
+        if now != last {
+            info!(
+                denied_deliveries = now.0.saturating_sub(last.0),
+                denied_wills = now.1.saturating_sub(last.1),
+                total_deliveries = now.0,
+                total_wills = now.1,
+                "messages dropped by the ACL in the last minute"
+            );
+            last = now;
+        }
+    }
+}
+
+/// Accepts on one listener until shutdown; spawns a task per connection.
+async fn accept_loop(listener: Listener, shared: Arc<Shared>, shutdown: CancellationToken) {
+    let mut accept_errors = AcceptBackoff::default();
+    let mut refusals = RefusalLog::default();
+    loop {
+        // `select!` between the next connection and the shutdown signal.
+        // `accept()` is cancel-safe: dropping it loses no connection.
+        let accepted = tokio::select! {
+            accepted = listener.tcp.accept() => accepted,
+            () = shutdown.cancelled() => break,
+        };
+        let (stream, peer) = match accepted {
+            Ok(accepted) => {
+                accept_errors.reset();
+                accepted
+            }
+            Err(err) => {
+                // E.g. "too many open files" (EMFILE). Returning would kill the
+                // whole broker; instead back off and keep serving.
+                accept_errors.wait(&err).await;
+                continue;
+            }
+        };
+        let now = Instant::now();
+        // The CONNECT (and the TLS handshake before it) must be done by then.
+        let deadline = now + shared.connection.connect_timeout;
+
+        // Cheapest checks first, all before any TLS work (ADR-066).
+        if let Some(rate) = &shared.rate
+            && !rate.allow(peer.ip(), now)
+        {
+            refusals.log(peer, now, "connection rate limit reached");
+            continue;
+        }
+        // `try_acquire_owned`: take a permit now or fail; never wait.
+        let Ok(permit) = Arc::clone(&shared.slots).try_acquire_owned() else {
+            warn!(%peer, limit = shared.max_connections, "connection limit reached, closing");
+            continue;
+        };
+        let Some(ip_slot) = shared.per_ip.try_acquire(peer.ip()) else {
+            refusals.log(peer, now, "per-IP connection limit reached");
+            continue;
+        };
+        // MQTT packets are small; don't let Nagle's algorithm delay them.
+        if let Err(err) = stream.set_nodelay(true) {
+            debug!(%peer, %err, "could not set TCP_NODELAY");
+        }
+
+        // A tracing "span" is context attached to every log line emitted
+        // inside it. `client_id` is filled in once CONNECT arrives.
+        let span = info_span!("conn", %peer, client_id = tracing::field::Empty);
+        let shared = Arc::clone(&shared);
+        let tls = listener.tls.clone();
+        // `tokio::spawn` ≈ `go func() {...}()`: the task runs concurrently
+        // and this loop goes straight back to accepting. `async move` moves
+        // `stream`, the permits and the handles into the task.
+        tokio::spawn(
+            async move {
+                serve_connection(stream, peer, deadline, tls, &shared).await;
+                drop(ip_slot);
+                drop(permit); // free the slot (would happen anyway; explicit for clarity)
+            }
+            .instrument(span),
+        );
+    }
+    // Dropping the listener (with `listener`, here) frees the port at once.
+}
+
+/// One connection: TLS handshake if this is a TLS listener, then MQTT.
+async fn serve_connection(
+    stream: TcpStream,
+    addr: SocketAddr,
+    deadline: Instant,
+    tls: Option<Arc<TlsServer>>,
+    shared: &Shared,
+) {
+    let config = Arc::clone(&shared.connection);
+    let budget = shared.budget.clone();
+    let router = shared.router.clone();
+    let mut peer = PeerInfo {
+        addr: Some(addr),
+        certificate_identity: None,
+        connect_deadline: Some(deadline),
+    };
+    let closed = match tls {
+        None => handle_connection_with_peer(stream, peer, config, budget, router).await,
+        Some(tls) => {
+            let Some((stream, identity)) = tls_handshake(stream, &tls, deadline, shared).await
+            else {
+                return;
+            };
+            peer.certificate_identity = identity;
+            // The same `handle_connection_with_peer`, now with
+            // `S = TlsStream<TcpStream>`: generic code, one implementation.
+            handle_connection_with_peer(stream, peer, config, budget, router).await
+        }
+    };
+    info!(?closed, "connection closed");
+}
+
+/// The TLS handshake, inside the connection's CONNECT deadline and holding
+/// a handshake slot (ADR-063): a flood of slow handshakes can't exhaust CPU
+/// or hold sockets past `connect_timeout`. Returns the stream and the
+/// identity from a verified client certificate, if any.
+async fn tls_handshake(
+    stream: TcpStream,
+    tls: &TlsServer,
+    deadline: Instant,
+    shared: &Shared,
+) -> Option<(tokio_rustls::server::TlsStream<TcpStream>, Option<Arc<str>>)> {
+    let wait = deadline.saturating_duration_since(Instant::now());
+    let _slot = match &shared.connection.handshakes {
+        Some(limit) => {
+            let Some(slot) = limit.acquire_within(wait).await else {
+                debug!("no handshake slot in time; closing before TLS");
+                return None;
+            };
+            Some(slot)
+        }
+        None => None,
+    };
+    // Each handshake uses the configuration current *now* (reload, ADR-063).
+    let state = tls.current();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(&state.config));
+    let stream = match tokio::time::timeout_at(deadline, acceptor.accept(stream)).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(err)) => {
+            // Wrong CA, revoked or expired client certificate, a scanner…:
+            // debug, not warn (anyone can cause these).
+            debug!(%err, "TLS handshake failed");
+            return None;
+        }
+        Err(_elapsed) => {
+            debug!("TLS handshake not finished within connect_timeout");
+            return None;
+        }
+    };
+    // `get_ref()` = (the TCP stream, the rustls connection state).
+    let identity = match stream
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|c| c.first())
+    {
+        None => None,
+        Some(cert) => {
+            let Some(identity) = tls::certificate_identity(cert, state.identity) else {
+                // Verified, but no usable name in the configured field.
+                warn!(field = ?state.identity, "client certificate has no usable identity; closing");
+                return None;
+            };
+            Some(identity)
+        }
+    };
+    Some((stream, identity))
+}
+
+/// When each address last got a refusal WARN, so it gets at most one a
+/// minute (the rest go to debug). Bounded: at most `MAX` addresses
+/// remembered; old entries are pruned first, and when it's still full,
+/// refusals just go to debug.
 #[derive(Debug, Default)]
 struct RefusalLog {
-    last: HashMap<IpAddr, tokio::time::Instant>,
+    last: HashMap<IpAddr, Instant>,
 }
 
 impl RefusalLog {
     const EVERY: Duration = Duration::from_secs(60);
     const MAX: usize = 1024;
 
-    fn should_warn(&mut self, ip: IpAddr, now: tokio::time::Instant) -> bool {
+    fn should_warn(&mut self, ip: IpAddr, now: Instant) -> bool {
         if let Some(at) = self.last.get(&ip)
             && now.duration_since(*at) < Self::EVERY
         {
@@ -273,64 +467,12 @@ impl RefusalLog {
         self.last.insert(ip, now);
         true
     }
-}
 
-/// Connection counts per IP address, for `max_connections_per_ip`.
-///
-/// A plain `Mutex<HashMap>`: it's touched twice per connection (accept and
-/// close), never on the message path, so contention doesn't matter. The map
-/// only holds addresses with at least one open connection, so its size is
-/// bounded by `max_connections`.
-#[derive(Debug)]
-struct IpSlots {
-    max: usize,
-    counts: Mutex<HashMap<IpAddr, usize>>,
-}
-
-/// One connection's claim on its IP's count; gives it back when dropped.
-#[derive(Debug)]
-struct IpSlot {
-    slots: Arc<IpSlots>,
-    ip: IpAddr,
-}
-
-impl IpSlots {
-    fn new(max: usize) -> Self {
-        Self {
-            max,
-            counts: Mutex::new(HashMap::new()),
-        }
-    }
-
-    /// `lock()` fails only if another thread panicked while holding the
-    /// lock ("poisoned"). The counts stay consistent either way, so we take
-    /// the data back instead of propagating the panic.
-    fn counts(&self) -> std::sync::MutexGuard<'_, HashMap<IpAddr, usize>> {
-        self.counts.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<IpSlot> {
-        let mut counts = self.counts();
-        let count = counts.entry(ip).or_insert(0);
-        if *count >= self.max {
-            return None;
-        }
-        *count += 1;
-        Some(IpSlot {
-            slots: Arc::clone(self),
-            ip,
-        })
-    }
-}
-
-impl Drop for IpSlot {
-    fn drop(&mut self) {
-        let mut counts = self.slots.counts();
-        if let Some(count) = counts.get_mut(&self.ip) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                counts.remove(&self.ip);
-            }
+    fn log(&mut self, peer: SocketAddr, now: Instant, what: &'static str) {
+        if self.should_warn(limits::ip_key(peer.ip()), now) {
+            warn!(%peer, "{what}, closing (repeats for this address in the next minute are logged at debug)");
+        } else {
+            debug!(%peer, "{what}, closing");
         }
     }
 }
@@ -343,7 +485,7 @@ impl Drop for IpSlot {
 struct AcceptBackoff {
     delay: Duration,
     suppressed: u64,
-    last_warning: Option<tokio::time::Instant>,
+    last_warning: Option<Instant>,
 }
 
 impl Default for AcceptBackoff {
@@ -367,7 +509,7 @@ impl AcceptBackoff {
             .is_none_or(|at| at.elapsed() >= Self::WARN_EVERY);
         if due {
             warn!(%err, suppressed = self.suppressed, retry_in = ?self.delay, "accept failed");
-            self.last_warning = Some(tokio::time::Instant::now());
+            self.last_warning = Some(Instant::now());
             self.suppressed = 0;
         } else {
             self.suppressed += 1;
@@ -388,7 +530,7 @@ mod tests {
     #[test]
     fn per_ip_refusals_warn_once_a_minute_per_ip() {
         let mut log = RefusalLog::default();
-        let t0 = tokio::time::Instant::now();
+        let t0 = Instant::now();
         let a: IpAddr = [10, 0, 0, 1].into();
         let b: IpAddr = [10, 0, 0, 2].into();
         assert!(log.should_warn(a, t0));
@@ -406,36 +548,6 @@ mod tests {
         // Once old entries expire, they make room.
         assert!(log.should_warn(a, t0 + Duration::from_secs(61)));
         assert_eq!(log.last.len(), 1);
-    }
-
-    #[test]
-    fn ip_slots_count_and_release() {
-        let slots = Arc::new(IpSlots::new(2));
-        let a: IpAddr = [10, 0, 0, 1].into();
-        let b: IpAddr = [10, 0, 0, 2].into();
-        let first = slots.try_acquire(a).unwrap();
-        let _second = slots.try_acquire(a).unwrap();
-        assert!(
-            slots.try_acquire(a).is_none(),
-            "third from the same IP refused"
-        );
-        assert!(slots.try_acquire(b).is_some(), "other IPs unaffected");
-        drop(first);
-        assert!(
-            slots.try_acquire(a).is_some(),
-            "a closed connection frees its slot"
-        );
-    }
-
-    #[test]
-    fn ip_slots_map_shrinks_back() {
-        let slots = Arc::new(IpSlots::new(1));
-        let ip: IpAddr = [192, 168, 1, 9].into();
-        drop(slots.try_acquire(ip).unwrap());
-        assert!(
-            slots.counts().is_empty(),
-            "no entry left for an IP with no connections"
-        );
     }
 
     #[tokio::test(start_paused = true)]

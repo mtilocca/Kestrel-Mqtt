@@ -39,6 +39,8 @@
 //! `RetainHandling`, `SubscriptionOptions`). Phase 10 (multi-protocol) will
 //! replace them with protocol-neutral types.
 
+pub mod acl;
+pub mod auth;
 pub mod outbox;
 pub mod retained;
 pub mod router;
@@ -47,9 +49,14 @@ mod state;
 pub mod stats;
 pub mod types;
 
+pub use acl::{Acl, AclError, AclRules, Permission, Role, Rule, SharedAcl, UserRoles};
+pub use auth::{Action, AllowAll, AuthMethod, Authorizer, Principal};
 pub use outbox::{Full, OutboxLimits, OutboxReceiver};
 pub use retained::{MemoryRetainedStore, RetainOutcome, RetainedStore};
-pub use router::{RouterClosed, RouterConfig, RouterHandle, spawn_router};
+pub use router::{
+    ConnectError, RouterClosed, RouterConfig, RouterHandle, spawn_router,
+    spawn_router_with_authorizer,
+};
 pub use session::{MemorySessionStore, SessionStore, StoredSession};
 pub use stats::RouterStats;
 pub use types::{

@@ -23,6 +23,8 @@ tokio = { workspace = true, features = ["io-util", "time", "macros", "sync"] }
 tokio-util = { workspace = true, features = ["codec"] }
 futures-util = { workspace = true, features = ["sink", "std"] }
 tracing = { workspace = true, features = ["std", "attributes"] }
+# Phase 6: the password handed to the authenticator is a secret (ADR-064).
+secrecy = { workspace = true }
 
 [dev-dependencies]
 # `test-util` gives tests a pausable clock (`start_paused = true`).

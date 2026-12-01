@@ -3,8 +3,12 @@
 use core::num::{NonZeroU16, NonZeroU32};
 use core::time::Duration;
 
+use std::sync::Arc;
+
+use kestrel_core::{AllowAll, Authorizer};
 use tokio_util::sync::CancellationToken;
 
+use crate::auth::{Authenticator, NoAuthentication};
 use crate::budget::{HandshakeLimit, ReadBudget};
 
 // Compile-time constants: `NonZeroU32::new` returns an Option, and in a
@@ -148,6 +152,15 @@ pub struct ConnectionConfig {
     /// the cancellation, and `cancelled().await` waits for it. `None` (tests)
     /// = never shut down.
     pub shutdown: Option<CancellationToken>,
+    /// The ACL (ADR-044, ADR-059): the connection checks PUBLISH with it
+    /// before answering PUBACK/PUBREC (`0x87` Not authorized). Must be the
+    /// same `Arc` the router got (`spawn_router_with_authorizer`).
+    pub authorizer: Arc<dyn Authorizer>,
+    /// Who a connecting client is (ADR-064): checks the password or the
+    /// certificate identity after CONNECT. The default,
+    /// [`NoAuthentication`], lets everyone in anonymously (tests);
+    /// `kestrel broker` always sets a real one.
+    pub authenticator: Arc<dyn Authenticator>,
 }
 
 impl Default for ConnectionConfig {
@@ -177,6 +190,8 @@ impl Default for ConnectionConfig {
             inflight_stall_timeout: Duration::from_secs(60),
             handshakes: None,
             shutdown: None,
+            authorizer: Arc::new(AllowAll),
+            authenticator: Arc::new(NoAuthentication),
         }
     }
 }

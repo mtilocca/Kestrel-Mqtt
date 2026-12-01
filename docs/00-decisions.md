@@ -50,7 +50,11 @@ mark as *Superseded* instead.
 - **Consequences:** Cargo features allow stripping `bench` from production
   images to save flash.
 
-### ADR-007 — Solo, open source, dual licensed Apache-2.0 OR MIT
+### ADR-007 — Solo, open source, licensed Apache-2.0
+- **Changed 2026-11-30:** originally dual Apache-2.0 OR MIT; now
+  **Apache-2.0 only** (decided by the user). Apache-2.0 includes an explicit
+  patent grant, which matters for a broker shipped inside commercial
+  devices. Dependencies may still be MIT, BSD, ISC… (`deny.toml`).
 - **Consequences:** Public repo, `SECURITY.md`, `cargo-deny` license policy,
   conventional commits. Note: under the EU CRA, free open-source software that
   is **not monetised** is generally out of scope — but we design for CRA
@@ -1139,6 +1143,516 @@ mark as *Superseded* instead.
     Size is dropped with `PublishFailed { reason_code: Some(PacketTooLarge) }`;
     the client stays connected and sends the remaining held messages.
 
+### ADR-056 — TLS crypto provider: `ring` (answers Q3)
+- **Context:** rustls needs a crypto provider. `aws-lc-rs` is its default
+  and FIPS 140-3 capable, but cross-compiling it for armv7/aarch64 musl
+  needs cmake (and Go/NASM on some targets) on top of a C cross-compiler, and it is larger. `ring` still needs the C cross-compiler (`cc`), nothing else. No deployment needs FIPS.
+- **Decision:** `ring`, everywhere (broker, `kestrel` tools, client
+  adapter, `rcgen`). Every rustls-family crate is declared with
+  `default-features = false` so aws-lc-rs never enters the tree. TLS 1.3
+  and 1.2 only, rustls' default (strong) cipher suites, ALPN `mqtt`.
+- **Consequences:** simple cross builds; no FIPS mode. Switching later is a
+  feature flag on the same crates, if a customer needs FIPS.
+- **Also:** MSRV raised from 1.85 to **1.88** (partly answers Q16): the fix
+  for RUSTSEC-2026-0009 (`time` ≥ 0.3.47, pulled in by `x509-parser` and
+  `rcgen`) needs it. Policy: raise the MSRV only when a dependency or a
+  security fix requires it, and say so in the changelog.
+
+### ADR-057 — Certificate revocation: CRL files (answers Q4)
+- **Context:** gateways often can't reach an OCSP responder; short-lived
+  certificates alone leave a stolen certificate valid until it expires.
+- **Decision:** `tls.crl_files`: PEM/DER CRLs given to rustls'
+  `WebPkiClientVerifier`, checked for every client certificate, reloaded on
+  SIGHUP with the certificates. An unreadable or expired CRL at startup is a
+  configuration error; at reload the old CRL stays and an ERROR is logged.
+  OCSP stays out of scope (post-1.0).
+
+### ADR-058 — Secure by default: TLS + authentication even with no config; first-run development credentials
+- **Context:** docs/04 §1 requires no plain TCP and no anonymous access by
+  default. A broker that refuses to start without certificates breaks the
+  three-command quick start. Decided with the user (2026-11-30): require
+  TLS + authentication always, and generate development credentials on the
+  first run.
+- **Decision:**
+  - Default listener: **TLS on 127.0.0.1:8883**. Plain TCP only with an
+    explicit `[listener.plain]` section and `allow_insecure_plain = true`
+    (WARN at startup). Anonymous access only with `auth.allow_insecure_anonymous
+    = true` (WARN at startup).
+  - If no `tls.cert_file` / `tls.key_file` are configured, Kestrel uses
+    **development credentials** in its state directory (`state_dir`,
+    default `$KESTREL_STATE_DIR`, then systemd's `$STATE_DIRECTORY`, then
+    `/var/lib/kestrel` if it exists, else `$XDG_STATE_HOME/kestrel` or
+    `~/.local/state/kestrel`; if the broker can't write there it stops
+    with a clear error, no silent fallback), creating them
+    on the first run: a dev CA (`dev-ca.pem`), a server certificate for
+    `localhost`, `127.0.0.1`, `::1` signed by it (1 year), a password file
+    with user **`admin`** (role `admin`) and a random 24-character password
+    stored in `admin-password` (mode 0600, never logged). The startup log
+    says where they are, with a WARN that they are for development.
+    Existing files are reused, never overwritten.
+  - With development credentials the listener stays on loopback unless the
+    operator also sets `allow_insecure_dev_credentials = true`.
+  - `kestrel pub` / `sub` / `health`, connecting to `localhost`, use the
+    dev CA and the admin credentials automatically if they can read them
+    (`--cafile`, `-u`, `-P` override), so the quick start stays three
+    commands.
+  - Key files must not be group/world readable (refused at startup, docs/04
+    §2). The state directory is created 0700; dev files are created with
+    their final mode at open (`create_new`, no symlink following, never
+    chmod afterwards): keys and `admin-password` 0600, certificates 0644.
+    The dev CA is name-constrained to `localhost`/loopback addresses, so
+    its key can't sign certificates for real hosts. The tools refuse an
+    `admin-password` file that is group/world readable or owned by another
+    user.
+- **Consequences:** a fresh install is never plain-text or anonymous; the
+  quick start works; production configs set real certificates and a real
+  password file. The Docker image keeps its state in a `/var/lib/kestrel`
+  volume.
+
+### ADR-059 — Phase 6 contract: principal, authorizer, refusals
+- **Context:** ADR-044 designed "one check, every path". Phase 6 splits
+  authentication (Writer B: connection and broker) from authorisation
+  (Writer A: router), so they need a shared contract.
+- **Decision (`kestrel-core::auth`):**
+  - `Principal { username: Option<Arc<str>>, method: AuthMethod, client_id }`,
+    cheap to clone; `same_user` compares username + method (not client id).
+  - `Authorizer::authorize(&Principal, Action, &str) -> bool` with
+    `Action::{Publish, Subscribe, Receive}`; deny by default; `AllowAll`
+    (everything except `$`-topics) for tests and the library default.
+  - One `Arc<dyn Authorizer>` is shared: the connection checks PUBLISH
+    before PUBACK/PUBREC (`0x87`, QoS 0 dropped silently) via
+    `ConnectionConfig::authorizer`; the router gets the same `Arc` through
+    `spawn_router_with_authorizer` and checks Wills (when published),
+    SUBSCRIBE (`SubscribeOutcome::NotAuthorized` → SUBACK `0x87`) and
+    every delivery (dropped silently, counted).
+  - `SessionRequest::principal` carries the identity to the router (the
+    struct is no longer `Copy`). **Session ownership:** any CONNECT for a
+    client id whose live connection *or* stored session belongs to another
+    principal (`!same_user`) is refused with `ConnectError::NotAuthorized`
+    → CONNACK `0x87`, **whatever Clean Start says**: another user can
+    neither resume, take over, nor wipe (Clean Start 1) a session. All
+    anonymous principals count as one user; acceptable only because
+    anonymous access needs `allow_insecure_anonymous`.
+  - The principal is recorded on `StoredSession` (owner) and on
+    subscriptions, **not on `Message`** (review of step 0): PUBLISH is
+    checked in the connection, a Will against its session's owner, and a
+    delivery against the subscriber. This keeps `Message` literals in
+    Writer B's crate unchanged (amends ADR-044's "recorded on `Message`").
+  - **No username is special.** The ACL engine never grants anything
+    because a username is `admin`; only `UserRoles` entries give roles.
+    With development credentials (ADR-058), Writer B adds
+    `UserRoles { username: "admin", roles: ["admin"] }` to the rules;
+    otherwise the operator's `[acl]` decides. `Acl::compile` refuses the
+    `admin` role in `anonymous_roles`.
+  - **Substitutions are safe:** a rule with `%u` / `%c` doesn't match when
+    the substituted value is empty, contains `/`, `+` or `#`, or starts
+    with `$` (so `devices/%c/#` with client id `a` can't cover `a/b`).
+    With passwords the client chooses its client id, so `%c` isolates
+    devices only with `require_identity_matches_client_id` or one user
+    per device; examples use `%u`.
+  - Pattern `+` and `#` never match a first level starting with `$`
+    (spec 4.7.2), in rules as in subscriptions.
+  - A reload (SIGHUP) swaps the ACL inside the authorizer (`arc-swap`), so
+    both checks change at once and stored messages are re-checked at
+    delivery.
+  - The library defaults (`AllowAll` in `spawn_router` and
+    `ConnectionConfig::default()`) are fail-open for tests; `kestrel broker`
+    must always wire a `SharedAcl`, logs which authorizer it uses at
+    startup, and a test through the real binary proves an unlisted user is
+    denied.
+
+### ADR-060 — ACL semantics: filter ⊆ pattern, deny wins, overlapping denies enforced per message
+- **Context:** ADR-044/059 fix *where* the check runs; the engine must also
+  fix *what* a rule means for a topic name versus a subscription filter,
+  and stay cheap enough to run on every delivery.
+- **Decision:** `Acl::compile` turns each pattern into levels (literal,
+  `+`, `#`, or a template with `%u`/`%c`, also inside a level such as
+  `dev-%u`) and validates once: empty pattern, `#` not last, `+`/`#` mixed
+  with text, `%` not followed by `u`/`c`, a `$share/…` pattern, a redefined
+  or anonymous `admin` role, a duplicate role or user, or an unknown role
+  are all `AclError`s. Checks never allocate.
+  - `Publish` / `Receive`: the topic name matches the pattern (`a/#`
+    matches `a`).
+  - `Subscribe`: the whole filter must lie inside one allowed read pattern
+    (pattern `a/+/c` allows `a/b/c` and `a/+/c`, not `a/#` or `a/b/+`).
+    When unsure, the answer is "not covered" (filter `#` vs pattern `+/#`).
+    Shared subscriptions are checked without `$share/<group>/`. The engine
+    strips that prefix itself too, in case a caller forgets.
+  - **Deny wins**, over every allow and over the built-in `admin` role.
+    A deny that covers the whole filter refuses the SUBSCRIBE. A deny that
+    only *overlaps* it (`allow read sensors/#`, `deny sensors/private/#`,
+    subscribe `sensors/#`) does not; it is enforced per message at
+    `Receive`, which the router checks on every delivery. Clients can use
+    broad filters and still never see denied topics.
+  - `+`/`#` never match a first level starting with `$`; only `admin` or a
+    literal `$SYS/…` rule reaches `$`-topics. A `%u`/`%c` value that is
+    empty, contains `/`, `+`, `#` or starts with `$` makes the rule not
+    match (anonymous `%u` never matches).
+  - `SharedAcl` holds the compiled ACL in an `ArcSwap`: lock-free reads, a
+    reload replaces it whole.
+- **Consequences:** proven by a firewall-style table test and two property
+  tests: an allowed filter only ever delivers topics allowed at `Receive`,
+  and `devices/%u/#` can't escape the user's level. Checks are a linear scan
+  of the principal's rules; fine for tens of rules per user, revisit (a
+  per-role tree) if configs grow to thousands.
+
+### ADR-061 — Router enforcement: owner on sessions and subscriptions, silent drops, ownership before anything
+- **Context:** ADR-044/059 require the check on Wills, SUBSCRIBE and every
+  delivery, and session ownership whatever Clean Start says.
+- **Decision:** `RouterState` holds the `Arc<dyn Authorizer>` from
+  `spawn_router_with_authorizer`. The principal is stored as the
+  `StoredSession` owner and copied onto each subscription entry (and
+  shared-group member). `connect_or_defer` refuses a client id whose
+  session (stored, or live: an online client always has one) belongs to
+  another user (`!same_user`) **before changing anything**: no takeover,
+  no Clean Start wipe, no deferred-takeover side effects. Then:
+  - **SUBSCRIBE** → `NotAuthorized` per refused filter; the filter isn't
+    stored.
+  - **Deliveries**, checked with `Receive` against the subscriber: live
+    fan-out (once per client, not per matching filter); retained replay on
+    subscribe (skipped, the scan continues); shared groups (the round-robin
+    pick is made among allowed members only, so a denied member can't
+    swallow a message); session-queue flush (checked at flush time, so a
+    reload applies to messages queued before it); resumed in-flight
+    PUBLISHes handed back on reconnect (a denied one is dropped and its
+    packet id freed; PUBREL-stage entries carry no message and stay); and
+    the late-takeover requeue path. Refusals are dropped silently and
+    counted in `RouterStats::denied_deliveries`. A subscriber can't tell a
+    denied message from one never published.
+  - **Wills** are checked with `Publish` against the session owner when
+    they are *published* (immediately or after the delay), with the rules
+    current at that moment. A delayed Will is stored with its owner, so the
+    check still works after the session is gone. Refused (or owner
+    unknown): dropped, `RouterStats::denied_wills`.
+- **Consequences:** one test per path plus ownership and reload tests
+  (`state/authz_tests.rs`). The connection-side PUBLISH check (Writer B)
+  stays the only check for client PUBLISH. The router doesn't re-check the
+  publisher, because `Message` carries no principal (ADR-059).
+
+### ADR-062 — Client TLS, CLI security defaults and development-credential discovery
+- **Context:** Phase 6 makes the tools TLS-first (docs/06-cli.md) while
+  the quick start must keep working with no flags (ADR-058). The `no_std`
+  client core must stay free of TLS.
+- **Decision:**
+  - The tokio adapter gets `Transport::{Tcp, Tls { config, server_name }}`
+    and `AsyncClient::connect_with`; the driver is generic over the
+    stream (`TcpStream` or `TlsStream<TcpStream>`). `tls_config(ca_pem,
+    identity)` builds a rustls/ring config: TLS 1.3 + 1.2, ALPN `mqtt`,
+    the given CAs only (no system roots), and an optional client
+    certificate + key for mTLS (a mismatched key is refused). The server
+    name is the host (SNI and certificate check; an IP is checked against
+    IP SANs). The TCP connect and the handshake both count against
+    `connect_timeout_ms`. New error `ClientError::Tls`. The core and
+    `make nostd` are unchanged.
+  - `kestrel pub` / `sub` / `health`: TLS to port **8883** by default;
+    `--no-tls` (default port 1883) for a broker's `[listener.plain]`;
+    `--cafile`, `--cert`/`--key`, `-u`, `-P`/`--password-file` (first
+    line) or `KESTREL_PASSWORD`. `-P` is documented as visible in `ps`.
+    `--insecure` (skip server verification, connection still encrypted)
+    exists **only on `health`**. TLS without any CA is a usage error
+    (exit 2) with a hint; common failures get hints (untrusted CA, wrong
+    name, bad credentials).
+  - **Discovery (ADR-058)**, only for loopback hosts (`localhost`,
+    127.0.0.0/8, `::1`), per item: no `--cafile` → `<state_dir>/dev-ca.pem`;
+    no `-u`/`-P`/`--password-file`/`KESTREL_PASSWORD` → user `admin` with
+    `<state_dir>/admin-password`. The state directory comes from
+    `dev_credentials::default_state_dir`. An `admin-password` file that is
+    group/world readable or owned by another uid is refused with a clear
+    error (exit 2); one we can't open is simply not used. The checks run on
+    the opened file (no swap between check and read). The process uid comes
+    from the owner of a file it creates, so no `unsafe` and no new
+    dependency. `--debug` prints which files were used.
+  - `kestrel health` treats any authentication answer as alive: CONNACK
+    Success, `0x86` and `0x87` mean the broker parsed CONNECT and decided.
+    So a Docker health check needs no credentials. Other refusals, TLS
+    failures and timeouts are unhealthy.
+- **Consequences:** the quick start (`kestrel sub` / `kestrel pub` with no
+  flags on the broker's host) works over TLS with authentication. Remote
+  use needs `--cafile` (and credentials). Plain TCP is an explicit opt-in
+  on both sides.
+- **Addendum (Phase 6 review, finding F2, Major):** the first version sent
+  the development admin password to any loopback server, also with
+  `--insecure` (no verification) or an operator `--cafile`. The Docker
+  HEALTHCHECK sent it every 10 s unverified: a local process squatting the
+  port during a broker restart could collect it. Each probe also cost the
+  broker an Argon2 hash and a failed-login record, and against a non-dev
+  broker it triggered the login backoff. Now:
+  - `kestrel health` **never sends credentials** and has no credential
+    flags (`TlsArgs`); any CONNACK, `0x86`/`0x87` included, still means
+    alive.
+  - `pub` / `sub` attach the development `admin` credentials only when the
+    server is verified against the **development CA itself**: no
+    `--cafile`, or one byte-identical to `<state_dir>/dev-ca.pem`. Not with
+    a different CA, and not with `--no-tls`. Otherwise they connect
+    anonymously unless `-u`/`-P`/`--password-file`/`KESTREL_PASSWORD` are
+    given. The quick start (no flags, dev broker) is unchanged.
+
+### ADR-063 — TLS listener, mTLS and certificate identities
+- **Context:** docs/14 tasks 1–2 and exit criteria S2, S3, S6. ADR-056
+  chose rustls with `ring`; ADR-057 chose CRL files.
+- **Decision:**
+  - **Listeners.** The main listener (`listener.bind`, default
+    `127.0.0.1:8883`) always speaks TLS. A `[listener.plain]` exists only with
+    `allow_insecure_plain = true` in that section (config error otherwise),
+    and every start logs a WARN for it. Both run the same accept loop and the
+    same `handle_connection_with_peer`, which is generic over the stream
+    (`TcpStream` or `TlsStream<TcpStream>`).
+  - **TLS.** `tokio-rustls` with `ring`, TLS 1.3 + 1.2 (`tls.min_version =
+    "1.3"` drops 1.2), rustls' default AEAD suites, ALPN `mqtt`. A client
+    that offers ALPN without `mqtt` is refused; one that offers none is
+    accepted (mosquitto doesn't send ALPN). Certificates and keys are PEM. A
+    key file that group or others can access (mode & 0o077) is refused
+    ("chmod 600"). An expired or not-yet-valid server certificate is a
+    configuration error.
+  - **Reload.** The listener holds an `ArcSwap<TlsState>`. Each handshake
+    takes the state current at accept time. A reload builds a complete new
+    `rustls::ServerConfig` (certificate, key, client CA, CRLs) and stores it
+    atomically, or changes nothing. This deviates from the plan's
+    `ResolvesServerCert`: the client CA and the CRLs live in the verifier,
+    which is part of the `ServerConfig`, so the whole config is swapped.
+  - **Handshake bounds (S6).** The deadline for CONNECT is set at TCP
+    accept, so the TLS handshake counts inside `connect_timeout`. The
+    handshake also holds one of the `max_handshaking` slots, which is
+    released before MQTT starts; the CONNECT-to-CONNACK slot is taken again
+    as before. The connection rate, `max_connections` and the per-IP limit
+    are all checked before any TLS work.
+  - **mTLS.** `tls.client_auth` is `off`, `optional` (clients without a
+    certificate use a password) or `required`. Verification uses rustls'
+    `WebPkiClientVerifier` with `client_ca_file` and `crl_files`, with
+    `enforce_revocation_expiration`: a CRL that expires while the broker runs
+    refuses clients (fail closed). At startup an unreadable or expired CRL
+    is a configuration error (ADR-057).
+  - **Identity.** `tls.identity` is `cn`, `san_dns` (the first DNS SAN) or
+    `san_uri` (the first URI SAN), read with `x509-parser`. A verified
+    certificate whose configured field is missing or unusable (empty, over
+    256 characters, control characters) has its connection closed. A
+    certificate identity wins over a CONNECT user name and password. With
+    `require_identity_matches_client_id`, a different client id gets CONNACK
+    `0x85`.
+- **Consequences:** a TLS 1.3 client learns that its certificate was refused
+  only on its first read (the alert follows the handshake). Tests therefore
+  check for "no CONNACK" rather than a handshake error. `scripts/testssl.sh`
+  scans the listener by hand (S2).
+
+### ADR-064 — The authentication seam; PUBLISH and Will checks; Reason Strings
+- **Context:** the connection task (kestrel-mqtt) must authenticate, but
+  password files and Argon2 belong to the broker. ADR-059 asks for the
+  PUBLISH check before PUBACK. docs/14 §7 adds the Will check and the
+  Reason String.
+- **Decision:**
+  - `kestrel_mqtt::Authenticator` is a trait object returning a boxed future
+    (`AuthFuture`), the counterpart of `Authorizer`.
+    - It receives an `AuthRequest`: user name; password as a
+      `secrecy::SecretSlice` (redacted `Debug`, wiped on drop); client id,
+      possibly assigned; and `PeerInfo` (address, certificate identity,
+      CONNECT deadline).
+    - It answers `Allow(Principal)` or `Refuse(reason)`.
+    - It runs after the CONNECT's own checks, while holding the handshake
+      slot, bounded by `connect_timeout` (`0x89` if exceeded). The principal
+      goes into `SessionRequest::principal`.
+    - The library default `NoAuthentication` (anonymous, or the certificate
+      identity) is for tests only. `kestrel broker` always installs the
+      broker's authenticator.
+  - **Will at CONNECT.** A Will whose topic the principal may not publish
+    gets CONNACK `0x87`. The router still checks it when it is published.
+  - **PUBLISH.** Checked in `Session::publish` after topic-alias resolution,
+    so an alias can't hide a topic.
+    - QoS 1 gets PUBACK `0x87`.
+    - QoS 2 gets PUBREC `0x87`, and the packet id is not kept waiting for
+      PUBREL (the exchange ends).
+    - QoS 0 is dropped silently.
+  - **Reason String.** Server DISCONNECTs carry a short Reason String
+    ("server shutting down", "session taken over by another connection"…).
+    If that packet is larger than the client's Maximum Packet Size, the bare
+    form is sent instead. Paho Python 2.1 reports the text where it ignores
+    the code.
+
+### ADR-065 — Passwords: Argon2id file, bounded hashing, `kestrel admin passwd`
+- **Context:** S4. A password check must be slow for an attacker and
+  harmless for the broker.
+- **Decision:**
+  - **File format.** `auth.password_file`, one `user:$argon2id$…` PHC line
+    per user; `#` comments and blank lines allowed.
+    - Only Argon2id is accepted, with parameters at most m = 64 MiB, t = 10,
+      p = 4.
+    - User names: 1–256 characters, no `:` `/` `+` `#`, no whitespace or
+      control characters, no leading `$`.
+    - Errors name the line.
+  - **Verification.** Runs on tokio's blocking pool (`spawn_blocking`),
+    behind a semaphore of `auth.max_concurrent_hashes`.
+    - An unknown user is checked against a dummy hash of a random password
+      with the default parameters, so it costs the same time. A test checks
+      the timings are of the same order.
+    - The hash comparison inside `password-hash` is constant-time.
+    - A password without a user name is refused with `0x86`.
+    - Anonymous clients get in only with `auth.allow_insecure_anonymous`
+      (WARN at startup); otherwise they get `0x87`.
+  - **Default `max_concurrent_hashes = 1`, not the plan's 2.** Each check
+    holds ~19 MiB. The memory summary adds `max_concurrent_hashes × 19 MiB`:
+    ~202 MiB with the defaults. `memory.memory_target` rises from 192 to
+    **208 MiB** and systemd `MemoryMax` from 200M to 220M. One check takes
+    tens of milliseconds, which is plenty for a gateway's login rate.
+  - **`kestrel admin passwd add|delete|list`.**
+    - Parameters m = 19 MiB, t = 2, p = 1 (OWASP) unless flags change them.
+    - The password is prompted twice without echo (via `stty`; no extra
+      crate, no `unsafe`), or read from `--password-stdin`.
+    - The file is `--file`, else `auth.password_file`, else the development
+      one.
+    - Changes are written to a new 0600 file and renamed over the old one,
+      then applied with SIGHUP.
+
+### ADR-066 — Connection rate, failed-login backoff, IPv6 /64, upper bounds
+- **Context:** S6, and Phase 5 review minors 6 and 8.
+- **Decision:**
+  - **Address key.** All per-address limits key IPv4 as is (also when
+    IPv4-mapped) and IPv6 by its **/64**, so one host can't spread over its
+    2^64 addresses.
+  - **Connection rate.** `limits.max_connection_rate_per_ip` (default
+    `"20/10s"`) counts new connections in fixed windows. It is checked at
+    accept, before TLS; past it the socket is closed.
+  - **Failed-login backoff.** After a failed login, both the address and the
+    attempted user name are blocked: 1 s (`auth.failure_backoff`), doubling
+    per failure up to `auth.failure_backoff_max` (60 s).
+    - While blocked, a login gets CONNACK `0x9F` without its password being
+      checked, so a guess earns no answer and costs no Argon2 time.
+    - Unknown user names are tracked like known ones, so the backoff doesn't
+      reveal which names exist.
+    - A success clears the entries; ten maxima of quiet forget them.
+  - **Bounded maps.** Every map holds at most 16,384 live entries. When full
+    of live entries, a new key is not tracked (the global limits still
+    apply).
+  - **Upper bounds.** `sessions.max_session_expiry` ≤ 365 days (no
+    "never expires") and `wills.max_delay` ≤ 30 days.
+- **Consequences:** behind Docker port publishing or a NAT, every client can
+  share one address. Raise the per-IP limits there (documented in the
+  Dockerfile).
+
+### ADR-067 — Development credentials, SIGHUP reload, packaging
+- **Context:** ADR-058's decisions need a concrete implementation, and S7
+  asks for hot reload.
+- **Decision:**
+  - **Dev credentials.** Created by `dev_credentials::ensure` exactly as
+    ADR-058 says.
+    - Mode-0700 directory. Files created with `create_new` and their final
+      mode; existing files reused. A half pair is an error that names both
+      files.
+    - Dev CA: 10 years, name-constrained to `localhost`, 127.0.0.0/8 and
+      `::1`. Server certificate: 1 year.
+    - Admin password: 24 alphanumeric characters from `getrandom`.
+  - **Admin role.** The `admin` role is added for user `admin` only when the
+    generated password file is the one in use.
+  - **Checks.** `check-config` validates the TLS files, password file and
+    ACL without creating anything. "Nobody can log in" (no password users,
+    no client certificates, no anonymous) is a configuration error.
+  - **Reload (SIGHUP).** The config file is read again with the same flags.
+    1. Everything that can fail runs first: config, dev files, password
+       file, `Acl::compile`, then the TLS build, which swaps only if it
+       succeeds.
+    2. Then the infallible swaps: password file (`ArcSwap`), then
+       `SharedAcl::reload`.
+
+    Any error leaves the previous configuration in use and logs an ERROR.
+    Listeners, limits, budgets and the `[auth]` policy flags need a restart.
+  - **systemd.** `StateDirectory=kestrel` (0700) and
+    `ExecReload=kill -HUP`; the rest of the hardening is unchanged.
+  - **Docker.**
+    - `/var/lib/kestrel` is a volume, prepared 0700 for UID 10001.
+    - The image ships `/etc/kestrel/kestrel.toml` binding `0.0.0.0:8883`
+      with `allow_insecure_dev_credentials = true`, because port publishing
+      needs a non-loopback bind. The dev CA only certifies localhost; mount
+      a real config for production.
+    - `HEALTHCHECK` runs `kestrel health --insecure` (liveness: any CONNACK
+      counts).
+  - **CI.** A `msrv` job runs `cargo +1.88 check`. The `package` smoke test
+    checks TLS on 8883 and that the image's HEALTHCHECK reaches `healthy`.
+
+### ADR-068 — Phase 6 review fixes: login throttling, logging, systemd secrets
+- **Context:** the Phase 6 review found:
+  - F1: one failed login blocked every user from that address, and the
+    right password too.
+  - Per-user lockout: any address could lock out a user.
+  - M1: parallel guesses raced past the backoff.
+  - F3: backoff refusals were logged at debug as 0x9F.
+  - F4: refused PUBLISH and SUBSCRIBE were not logged.
+  - F5: the connection rate had no env override.
+  - M2: client-controlled log fields could contain newlines.
+  - M3: the shipped systemd unit (DynamicUser) couldn't read a root-owned
+    production key or password file.
+  - Minors: the hash permit was freed on auth timeout while the hash still
+    ran, and a fresh `connect_timeout` was used for each pre-CONNACK step.
+- **Decision (amends ADR-064..067):**
+  - **Login throttling** (`limits::LoginLimiter`). Failures are counted per
+    (address /64, username), per username and per address. Each key starts
+    blocking only at its threshold:
+
+    | Key | Blocks from |
+    | --- | --- |
+    | (address, user) | the 3rd failure |
+    | user, from any address | the 5th failure |
+    | address, any user | the 10th failure within a minute |
+
+    - The block then doubles from `auth.failure_backoff` up to
+      `failure_backoff_max`.
+    - A typo corrected at once works; other users from the address are
+      untouched.
+    - A key is forgotten a minute after its last failure, once any block is
+      over.
+  - **Race-free.** Each attempt is counted as a failure *before* the hash and
+    marked in flight. A second attempt for the same (address, user) during a
+    check is refused at once. Parallel attempts see the earlier counts, so 15
+    simultaneous guesses cost one Argon2 run from one address, or at most 5
+    across addresses. A success gives the counted failure back (fully for
+    the pair and the user, one count for the address). A connection dropped
+    mid-check still counts. Maps stay capped at 16,384 live entries.
+  - **On the wire:** a throttled login gets **0x86**, the same as a wrong
+    password. ADR-066's 0x9F is replaced, so a guess learns nothing about the
+    throttle.
+  - **In the log:** "login refused: backoff…" with what is blocked and the
+    remaining time, at INFO, at most once per username per 10 s (the rest at
+    debug). Failed logins are rate-limited the same way.
+  - **Denial logging (F4).**
+    - A PUBLISH or SUBSCRIBE refused by the ACL is logged at INFO with
+      principal and topic (escaped, truncated, never the payload), at most
+      once per connection per 10 s. The rest go to debug, with a count of
+      the suppressed ones.
+    - Deliveries and Wills the router dropped (`RouterStats`) are reported
+      at INFO once a minute when non-zero.
+    - kestrel-core is unchanged except `Debug for Principal`.
+  - **Connection rate (F5):** default **50/10s** (20 was too tight for
+    services restarting together or clients behind one NAT); env override
+    `KESTREL_MAX_CONNECTION_RATE_PER_IP`.
+  - **Log injection (M2).** Every client-controlled field is logged as
+    `?for_log(…)`: Debug escapes newlines and control characters, cut to 64
+    characters. This covers client id (span field), user name, certificate
+    identity, topics and decode errors. `Debug for Principal` (kestrel-core)
+    escapes and truncates its user name and client id the same way.
+  - **Argon2 memory.**
+    - The permit now moves into the `spawn_blocking` closure, so a timed-out
+      login keeps its slot until its hash really ends.
+    - Measured on macOS: RSS is 21 MB right after start (the dummy hash),
+      flat after 1 and after 11 logins. The allocator keeps one 19 MiB
+      buffer per concurrent hash. That is bounded by
+      `max_concurrent_hashes × 19 MiB`, which the memory summary already
+      counts; no buffer pool was added. On Linux, allocations this large are
+      unmapped when freed.
+    - `max_concurrent_hashes` stays **1**: with 2, the defaults reach ~221 MiB,
+      over `memory_target` (208 MiB) and `MemoryMax=220M`.
+  - **systemd secrets (M3).**
+    - The unit runs as a static user `kestrel` (`dist/kestrel.sysusers`)
+      instead of `DynamicUser`, so production secrets can be `root:kestrel
+      0640`.
+    - The key-permission check accepts 0600, or 0640 **only when root owns
+      the file** (only root can change it, only the group reads it); the
+      group must contain the broker's user alone. Everything else is refused.
+    - `kestrel admin passwd` gives the new file the old file's owner, group
+      and mode (`fchown` / `fchmod` before the rename), and fails rather than
+      silently changing them.
+    - Rejected: `LoadCredential=`. Credentials are copied only at service
+      start, so SIGHUP couldn't reload certificates or passwords.
+  - **Deadline (minor).** The handshake-slot wait and the authentication use
+    the accept-time CONNECT deadline, so TLS, CONNECT, slot and Argon2
+    together fit in `connect_timeout`.
+
 ---
 
 ## Open questions (to answer when we reach the phase)
@@ -1149,8 +1663,8 @@ These are **deliberately not assumed**. I'll ask you about each when we get ther
 |----|----------|-----------|-------|
 | Q1 | **musl or glibc** target builds? | Phase 8 | musl = fully static, simpler deploy; glibc = slightly faster allocator, matches Yocto images. Can do both. |
 | Q2 | **Admin API transport**: MQTT control topics (`$CONTROL/...`, Mosquitto dynsec style) vs. Unix domain socket vs. local HTTP? | Phase 7 | Recommendation: MQTT control topics — reuses auth/TLS/ACL, zero extra deps. |
-| Q3 | rustls **crypto provider**: `aws-lc-rs` (default, FIPS-capable, needs cmake + C toolchain to cross-compile) vs. `ring` (easier cross-compile)? | Phase 6 | Do you need FIPS 140-3 anywhere? |
-| Q4 | **Certificate revocation**: CRL files, OCSP, or short-lived certs only? | Phase 6 | Embedded fleets often have no OCSP reachability; CRL file reload is the pragmatic default. |
+| ~~Q3~~ | ~~rustls crypto provider~~ | — | **Closed:** `ring` (ADR-056). |
+| ~~Q4~~ | ~~Certificate revocation~~ | — | **Closed:** CRL files, reloaded on SIGHUP (ADR-057). |
 | Q5 | Do you need **MQTT over WebSockets** (browser dashboards)? | Phase 7+ | Adds `tokio-tungstenite`. |
 | Q6 | **Persistence backend**: `redb`, `fjall`, or a custom append-only log? Flash type (eMMC, SD, raw NAND/UBIFS)? | Phase 9 | Drives write-amplification strategy. |
 | Q7 | **DDS library**: `hdds`, `rustdds` or `dust_dds`? Does it support dynamic types in Rust, armv7, our `cargo deny` policy? Interop with ROS 2? | Phase 10.1 spike (can run earlier) | Scope decided in ADR-027 (MQTT ↔ DDS bridge); candidate `hdds`. See [08](08-future-protocols.md) §3. |
@@ -1160,5 +1674,5 @@ These are **deliberately not assumed**. I'll ask you about each when we get ther
 | ~~Q11~~ | ~~Logging target on device~~ | — | **Closed:** stderr only, text or JSON (ADR-051). |
 | Q12 | **Project name**: is "Kestrel" free on crates.io, Docker Hub, trademarks? (Repository URL decided: `github.com/mtilocca/kestrel-mqtt`.) | before Phase 6 | Check before the first release. |
 | Q15 | **Registries**: GitHub Container Registry only, or also Docker Hub? APT repository self-hosted or a service? | Phase 6 / 1.0 | GHCR first; APT repo at 1.0 (docs/12 §8). |
-| Q16 | **Minimum supported Rust version** for building from source and for the SDK crates | Phase 6 | Latest stable − 2. |
+| Q16 | **Minimum supported Rust version** for building from source and for the SDK crates | 0.1.0 | Now 1.88, raised only when a dependency or security fix needs it (ADR-056). Confirm the policy before 0.1.0. |
 | Q17 | **First SDK boards**: which ESP32 variant (S3? RISC-V C3?) and which STM32 family? | Phase 5 (core) / after 0.1.0 (examples) | The boards you actually ship. |

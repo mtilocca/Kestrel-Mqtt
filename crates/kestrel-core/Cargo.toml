@@ -16,6 +16,9 @@ kestrel-codec.workspace = true
 kestrel-topic.workspace = true
 bytes = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["sync", "rt", "time", "macros"] }
+# Phase 6 (Writer A): the ACL is swapped atomically on SIGHUP (ADR-059).
+arc-swap = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["sync", "rt", "time", "macros", "test-util"] }
+proptest.workspace = true

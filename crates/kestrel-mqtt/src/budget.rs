@@ -101,10 +101,7 @@ impl HandshakeLimit {
     }
 
     /// Takes a slot, waiting at most `wait`.
-    pub(crate) async fn acquire_within(
-        &self,
-        wait: std::time::Duration,
-    ) -> Option<OwnedSemaphorePermit> {
+    pub async fn acquire_within(&self, wait: std::time::Duration) -> Option<OwnedSemaphorePermit> {
         let acquire = Arc::clone(&self.semaphore).acquire_owned();
         tokio::time::timeout(wait, acquire).await.ok()?.ok()
     }

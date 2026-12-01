@@ -31,6 +31,10 @@ tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "time", 
 tokio-util = { workspace = true }
 tracing = { workspace = true, features = ["std"] }
 tracing-subscriber = { workspace = true, features = ["fmt", "ansi", "std", "json"] }
+# Phase 6: first-run development certificate, `kestrel admin passwd`.
+rcgen = { workspace = true }
+argon2 = { workspace = true }
+secrecy = { workspace = true }
 # --- end Writer B ---
 # --- Writer A (pub/sub): the client library with its tokio adapter and
 # anyhow for errors in the binary (`bytes` and `tokio` are shared above).
@@ -38,7 +42,14 @@ kestrel-client = { workspace = true, features = ["tokio"] }
 anyhow = { workspace = true, features = ["std"] }
 # --- end Writer A ---
 
+# --- Writer B (Phase 6): dev credentials, admin passwd ---
+getrandom = { workspace = true, features = ["std"] }
+time = { workspace = true }
+zeroize = { workspace = true }
+# --- end Writer B ---
+
 [dev-dependencies]
 # --- Writer B ---
+kestrel-topic.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "time", "macros"] }
 # --- end Writer B ---

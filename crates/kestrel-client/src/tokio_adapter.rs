@@ -1,10 +1,15 @@
 //! The tokio adapter (feature `tokio`): drives the sans-I/O [`Client`] over
-//! a TCP socket.
+//! TCP or TLS ([`Transport`]).
 //!
 //! ```text
-//!   AsyncClient ──Command (bounded mpsc)──► driver task ◄──TCP──► broker
-//!   Messages    ◄──Message (bounded mpsc)──┘   owns the socket + the core
+//!   AsyncClient ──Command (bounded mpsc)──► driver task ◄──TLS/TCP──► broker
+//!   Messages    ◄──Message (bounded mpsc)──┘   owns the stream + the core
 //! ```
+//!
+//! The driver is generic over the stream (`Driver<S>`): the same code runs
+//! on a `TcpStream` and on a `TlsStream<TcpStream>`, because both implement
+//! tokio's `AsyncRead + AsyncWrite`. The compiler makes one copy of the
+//! driver per stream type (monomorphisation), so there is no runtime cost.
 //!
 //! One task owns both the socket and the core, so neither needs a lock: the
 //! same "one owner, talk over channels" pattern as the broker's router. The
@@ -15,12 +20,16 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::vec::Vec;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, ToSocketAddrs};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use rustls::pki_types::ServerName;
+use tokio_rustls::TlsConnector;
+
+use crate::tls::Transport;
 use crate::{
     Client, ClientError, ClientOptions, ConnectionInfo, Event, Message, OutgoingMessage,
     ReasonCode, Subscription, TopicFilter,
@@ -43,7 +52,8 @@ enum Command {
     Disconnect(ReasonCode, Reply<()>),
 }
 
-/// An MQTT 5 client connected over TCP. Cheap to share: methods take `&self`.
+/// An MQTT 5 client connected over TCP or TLS. Cheap to share: methods
+/// take `&self`.
 #[derive(Debug)]
 pub struct AsyncClient {
     commands: mpsc::Sender<Command>,
@@ -65,14 +75,62 @@ impl Messages {
 }
 
 impl AsyncClient {
-    /// Connects to `addr` and waits for CONNACK.
+    /// Connects to `addr` over **plain TCP** and waits for CONNACK. Use
+    /// [`connect_with`](Self::connect_with) and [`Transport::Tls`] for TLS.
     pub async fn connect(
         addr: impl ToSocketAddrs,
         options: ClientOptions,
     ) -> Result<(Self, Messages), ClientError> {
-        let stream = TcpStream::connect(addr).await.map_err(io_error)?;
-        // MQTT packets are small and latency matters more than batching.
-        let _ = stream.set_nodelay(true);
+        Self::connect_with(addr, &Transport::Tcp, options).await
+    }
+
+    /// Connects to `addr` over `transport` and waits for CONNACK. The TCP
+    /// connect and the TLS handshake must finish within
+    /// `options.connect_timeout_ms`, like the CONNACK after them.
+    pub async fn connect_with(
+        addr: impl ToSocketAddrs,
+        transport: &Transport,
+        options: ClientOptions,
+    ) -> Result<(Self, Messages), ClientError> {
+        let limit = std::time::Duration::from_millis(options.connect_timeout_ms);
+        let open = async {
+            let tcp = TcpStream::connect(addr).await.map_err(io_error)?;
+            // MQTT packets are small and latency matters more than batching.
+            let _ = tcp.set_nodelay(true);
+            Ok::<_, ClientError>(tcp)
+        };
+        let tcp = tokio::time::timeout(limit, open)
+            .await
+            .map_err(|_| ClientError::ConnectTimeout)??;
+        match transport {
+            Transport::Tcp => Self::start(tcp, options).await,
+            Transport::Tls {
+                config,
+                server_name,
+            } => {
+                let name = ServerName::try_from(server_name.clone())
+                    .map_err(|err| ClientError::Tls(format!("{server_name:?}: {err}")))?;
+                let handshake =
+                    TlsConnector::from(std::sync::Arc::clone(config)).connect(name, tcp);
+                // A handshake error comes back as an `io::Error` wrapping
+                // the rustls error ("invalid peer certificate: …").
+                let tls = tokio::time::timeout(limit, handshake)
+                    .await
+                    .map_err(|_| ClientError::ConnectTimeout)?
+                    .map_err(|err| ClientError::Tls(err.to_string()))?;
+                Self::start(tls, options).await
+            }
+        }
+    }
+
+    /// Spawns the driver on an open stream and waits for CONNACK.
+    async fn start<S>(stream: S, options: ClientOptions) -> Result<(Self, Messages), ClientError>
+    where
+        // What the driver task needs from a stream: readable, writable,
+        // movable after pinning (`Unpin`), and `Send + 'static` so the task
+        // can run on any runtime thread.
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         let clock = Instant::now();
         let mut core = Client::new(options);
         core.connect(0)?;
@@ -185,10 +243,10 @@ impl AsyncClient {
     }
 }
 
-/// The task that owns the socket and the core.
-struct Driver {
+/// The task that owns the stream and the core.
+struct Driver<S> {
     core: Client,
-    stream: TcpStream,
+    stream: S,
     clock: Instant,
     commands: mpsc::Receiver<Command>,
     messages: mpsc::Sender<Message>,
@@ -201,7 +259,7 @@ struct Driver {
     blocked: VecDeque<(OutgoingMessage, Reply<ReasonCode>)>,
 }
 
-impl Driver {
+impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
     fn now(&self) -> u64 {
         u64::try_from(self.clock.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
@@ -283,7 +341,9 @@ impl Driver {
         while let Some(bytes) = self.core.poll_transmit() {
             self.stream.write_all(&bytes).await.map_err(io_error)?;
         }
-        Ok(())
+        // TLS buffers encrypted records; `flush` pushes them to the socket
+        // (a no-op for plain TCP).
+        self.stream.flush().await.map_err(io_error)
     }
 
     /// The core reported a dead connection (`err`), but packets decoded

@@ -120,6 +120,27 @@ impl Default for RouterConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RouterClosed;
 
+/// Why [`RouterHandle::connect_session`] refused a connection.
+///
+/// Phase 6 contract (ADR-059): `NotAuthorized` is returned by the router
+/// (Writer A) when the client id's stored session or live connection
+/// belongs to a different principal (`!same_user`), **whatever Clean Start
+/// says**: another user can't resume, take over or wipe it (ADR-039). The
+/// connection (Writer B) answers CONNACK `0x87`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectError {
+    /// The router has stopped (broker shutting down): CONNACK `0x88`.
+    RouterClosed,
+    /// The session belongs to another principal: CONNACK `0x87`.
+    NotAuthorized,
+}
+
+impl From<RouterClosed> for ConnectError {
+    fn from(RouterClosed: RouterClosed) -> Self {
+        Self::RouterClosed
+    }
+}
+
 /// Commands from connections to the router. Internal: connections use
 /// [`RouterHandle`].
 #[derive(Debug)]
@@ -128,7 +149,7 @@ pub(crate) enum RouterCmd {
         client_id: ClientId,
         connection: ConnectionId,
         session: SessionRequest,
-        reply: oneshot::Sender<Connected>,
+        reply: oneshot::Sender<Result<Connected, ConnectError>>,
     },
     Subscribe {
         connection: ConnectionId,
@@ -173,7 +194,7 @@ impl RouterHandle {
         &self,
         client_id: ClientId,
         connection: ConnectionId,
-    ) -> Result<OutboxReceiver, RouterClosed> {
+    ) -> Result<OutboxReceiver, ConnectError> {
         let connected = self
             .connect_session(client_id, connection, SessionRequest::default())
             .await?;
@@ -193,7 +214,7 @@ impl RouterHandle {
         client_id: ClientId,
         connection: ConnectionId,
         session: SessionRequest,
-    ) -> Result<Connected, RouterClosed> {
+    ) -> Result<Connected, ConnectError> {
         let (reply, rx) = oneshot::channel();
         self.send(RouterCmd::Connect {
             client_id,
@@ -202,7 +223,10 @@ impl RouterHandle {
             reply,
         })
         .await?;
-        rx.await.map_err(|_| RouterClosed)
+        // The outer `Err`: the router dropped the reply (shutting down).
+        // The inner `Result`: its answer (`NotAuthorized` when the client id
+        // belongs to another user, ADR-059).
+        rx.await.map_err(|_| ConnectError::RouterClosed)?
     }
 
     /// Adds subscriptions; one outcome per request, in order.
@@ -333,14 +357,31 @@ impl RouterHandle {
 /// Starts the router task. Must be called inside a tokio runtime.
 ///
 /// The task ends when every [`RouterHandle`] has been dropped.
+///
+/// Uses [`AllowAll`](crate::AllowAll) for authorisation; the broker uses
+/// [`spawn_router_with_authorizer`].
 #[must_use]
 pub fn spawn_router(config: RouterConfig) -> (RouterHandle, JoinHandle<()>) {
+    spawn_router_with_authorizer(config, Arc::new(crate::AllowAll))
+}
+
+/// Like [`spawn_router`], with the ACL every path checks (ADR-044). Pass the
+/// *same* `Arc` as [`ConnectionConfig::authorizer`] in kestrel-mqtt, so a
+/// reload (SIGHUP) changes both at once.
+///
+/// The router checks Wills (when published), SUBSCRIBE and every delivery
+/// with it (ADR-044, ADR-061).
+#[must_use]
+pub fn spawn_router_with_authorizer(
+    config: RouterConfig,
+    authorizer: Arc<dyn crate::Authorizer>,
+) -> (RouterHandle, JoinHandle<()>) {
     let (tx, rx) = mpsc::channel(config.command_capacity.max(1));
     let counters = Arc::new(RouterStats::with_session_budget(
         config.outbox_budget_bytes,
         config.session_queue_budget_bytes,
     ));
-    let router_state = RouterState::new(config, Arc::clone(&counters));
+    let router_state = RouterState::new(config, Arc::clone(&counters), authorizer);
     let task = tokio::spawn(run(router_state, rx));
     let in_flight_max = u32::try_from(
         config
@@ -570,6 +611,7 @@ mod tests {
         let persistent = SessionRequest {
             clean_start: true,
             expiry_secs: 3600,
+            principal: crate::Principal::default(),
         };
         let _dev = router
             .connect_session("dev".into(), dev, persistent)
@@ -620,6 +662,7 @@ mod tests {
         let persistent = |expiry_secs| SessionRequest {
             clean_start: false,
             expiry_secs,
+            principal: crate::Principal::default(),
         };
         let dev = ConnectionId::new();
         let _first = router

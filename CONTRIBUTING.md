@@ -95,4 +95,5 @@ Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
 
 ## License
 
-Contributions are licensed under `Apache-2.0 OR MIT`, at the user's option.
+Kestrel is licensed under [Apache-2.0](LICENSE). Contributions are accepted
+under the same license (Apache-2.0, section 5).

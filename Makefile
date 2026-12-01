@@ -1,4 +1,4 @@
-.PHONY: fmt lint test doc deny check fuzz nostd
+.PHONY: fmt lint test doc deny check fuzz nostd e2e
 
 fmt:
 	cargo fmt --all
@@ -32,3 +32,8 @@ fuzz:
 	cd fuzz && mkdir -p corpus/decode corpus/topic
 	cd fuzz && cargo +nightly fuzz run --target $(FUZZ_TARGET) decode corpus/decode seeds/decode -- -max_total_time=$(FUZZ_SECS)
 	cd fuzz && cargo +nightly fuzz run --target $(FUZZ_TARGET) topic corpus/topic seeds/topic -- -max_total_time=$(FUZZ_SECS)
+
+# Smoke, integration (pytest + Paho) and end-to-end tests against a real
+# broker, like a user would run it (tests/e2e/README.md).
+e2e:
+	bash tests/e2e/run.sh smoke integration e2e

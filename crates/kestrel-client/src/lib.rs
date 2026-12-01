@@ -35,12 +35,16 @@ mod error;
 mod event;
 mod options;
 #[cfg(feature = "tokio")]
+mod tls;
+#[cfg(feature = "tokio")]
 mod tokio_adapter;
 
 pub use client::{Client, OutgoingMessage};
 pub use error::ClientError;
 pub use event::{ConnectionInfo, Event, Message};
 pub use options::{ClientOptions, LastWill};
+#[cfg(feature = "tokio")]
+pub use tls::{Transport, insecure_tls_config, tls_config};
 #[cfg(feature = "tokio")]
 pub use tokio_adapter::{AsyncClient, Messages};
 

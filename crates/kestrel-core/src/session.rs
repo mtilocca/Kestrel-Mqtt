@@ -30,6 +30,7 @@ use std::sync::Arc;
 
 use kestrel_topic::TopicFilter;
 
+use crate::auth::Principal;
 use crate::outbox::{Budget, Charge, Full, OutboxLimits, delivery_overhead};
 use crate::types::{ClientId, ConnectionState, Delivery};
 
@@ -91,11 +92,16 @@ pub struct StoredSession {
     /// full outbox. Oldest first, so the order of messages is kept.
     pub(crate) queue: VecDeque<Pending>,
     queue_bytes: usize,
+    /// Who created the session (ADR-039, ADR-059). Only the same user may
+    /// resume, take over or wipe it; deliveries from its queue are checked
+    /// against this principal's permissions.
+    pub(crate) owner: Principal,
 }
 
 impl StoredSession {
-    pub(crate) fn new(expiry_secs: u32) -> Self {
+    pub(crate) fn new(expiry_secs: u32, owner: Principal) -> Self {
         Self {
+            owner,
             filters: HashSet::new(),
             expiry_secs,
             state: ConnectionState::default(),
@@ -245,7 +251,7 @@ mod tests {
     #[test]
     fn queue_limits_drop_the_newest() {
         let budget = Budget::new(usize::MAX);
-        let mut s = StoredSession::new(60);
+        let mut s = StoredSession::new(60, Principal::default());
         let limits = OutboxLimits {
             max_messages: 2,
             max_bytes: usize::MAX,
@@ -264,7 +270,7 @@ mod tests {
     #[test]
     fn queue_bytes_and_budget_are_released_on_pop() {
         let budget = Budget::new(usize::MAX);
-        let mut s = StoredSession::new(60);
+        let mut s = StoredSession::new(60, Principal::default());
         let limits = OutboxLimits {
             max_messages: 100,
             max_bytes: 5000,
@@ -285,7 +291,10 @@ mod tests {
         let mut store = MemorySessionStore::new();
         let id: ClientId = "c".into();
         assert!(store.is_empty());
-        store.insert(Arc::clone(&id), StoredSession::new(10));
+        store.insert(
+            Arc::clone(&id),
+            StoredSession::new(10, Principal::default()),
+        );
         assert_eq!(store.get(&id).map(|s| s.expiry_secs), Some(10));
         store.get_mut(&id).unwrap().expiry_secs = 20;
         assert_eq!(store.remove(&id).map(|s| s.expiry_secs), Some(20));

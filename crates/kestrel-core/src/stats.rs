@@ -24,6 +24,8 @@ pub struct RouterStats {
     persistent_refused: AtomicU64,
     slow_clients_disconnected: AtomicU64,
     discarded_writes: AtomicU64,
+    denied_deliveries: AtomicU64,
+    denied_wills: AtomicU64,
     pub(crate) budget: Arc<Budget>,
     /// Broker-wide budget for session queues (ADR-031).
     pub(crate) session_budget: Arc<Budget>,
@@ -50,6 +52,8 @@ impl RouterStats {
             persistent_refused: AtomicU64::new(0),
             slow_clients_disconnected: AtomicU64::new(0),
             discarded_writes: AtomicU64::new(0),
+            denied_deliveries: AtomicU64::new(0),
+            denied_wills: AtomicU64::new(0),
             budget: Budget::new(outbox_budget_bytes),
             session_budget: Budget::new(session_budget),
         }
@@ -153,6 +157,31 @@ impl RouterStats {
     /// outbox (see [`discarded_writes`](Self::discarded_writes)).
     pub fn count_discarded_write(&self) {
         self.discarded_writes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Deliveries the ACL refused (ADR-044): live fan-out, retained replay,
+    /// shared-group picks, session-queue flushes and resumed in-flight
+    /// messages. Dropped silently, so a subscriber can't tell a refused
+    /// message from one never published. Not in
+    /// [`dropped_deliveries`](Self::dropped_deliveries).
+    #[must_use]
+    pub fn denied_deliveries(&self) -> u64 {
+        self.denied_deliveries.load(Ordering::Relaxed)
+    }
+
+    /// Wills not published because their session's owner may not publish
+    /// to the Will topic (checked when the Will is due, ADR-044).
+    #[must_use]
+    pub fn denied_wills(&self) -> u64 {
+        self.denied_wills.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn count_denied_delivery(&self) {
+        self.denied_deliveries.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn count_denied_will(&self) {
+        self.denied_wills.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Bytes currently held in session queues (each message counted once).

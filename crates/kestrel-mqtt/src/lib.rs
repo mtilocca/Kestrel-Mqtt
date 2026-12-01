@@ -19,6 +19,7 @@
 //! reconnect through the router's session store. Wills are handed to the
 //! router when the connection ends (see `connection` and `session`).
 
+mod auth;
 mod budget;
 mod client_id;
 mod codec;
@@ -27,7 +28,8 @@ mod connection;
 mod inflight;
 mod session;
 
+pub use auth::{AuthDecision, AuthFuture, AuthRequest, Authenticator, NoAuthentication, PeerInfo};
 pub use budget::{HandshakeLimit, ReadBudget};
 pub use codec::{MqttCodec, ReadError, WriteError};
 pub use config::ConnectionConfig;
-pub use connection::{Closed, handle_connection};
+pub use connection::{Closed, for_log, handle_connection, handle_connection_with_peer};

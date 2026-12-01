@@ -12,7 +12,10 @@ use clap::{Parser, Subcommand};
 
 mod cmd;
 mod config;
+#[allow(dead_code, reason = "Phase 6 contract: used by Writer A and Writer B")]
+mod dev_credentials;
 mod logging;
+mod security;
 
 /// A lightweight, secure-by-default MQTT 5 broker and its tools.
 #[derive(Debug, Parser)]
@@ -34,6 +37,8 @@ enum Command {
     Health(cmd::health::HealthArgs),
     /// Print a shell completion script.
     Completions(cmd::completions::CompletionsArgs),
+    /// Administration: manage the password file.
+    Admin(cmd::admin::AdminArgs),
 }
 
 fn main() -> ExitCode {
@@ -44,5 +49,6 @@ fn main() -> ExitCode {
         Command::Sub(args) => cmd::sub::run(args),
         Command::Health(args) => cmd::health::run(args),
         Command::Completions(args) => cmd::completions::run(args),
+        Command::Admin(args) => cmd::admin::run(args),
     }
 }

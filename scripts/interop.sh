@@ -11,27 +11,49 @@
 # ROUTING=0 runs only the checks that work without a real router (useful
 # while the router is being built).
 #
+# Phase 6: everything runs over TLS with authentication, like a fresh
+# install (ADR-058): the broker generates development credentials in a
+# temporary state directory, and the clients use its CA (--cafile) and the
+# generated `admin` user (-u / -P). Message delivery needs the ACL engine
+# (the dev `admin` user has the built-in admin role).
+#
 # Manual check with a GUI client: MQTTX (https://mqttx.app), new connection to
-# 127.0.0.1:<port>, MQTT version 5.0. Connect, subscribe, publish and see the
-# message arrive; shared subscriptions are reported as unsupported.
+# localhost:<port>, MQTT version 5.0, SSL/TLS on with the CA file
+# <state>/dev-ca.pem, user admin, password from <state>/admin-password.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
 PORT="${PORT:-18830}"
 ROUTING="${ROUTING:-1}"
-HOST=127.0.0.1
+# The development certificate is for `localhost` (and 127.0.0.1 / ::1).
+HOST=localhost
 # Template with a path: portable between macOS and Linux `mktemp`.
 LOG="$(mktemp "${TMPDIR:-/tmp}/kestrel-interop.XXXXXX")"
+STATE="$(mktemp -d "${TMPDIR:-/tmp}/kestrel-interop-state.XXXXXX")"
+CONFIG="$STATE/kestrel.toml"
 FAILED=0
 
+# This script opens many connections in a few seconds: lift the per-IP
+# connection rate limit (20/10 s by default).
+cat >"$CONFIG" <<EOF
+[listener]
+bind = "127.0.0.1:$PORT"
+[limits]
+max_connection_rate_per_ip = "1000/1s"
+EOF
+
 cargo build -q -p kestrel-cli || exit 1
-KESTREL_CONFIG=/dev/null KESTREL_LOG=debug target/debug/kestrel broker --bind "$HOST:$PORT" >"$LOG" 2>&1 &
+KESTREL_STATE_DIR="$STATE" KESTREL_LOG=debug target/debug/kestrel broker -c "$CONFIG" >"$LOG" 2>&1 &
 BROKER=$!
-trap 'kill $BROKER 2>/dev/null; wait $BROKER 2>/dev/null' EXIT
+trap 'kill $BROKER 2>/dev/null; wait $BROKER 2>/dev/null; rm -rf "$STATE"' EXIT
 
 # Wait for the "listening" log line (a `nc -z` probe would show up in the
-# broker log as an empty connection).
-for _ in $(seq 50); do grep -q listening "$LOG" && break; sleep 0.1; done
+# broker log as an empty connection). The first start generates the dev
+# credentials (an Argon2 hash in a debug build): allow a few seconds.
+for _ in $(seq 150); do grep -q listening "$LOG" && break; sleep 0.1; done
+if ! grep -q listening "$LOG"; then echo "broker did not start:"; cat "$LOG"; exit 1; fi
+ADMIN_PASSWORD="$(cat "$STATE/admin-password")"
+TLS=(--cafile "$STATE/dev-ca.pem" -u admin -P "$ADMIN_PASSWORD")
 
 check() { # check NAME EXPECTED_REGEX OUTPUT
   if grep -Eq "$2" <<<"$3"; then echo "PASS  $1"; else echo "FAIL  $1"; echo "$3" | sed 's/^/      /'; FAILED=1; fi
@@ -39,8 +61,18 @@ check() { # check NAME EXPECTED_REGEX OUTPUT
 check_absent() { # check_absent NAME UNEXPECTED_REGEX OUTPUT
   if grep -Eq "$2" <<<"$3"; then echo "FAIL  $1"; echo "$3" | sed 's/^/      /'; FAILED=1; else echo "PASS  $1"; fi
 }
-sub() { mosquitto_sub -V mqttv5 -h $HOST -p $PORT "$@"; }
-pub() { mosquitto_pub -V mqttv5 -h $HOST -p $PORT "$@"; }
+sub() { mosquitto_sub -V mqttv5 -h $HOST -p $PORT "${TLS[@]}" "$@"; }
+pub() { mosquitto_pub -V mqttv5 -h $HOST -p $PORT "${TLS[@]}" "$@"; }
+
+# --- TLS and authentication (Phase 6) ----------------------------------------
+
+out=$(mosquitto_pub -V mqttv5 -h $HOST -p $PORT --cafile "$STATE/dev-ca.pem" -u admin -P wrong -t t -m x 2>&1)
+check "wrong password refused (CONNACK 0x86)" "Bad User Name or Password" "$out"
+sleep 1.1 # past the failed-login backoff for `admin` and this address
+out=$(mosquitto_pub -V mqttv5 -h $HOST -p $PORT --cafile "$STATE/dev-ca.pem" -t t -m x 2>&1)
+check "anonymous refused (CONNACK 0x87)" "Not authorized" "$out"
+out=$(mosquitto_pub -V mqttv5 -h 127.0.0.1 -p $PORT -t t -m x 2>&1)
+check "plain MQTT on the TLS port fails" "Error|error" "$out"
 
 # --- Connection basics -------------------------------------------------------
 
@@ -62,7 +94,7 @@ for q in 0 1 2; do
   esac
 done
 
-out=$(mosquitto_pub -V mqttv311 -h $HOST -p $PORT -t t -m x 2>&1)
+out=$(mosquitto_pub -V mqttv311 -h $HOST -p $PORT "${TLS[@]}" -t t -m x 2>&1)
 check "MQTT 3.1.1 client refused cleanly" "unacceptable protocol version|Unsupported protocol version" "$out"
 
 # Retain Available is no longer 0, so the client keeps RETAIN (sends r1).
@@ -133,7 +165,7 @@ if [ "$ROUTING" = "1" ]; then
   sub -t interop/will/# -C 1 -W 6 -v >"$TMP_OUT" 2>&1 &
   WATCH=$!
   sleep 0.5
-  mosquitto_sub -V mqttv5 -h $HOST -p $PORT -t interop/x --will-topic interop/will/killed --will-payload bye -W 30 >/dev/null 2>&1 &
+  mosquitto_sub -V mqttv5 -h $HOST -p $PORT "${TLS[@]}" -t interop/x --will-topic interop/will/killed --will-payload bye -W 30 >/dev/null 2>&1 &
   VICTIM=$!
   sleep 0.5
   kill -9 $VICTIM 2>/dev/null
@@ -145,7 +177,7 @@ if [ "$ROUTING" = "1" ]; then
   sub -t interop/will/# -C 1 -W 6 -v >"$TMP_OUT" 2>&1 &
   WATCH=$!
   sleep 0.5
-  mosquitto_sub -V mqttv5 -h $HOST -p $PORT -t interop/x --will-topic interop/will/ctrl-c --will-payload bye -W 30 >/dev/null 2>&1 &
+  mosquitto_sub -V mqttv5 -h $HOST -p $PORT "${TLS[@]}" -t interop/x --will-topic interop/will/ctrl-c --will-payload bye -W 30 >/dev/null 2>&1 &
   VICTIM=$!
   sleep 0.5
   kill -INT $VICTIM 2>/dev/null
