@@ -7,6 +7,10 @@
 
 <p align="center">
   <a href="https://github.com/mtilocca/kestrel-mqtt/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/mtilocca/kestrel-mqtt/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="https://github.com/mtilocca/kestrel-mqtt/actions/workflows/e2e.yml"><img alt="E2E" src="https://github.com/mtilocca/kestrel-mqtt/actions/workflows/e2e.yml/badge.svg"></a>
+  <a href="https://github.com/mtilocca/kestrel-mqtt/releases/latest"><img alt="latest release" src="https://img.shields.io/github/v/release/mtilocca/kestrel-mqtt?label=release"></a>
+  <a href="https://crates.io/crates/kestrel-mqtt"><img alt="crates.io" src="https://img.shields.io/crates/v/kestrel-mqtt?logo=rust"></a>
+  <a href="https://docs.rs/kestrel-client"><img alt="docs.rs" src="https://img.shields.io/docsrs/kestrel-client?label=docs.rs"></a>
   <a href="#license"><img alt="license: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
   <img alt="rust 1.88+ (edition 2024)" src="https://img.shields.io/badge/rust-1.88%2B%20%C2%B7%20edition%202024-orange?logo=rust">
   <img alt="MQTT 5.0" src="https://img.shields.io/badge/MQTT-5.0-660066?logo=mqtt">
@@ -15,7 +19,7 @@
   <img alt="no_std client and codec" src="https://img.shields.io/badge/no__std-client%20%2B%20codec-purple">
   <img alt="targets" src="https://img.shields.io/badge/targets-x86__64%20%C2%B7%20aarch64%20%C2%B7%20armv7-informational">
   <img alt="binary about 3 MB" src="https://img.shields.io/badge/binary-~3%20MB-brightgreen">
-  <img alt="release: 0.1.0 preview" src="https://img.shields.io/badge/release-0.1.0%20preview-yellow">
+  <img alt="0.x preview" src="https://img.shields.io/badge/stage-0.x%20preview-yellow">
 </p>
 
 <p align="center">
