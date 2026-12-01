@@ -8,7 +8,7 @@ every such change is listed here.
 
 ## [Unreleased]
 
-## [0.1.0] - 2026-12-XX
+## [0.1.0] - 2026-12-01
 
 The first public release: an MQTT 5 broker for embedded Linux gateways,
 secure by default, plus the `kestrel` command-line tools.
