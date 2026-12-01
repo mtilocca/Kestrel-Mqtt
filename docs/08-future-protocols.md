@@ -31,7 +31,7 @@ flowchart LR
     subgraph GW["Kestrel gateway (embedded Linux)"]
         DDSP["kestrel-dds<br/>DDS participant<br/>(own thread, hdds)"]
         RT["Router<br/>(kestrel-core)"]
-        MQ["MQTT connections<br/>(kestrel-mqtt)"]
+        MQ["MQTT connections<br/>(kestrel-session)"]
     end
     Cloud["MQTT clients:<br/>dashboards, cloud,<br/>ESP32 / STM32 devices"]
     R1 <-- "RTPS / UDP" --> DDSP

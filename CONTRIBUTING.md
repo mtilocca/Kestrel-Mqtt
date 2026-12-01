@@ -22,8 +22,8 @@ cargo test -p kestrel-codec      # one crate
 cargo run -p kestrel-codec --example decode_hex -- e0 01 8e
 
 # Broker + real clients:
-cargo run -p kestrel-cli -- broker   # -v for debug logs; --help for options
-cargo run -p kestrel-cli -- sub -t '#' -v   # and `pub` in another terminal
+cargo run -p kestrel-mqtt -- broker   # -v for debug logs; --help for options
+cargo run -p kestrel-mqtt -- sub -t '#' -v   # and `pub` in another terminal
 scripts/interop.sh               # automated check against mosquitto_pub/sub
 scripts/sub.sh / scripts/pub.sh  # manual end-to-end test in two terminals
 ```
@@ -39,9 +39,9 @@ clients.
 | --- | --- | --- |
 | `kestrel-topic` | Phase 0 | 🟩 done |
 | `kestrel-codec` | Phase 1 | 🟩 all 15 packet types; golden-tested against Mosquitto clients **and** broker; fuzzed |
-| `kestrel-mqtt` | Phase 2 | 🟩 framing, CONNECT/CONNACK, keep-alive, protocol checks, memory bounds; routing stubs replaced in Phase 3 |
+| `kestrel-session` | Phase 2 | 🟩 framing, CONNECT/CONNACK, keep-alive, protocol checks, memory bounds; routing stubs replaced in Phase 3 |
 | `kestrel-broker` | Phase 2 | 🟩 accept loop, connection and per-IP limits, graceful shutdown (library) |
-| `kestrel-cli` | Phase 5 | 🟩 the `kestrel` binary: `broker` (config file, logging), `pub`, `sub`, `health`, `completions` |
+| `kestrel-mqtt` | Phase 5 | 🟩 the `kestrel` binary: `broker` (config file, logging), `pub`, `sub`, `health`, `completions` |
 | `kestrel-client` | Phase 5 | 🟩 MQTT 5 client: `no_std` sans-I/O core (embedded SDK) + tokio adapter |
 | `kestrel-core` | Phases 3–4 | 🟩 router, subscriptions, retained messages, wills, byte budgets · 🟨 sessions, QoS 1/2 ([plan](docs/11-phase-4-plan.md)) |
 | `kestrel-tls`, `kestrel-auth` | Phase 6 | ⬜ |

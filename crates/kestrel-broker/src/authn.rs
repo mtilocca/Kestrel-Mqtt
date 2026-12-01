@@ -20,7 +20,7 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use kestrel_codec::ReasonCode;
 use kestrel_core::{AuthMethod, Principal};
-use kestrel_mqtt::{AuthDecision, AuthFuture, AuthRequest, Authenticator, for_log};
+use kestrel_session::{AuthDecision, AuthFuture, AuthRequest, Authenticator, for_log};
 use secrecy::{ExposeSecret, SecretSlice};
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
@@ -229,7 +229,7 @@ impl Authenticator for BrokerAuthenticator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kestrel_mqtt::PeerInfo;
+    use kestrel_session::PeerInfo;
 
     const FAST: HashParams = HashParams {
         memory_kib: 64,

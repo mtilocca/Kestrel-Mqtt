@@ -7,13 +7,15 @@ license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [lints]
 workspace = true
 
 [dependencies]
 kestrel-core.workspace = true
-kestrel-mqtt.workspace = true
+kestrel-session.workspace = true
 tokio = { workspace = true, features = ["net", "rt", "rt-multi-thread", "time", "macros", "sync"] }
 tracing = { workspace = true, features = ["std", "attributes"] }
 # `CancellationToken` for graceful shutdown (ADR-052).

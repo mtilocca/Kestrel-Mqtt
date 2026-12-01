@@ -87,10 +87,10 @@ the ones above them.
 
 ```mermaid
 flowchart TD
-    CLI["kestrel-cli<br/>the kestrel binary"]:::todo
+    CLI["kestrel-mqtt<br/>the kestrel binary"]:::todo
     BROKER["kestrel-broker<br/>accept loop, limits, main()"]:::done
     CLIENT["kestrel-client<br/>no_std core + tokio adapter"]:::todo
-    MQTT["kestrel-mqtt<br/>MqttCodec, connection task"]:::done
+    MQTT["kestrel-session<br/>MqttCodec, connection task"]:::done
     AUTH["kestrel-auth<br/>passwords, ACLs"]:::todo
     TLS["kestrel-tls<br/>rustls config"]:::todo
     CORE["kestrel-core<br/>Message, Router, stores"]:::wip
@@ -123,9 +123,9 @@ property test and fuzz, and can be reused by a future microcontroller client.
 | --- | --- | --- |
 | `kestrel-topic` | Phase 0 | 🟩 done |
 | `kestrel-codec` | Phase 1 | 🟩 all 15 packet types; golden-tested against Mosquitto clients **and** broker; fuzzed |
-| `kestrel-mqtt` | Phase 2 | 🟩 framing, CONNECT/CONNACK, keep-alive, protocol checks, memory bounds; routing stubs replaced in Phase 3 |
+| `kestrel-session` | Phase 2 | 🟩 framing, CONNECT/CONNACK, keep-alive, protocol checks, memory bounds; routing stubs replaced in Phase 3 |
 | `kestrel-broker` | Phase 2 | 🟩 accept loop, connection and per-IP limits, graceful shutdown (library) |
-| `kestrel-cli` | Phase 5 | 🟩 the `kestrel` binary: `broker`, `pub`, `sub`, `health`, `completions` |
+| `kestrel-mqtt` | Phase 5 | 🟩 the `kestrel` binary: `broker`, `pub`, `sub`, `health`, `completions` |
 | `kestrel-client` | Phase 5 | 🟩 MQTT 5 client: `no_std` core + tokio adapter |
 | `kestrel-core` | Phases 3–4 | 🟨 router, subscriptions, retained messages, wills ([plan](../10-phase-3-plan.md)) |
 | `kestrel-tls`, `kestrel-auth` | Phase 6 | ⬜ |

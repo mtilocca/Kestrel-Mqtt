@@ -366,7 +366,7 @@ pub fn spawn_router(config: RouterConfig) -> (RouterHandle, JoinHandle<()>) {
 }
 
 /// Like [`spawn_router`], with the ACL every path checks (ADR-044). Pass the
-/// *same* `Arc` as [`ConnectionConfig::authorizer`] in kestrel-mqtt, so a
+/// *same* `Arc` as [`ConnectionConfig::authorizer`] in kestrel-session, so a
 /// reload (SIGHUP) changes both at once.
 ///
 /// The router checks Wills (when published), SUBSCRIBE and every delivery

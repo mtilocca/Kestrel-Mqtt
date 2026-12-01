@@ -104,8 +104,8 @@ Requirements: [Rust](https://rustup.rs) 1.88 or newer (stable) and `git`.
 
 ```sh
 git clone https://github.com/mtilocca/kestrel-mqtt.git
-cd kestrel-mqtt
-cargo build --release -p kestrel-cli
+cd kestrel-session
+cargo build --release -p kestrel-mqtt
 ```
 
 The binary is `target/release/kestrel`: one command for the broker and its

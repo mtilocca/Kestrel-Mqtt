@@ -3,17 +3,19 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.0.0"
+version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 rust-version = "1.88"
 repository = "https://github.com/mtilocca/kestrel-mqtt"
+keywords = ["mqtt", "mqtt5", "broker", "embedded", "iot"]
+categories = ["network-programming", "embedded"]
 authors = ["Kestrel contributors"]
 
 # Shared dependency versions. Crates opt in with `name.workspace = true`.
 [workspace.dependencies]
 # Our own crates, so siblings can depend on them by name.
-kestrel-topic = { path = "crates/kestrel-topic", version = "0.0.0" }
+kestrel-topic = { path = "crates/kestrel-topic", version = "0.1.0" }
 # `default-features = false` drops their `std` feature: the codec and topic
 # crates are `no_std + alloc` (ADR-014). Crates that need std (the broker,
 # tests) turn it back on simply by depending on them with defaults.
@@ -21,20 +23,20 @@ bytes = { version = "1.12.2", default-features = false }
 thiserror = { version = "2.0.21", default-features = false }
 proptest = "1.11.0"
 
-# Async runtime and networking (std only: kestrel-mqtt, kestrel-broker).
+# Async runtime and networking (std only: kestrel-session, kestrel-broker).
 # Features kept minimal (docs/05-libraries.md): every feature is code in the binary.
-kestrel-codec = { path = "crates/kestrel-codec", version = "0.0.0" }
-kestrel-core = { path = "crates/kestrel-core", version = "0.0.0" }
+kestrel-codec = { path = "crates/kestrel-codec", version = "0.1.0" }
+kestrel-core = { path = "crates/kestrel-core", version = "0.1.0" }
 # OS randomness for assigned client ids (C1); 0.3 is already in the tree.
 getrandom = { version = "0.3.4", default-features = false }
-kestrel-mqtt = { path = "crates/kestrel-mqtt", version = "0.0.0" }
+kestrel-session = { path = "crates/kestrel-session", version = "0.1.0" }
 tokio = { version = "1.54.1", default-features = false }
 tokio-util = { version = "0.7.20", default-features = false }
 futures-util = { version = "0.3.34", default-features = false }
 tracing = { version = "0.1.44", default-features = false }
 tracing-subscriber = { version = "0.3.23", default-features = false }
-kestrel-broker = { path = "crates/kestrel-broker", version = "0.0.0" }
-kestrel-client = { path = "crates/kestrel-client", version = "0.0.0", default-features = false }
+kestrel-broker = { path = "crates/kestrel-broker", version = "0.1.0" }
+kestrel-client = { path = "crates/kestrel-client", version = "0.1.0", default-features = false }
 # Phase 5: the `kestrel` binary (docs/13-phase-5-plan.md). Binary-only crates:
 # clap for arguments, anyhow for errors in `main`, serde + toml for the config.
 clap = { version = "4.6.10", default-features = false }

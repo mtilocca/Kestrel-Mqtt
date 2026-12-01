@@ -7,6 +7,8 @@ license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 authors.workspace = true
+keywords.workspace = true
+categories = ["network-programming", "embedded", "no-std"]
 
 [lints]
 workspace = true

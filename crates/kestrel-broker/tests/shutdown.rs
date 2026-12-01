@@ -13,7 +13,7 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use kestrel_broker::{BrokerConfig, serve_until};
 use kestrel_codec::{Connect, Packet, ReasonCode};
-use kestrel_mqtt::MqttCodec;
+use kestrel_session::MqttCodec;
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;

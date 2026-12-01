@@ -14,7 +14,7 @@ declare -a SUMMARY
 status=0
 
 echo "== build (release)"
-cargo build --release -p kestrel-cli -q || exit 1
+cargo build --release -p kestrel-mqtt -q || exit 1
 
 if [ ! -x "$E2E/.venv/bin/python" ]; then
   echo "== python venv (paho-mqtt, pytest)"

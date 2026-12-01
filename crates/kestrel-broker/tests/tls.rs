@@ -20,7 +20,7 @@ use kestrel_broker::password::{self, HashParams, PasswordFile};
 use kestrel_broker::tls::{ClientAuth, IdentitySource, TlsServer, TlsSettings, TlsVersion};
 use kestrel_broker::{BrokerConfig, Listener, serve_listeners};
 use kestrel_codec::{Connect, Packet, Password, ReasonCode};
-use kestrel_mqtt::MqttCodec;
+use kestrel_session::MqttCodec;
 use rcgen::{
     BasicConstraints, CertificateParams, CertificateRevocationListParams, DnType,
     ExtendedKeyUsagePurpose, IsCa, Issuer, KeyIdMethod, KeyPair, KeyUsagePurpose,
